@@ -490,7 +490,7 @@ html, body {
 }
 
 #cameraImg {
-  object-fit: cover;
+  object-fit: fill;
 }
 
 #cameraCanvas {
@@ -611,8 +611,8 @@ html, body {
 /* ==================== Librarian Workbench ==================== */
 .panel-librarian {
   position: sticky;
-  top: 128px;
-  max-height: calc(100vh - 148px);
+  top: calc(var(--topbar-h, 132px) + 12px);
+  max-height: calc(100vh - var(--topbar-h, 132px) - 28px);
   display: flex;
   flex-direction: column;
 }

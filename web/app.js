@@ -5,6 +5,8 @@
     playing: false,
     playTimer: null,
     reqSeq: 0,
+    modalReqSeq: 0,
+    modalOpen: false,
     ticketFilter: "PENDING_VERIFY",
     chatHistory: { reader: [], librarian: [] },
     streaming: { reader: false, librarian: false },
@@ -204,15 +206,9 @@
   }
 
   // ==================== Render Camera + Canvas Overlay ====================
-  function renderCamera() {
+  function drawCameraOverlay() {
     const snap = state.snap;
     if (!snap || !state.meta) return;
-
-    const img = $("cameraImg");
-    const targetSrc = snap.image_url;
-    if (!img.src.endsWith(targetSrc)) {
-      img.src = targetSrc;
-    }
 
     const canvas = $("cameraCanvas");
     const ctx = canvas.getContext("2d");
@@ -239,7 +235,14 @@
         ctx.closePath();
       };
 
-      for (const [sid, spec] of Object.entries(state.meta.roi_config.seats)) {
+      // Draw highlighted seat last so its border and label stay on top
+      const entries = Object.entries(state.meta.roi_config.seats).sort(([a], [b]) => {
+        const ah = a === state.highlightedSeat ? 1 : 0;
+        const bh = b === state.highlightedSeat ? 1 : 0;
+        return ah - bh;
+      });
+
+      for (const [sid, spec] of entries) {
         const st = seatById[sid];
         if (!st) continue;
         const deskPolys = Array.isArray(spec.desk_polys) && spec.desk_polys.length
@@ -268,8 +271,9 @@
         }
 
         const isHighlighted = state.highlightedSeat === sid;
-        // Draw composite person_polys outline (subtle unless highlighted/anomaly/PARTIAL)
-        for (const pp of personPolys) {
+        // Draw person_polys[0] outline (skip duplicate desk_polys[0] entry in person_polys[1])
+        const pList = deskPolys.length ? personPolys.slice(0, 1) : personPolys;
+        for (const pp of pList) {
           if (!pp || pp.length < 3) continue;
           drawPoly(pp);
           if (spec.person_only || !deskPolys.length) {
@@ -288,27 +292,45 @@
             ctx.setLineDash([]);
           } else {
             ctx.setLineDash([3, 3]);
-            ctx.lineWidth = 0.85;
-            ctx.strokeStyle = "rgba(56,189,248,0.42)";
+            ctx.lineWidth = 0.8;
+            ctx.strokeStyle = "rgba(56,189,248,0.38)";
             ctx.stroke();
             ctx.setLineDash([]);
           }
         }
 
-        // Draw desk_polys for FULL seats
-        for (const dp of deskPolys) {
-          if (!dp || dp.length < 3) continue;
+        // Draw desk_polys[0] filled + solid; desk_polys[1] (chair-bag sub-poly) thin dashed outline only
+        deskPolys.forEach((dp, idx) => {
+          if (!dp || dp.length < 3) return;
           drawPoly(dp);
-          ctx.fillStyle = fill;
-          ctx.fill();
-          ctx.lineWidth = isHighlighted ? 3.5 : 1.6;
-          ctx.strokeStyle = isHighlighted ? "#9e1b32" : stroke;
+          if (idx === 0) {
+            ctx.fillStyle = fill;
+            ctx.fill();
+            ctx.lineWidth = isHighlighted ? 3.5 : 1.6;
+            ctx.strokeStyle = isHighlighted ? "#9e1b32" : stroke;
+            ctx.stroke();
+          } else {
+            ctx.setLineDash([3, 3]);
+            ctx.lineWidth = isHighlighted ? 2.2 : 1.0;
+            ctx.strokeStyle = isHighlighted ? "#9e1b32" : "rgba(245,158,11,0.55)";
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+        });
+
+        // Draw head_poly dashed magenta when highlighted
+        if (isHighlighted && Array.isArray(spec.head_poly) && spec.head_poly.length >= 3) {
+          drawPoly(spec.head_poly);
+          ctx.setLineDash([3, 2]);
+          ctx.lineWidth = 2.0;
+          ctx.strokeStyle = "#ec4899";
           ctx.stroke();
+          ctx.setLineDash([]);
         }
 
         const cx = primaryPoly.reduce((a, p) => a + p[0], 0) / primaryPoly.length;
         const cy = primaryPoly.reduce((a, p) => a + p[1], 0) / primaryPoly.length;
-        const isFar = (spec.depth_rank || 0) < 38;
+        const isFar = (spec.depth_rank || 0) <= 44;
         const shortId = sid.split("-").pop() + (!isFar && spec.person_only ? "P" : "");
         ctx.font = isFar ? "bold 8.5px ui-monospace, monospace" : "bold 11px ui-monospace, monospace";
         ctx.textAlign = "center";
@@ -318,6 +340,27 @@
         ctx.fillStyle = "#ffffff";
         ctx.fillText(shortId, cx, cy + 3);
       }
+    }
+  }
+
+  function renderCamera() {
+    const snap = state.snap;
+    if (!snap || !state.meta) return;
+
+    const img = $("cameraImg");
+    const targetSrc = snap.image_url;
+    if (!img.src.endsWith(targetSrc)) {
+      img.onload = () => {
+        if (state.snap && state.snap.image_url === targetSrc) {
+          drawCameraOverlay();
+        }
+      };
+      img.src = targetSrc;
+      if (img.complete && img.naturalWidth > 0) {
+        drawCameraOverlay();
+      }
+    } else {
+      drawCameraOverlay();
     }
   }
 
@@ -336,7 +379,7 @@
     for (const s of snap.seats) {
       const pos = s.profile.layout_pos;
       const cell = document.createElement("button");
-      const col = pos.x <= 5 ? pos.x + 1 : pos.x + 1; // 1..6 left, 8..9 right
+      const col = pos.x + 1; // 1..6 left, 8..9 right
       const row = pos.y + 1;
       const monitored = s.vision_coverage === "FULL" || s.vision_coverage === "PARTIAL";
       const hasAnom = s.anomaly_code !== 0;
@@ -364,6 +407,7 @@
     const snap = state.snap;
     if (!snap) return;
     const list = $("ticketList");
+    const prevScrollTop = list.scrollTop;
     const filter = state.ticketFilter;
 
     const filtered = snap.tickets.filter((tk) => {
@@ -392,7 +436,8 @@
       .map((tk) => {
         const canReview = tk.status === "PENDING_VERIFY" || tk.status === "IN_GRACE";
         const safeRef =
-          typeof tk.evidence_img_ref === "string" && tk.evidence_img_ref.startsWith("/api/evidence/")
+          typeof tk.evidence_img_ref === "string" &&
+          /^\/api\/evidence\/\d+\/[A-Za-z0-9_-]+\.jpg$/.test(tk.evidence_img_ref)
             ? escapeHtml(tk.evidence_img_ref)
             : "";
         const safeSeat = escapeHtml(tk.seat_id);
@@ -473,6 +518,7 @@
     list.querySelectorAll("button[data-inspect]").forEach((btn) => {
       btn.addEventListener("click", () => openSeatModal(btn.dataset.inspect));
     });
+    list.scrollTop = prevScrollTop;
   }
 
   // ==================== Render Simulated Reader Info Center ====================
@@ -481,7 +527,7 @@
     if (!snap) return;
     const box = $("inboxList");
     if (!snap.messages.length) {
-      box.innerHTML = `<div class="empty-state">截至当前时刻（${fmtTime(snap.timestamp)}）尚未触发读者温和提醒；可跳转至 11:27 或 14:45 查看真实提醒记录。</div>`;
+      box.innerHTML = `<div class="empty-state">截至当前时刻（${escapeHtml(fmtTime(snap.timestamp))}）尚未触发读者温和提醒；可跳转至 11:27 或 14:45 查看真实提醒记录。</div>`;
       return;
     }
     box.innerHTML = snap.messages
@@ -498,9 +544,9 @@
             </div>
             ${
               resolved
-                ? `<div class="ticket-meta" style="color:#059669;font-weight:600">✓ ${escapeHtml(m.auto_resolve_reason)}（${fmtTime(m.auto_resolved_at)}）</div>`
+                ? `<div class="ticket-meta" style="color:#059669;font-weight:600">✓ ${escapeHtml(m.auto_resolve_reason)}（${escapeHtml(fmtTime(m.auto_resolved_at))}）</div>`
                 : m.grace_deadline
-                ? `<div class="ticket-meta">宽限期至 ${fmtTime(m.grace_deadline)} · 回座或刷闸机暂离将自动消警</div>`
+                ? `<div class="ticket-meta">宽限期至 ${escapeHtml(fmtTime(m.grace_deadline))} · 回座或刷闸机暂离将自动消警</div>`
                 : ""
             }
           </div>`;
@@ -517,13 +563,27 @@
   }
 
   // ==================== Seat Detail Modal ====================
+  function closeSeatModal() {
+    state.modalOpen = false;
+    state.modalReqSeq++;
+    $("seatModal").classList.add("hidden");
+    if (state.highlightedSeat !== null) {
+      state.highlightedSeat = null;
+      drawCameraOverlay();
+      renderFloorplan();
+    }
+  }
+
   async function openSeatModal(seatId) {
     state.highlightedSeat = seatId;
-    renderCamera();
+    state.modalOpen = true;
+    const reqSeq = ++state.modalReqSeq;
+    drawCameraOverlay();
     renderFloorplan();
 
     try {
       const detail = await apiJson(`/api/seats/${encodeURIComponent(seatId)}?window_min=240`);
+      if (reqSeq !== state.modalReqSeq || !state.modalOpen) return;
       if (detail.error || !detail.profile) {
         $("modalSeatTitle").textContent = seatId;
         $("modalSeatSub").textContent = "查询受限";
@@ -875,10 +935,22 @@
       });
     });
 
+    // Dynamic sticky offset so .panel-librarian never collides with wrapped .topbar
+    const topbarEl = document.querySelector(".topbar");
+    if (topbarEl) {
+      const syncTopbarH = () => {
+        document.documentElement.style.setProperty("--topbar-h", `${Math.ceil(topbarEl.getBoundingClientRect().height)}px`);
+      };
+      syncTopbarH();
+      if (typeof ResizeObserver !== "undefined") {
+        new ResizeObserver(syncTopbarH).observe(topbarEl);
+      }
+    }
+
     // Modal close
-    $("btnCloseModal").addEventListener("click", () => $("seatModal").classList.add("hidden"));
+    $("btnCloseModal").addEventListener("click", closeSeatModal);
     $("seatModal").addEventListener("click", (e) => {
-      if (e.target === $("seatModal")) $("seatModal").classList.add("hidden");
+      if (e.target === $("seatModal")) closeSeatModal();
     });
   }
 
