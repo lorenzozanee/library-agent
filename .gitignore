@@ -1,6 +1,7 @@
-# test folders
+# test & raw/cleaned competition data (contains real student PII & camera frames)
 test_cloud_server/
 test_yolo/
+data/
 
 # OS & editor
 .DS_Store

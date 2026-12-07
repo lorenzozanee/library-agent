@@ -1,10 +1,11 @@
 # AGENTS.md — library-agent（交我创智能体大赛代码仓库）
 
 ## 1. 项目定位与参考真相源
-- **赛事与团队**：交我创智能体大赛（ZAGENT 团队）——《图书馆自习座位智能感知与协同调度智能体》，首期试点聚焦**包玉刚图书馆 6 楼**。
+- **赛事与团队**：交我创智能体大赛（ZAGENT 团队）——《图书馆自习座位智能感知与协同调度智能体》。代码坚持**全馆通用框架 + 可插拔场景 Adapter**，决赛 Web 演示特殊化落地于**主馆 C200 东区（E 区，108 座，2026-10-29 实景数据回放）**。
 - **设计书真相源**：
   - 文档目录：`/Users/lorenzocaleb/Lorenzo/00000__sjtustudy/vibe_coding/交我创智能体大赛`
-  - 设计书：`/Users/lorenzocaleb/Lorenzo/00000__sjtustudy/vibe_coding/交我创智能体大赛/图书馆自习座位智能感知与协同调度智能体设计书.md`
+  - 通用架构设计书：`/Users/lorenzocaleb/Lorenzo/00000__sjtustudy/vibe_coding/交我创智能体大赛/图书馆自习座位智能感知与协同调度智能体设计书.md`
+  - C200 演示专项设计书：`/Users/lorenzocaleb/Lorenzo/00000__sjtustudy/vibe_coding/交我创智能体大赛/C200东区Web演示实施设计书.md`
 - **契约同步**：设计书定义的状态枚举、四表数据模型与工具签名作为本仓库唯一契约；若开发过程中需调整契约，同步更新设计书。
 
 ## 2. 产品边界与不可违背约束
