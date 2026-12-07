@@ -37,7 +37,7 @@ class RuleConfig:
         return cls(
             sample_interval_min=5,
             timing_tolerance_sec=15,
-            debounce_window_frames=2,
+            debounce_window_frames=1,  # 5-min sparse frames update in real time without 5-10min lag
             t1_min=10,
             t2_min=15,
             t3_min=45,

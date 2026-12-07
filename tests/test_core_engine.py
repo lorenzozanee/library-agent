@@ -23,7 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 class TestCoreDebouncerAndStateMachine(unittest.TestCase):
     def test_bidirectional_debounce_backtrack_and_merged_unoccupied(self) -> None:
-        cfg = RuleConfig.c200_5min_replay()
+        cfg = RuleConfig.production_1min()
         db = SeatVisionDebouncer(cfg)
         t0 = datetime(2026, 10, 29, 10, 0, 0)
 
@@ -253,6 +253,39 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         )
         self.assertEqual(st.anomaly_code, AnomalyCode.NORMAL)
         self.assertEqual(len(sm.tickets), 0)
+
+    def test_c200_5min_realtime_no_debounce_and_live_ticket_updates(self) -> None:
+        """5-min C200 config updates immediately (debounce=1) and live-updates/auto-resolves active tickets."""
+        cfg = RuleConfig.c200_5min_replay()
+        self.assertEqual(cfg.debounce_window_frames, 1)
+        db = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+        t0 = datetime(2026, 10, 29, 10, 0, 0)
+
+        # Single frame transition 1 -> 0 takes effect immediately (no 5-10 min debounce lag)
+        v0 = db.update(VisionSample("S1", t0, VisionState.OCCUPIED, 0.9), VisionCoverage.FULL)
+        self.assertEqual(v0.vision_state, VisionState.OCCUPIED)
+        v1 = db.update(VisionSample("S1", t0 + timedelta(minutes=5), VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+        self.assertEqual(v1.vision_state, VisionState.EMPTY)
+
+        # Build up to PENDING_VERIFY at +50m and +60m, then verify live frame update and instant auto-resolve on return
+        b_ci = lambda at: BookingSnapshot("S1", at, BookingStatus.CHECKED_IN, t0, "R1", "U1")
+        sm.step_seat(seat_id="S1", at=t0 + timedelta(minutes=5), frame_index=2, coverage=VisionCoverage.FULL, booking=b_ci(t0 + timedelta(minutes=5)), vision=v1)
+        for m, fidx in ((50, 11), (60, 13), (65, 14)):
+            tm = t0 + timedelta(minutes=m)
+            vm = db.update(VisionSample("S1", tm, VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+            sm.step_seat(seat_id="S1", at=tm, frame_index=fidx, coverage=VisionCoverage.FULL, booking=b_ci(tm), vision=vm)
+        self.assertEqual(len(sm.tickets), 1)
+        self.assertEqual(sm.tickets[0].status, TicketStatus.PENDING_VERIFY)
+        self.assertEqual(sm.tickets[0].frame_index, 14)
+        self.assertEqual(sm.tickets[0].evidence_img_ref, "/api/evidence/14/S1.jpg")
+
+        # Reader returns on next frame (15) -> immediately auto-resolves without waiting for a 2nd frame!
+        t70 = t0 + timedelta(minutes=70)
+        v_ret = db.update(VisionSample("S1", t70, VisionState.OCCUPIED, 0.92), VisionCoverage.FULL)
+        self.assertEqual(v_ret.vision_state, VisionState.OCCUPIED)
+        sm.step_seat(seat_id="S1", at=t70, frame_index=15, coverage=VisionCoverage.FULL, booking=b_ci(t70), vision=v_ret)
+        self.assertEqual(sm.tickets[0].status, TicketStatus.AUTO_RESOLVED)
 
     def test_reviewed_ticket_does_not_respawn_on_next_frame(self) -> None:
         cfg = RuleConfig.c200_5min_replay()

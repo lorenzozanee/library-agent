@@ -228,10 +228,19 @@ class AnomalyStateMachine:
                 state.anomaly_code = active_ticket.anomaly_code
                 return state
             else:
+                active_ticket.frame_index = frame_index
+                active_ticket.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
+                active_ticket.updated_at = at
+                active_ticket.confidence = vision.confidence
+                if active_ticket.created_at is not None:
+                    active_ticket.duration_min = max(
+                        active_ticket.duration_min,
+                        (at - active_ticket.created_at).total_seconds() / 60.0,
+                    )
                 state.anomaly_code = active_ticket.anomaly_code
                 return state
 
-        # Auto-resolve open PENDING_VERIFY for occupancy anomalies if seat clearly normalized
+        # Auto-resolve open PENDING_VERIFY whenever live visual or booking state recovers
         if active_ticket and active_ticket.status == TicketStatus.PENDING_VERIFY:
             if active_ticket.anomaly_code in (
                 AnomalyCode.CHECKED_IN_EMPTY,
@@ -240,23 +249,45 @@ class AnomalyStateMachine:
                 vision.vision_state == VisionState.OCCUPIED
                 or booking.booking_status != BookingStatus.CHECKED_IN
             ):
-                self._auto_resolve_ticket(active_ticket, at, "异常状态已自行恢复正常")
+                reason = (
+                    "视觉实时检出读者已回座，自动消警"
+                    if vision.vision_state == VisionState.OCCUPIED
+                    else f"预约状态已变更为 {booking.booking_status.value}，自动消警"
+                )
+                self._auto_resolve_ticket(active_ticket, at, reason)
                 state.active_ticket_id = None
                 active_ticket = None
             elif active_ticket.anomaly_code == AnomalyCode.UNRESERVED_ITEMS and (
-                vision.vision_state == VisionState.EMPTY
+                vision.vision_state != VisionState.ITEMS_ONLY
                 or booking.booking_status == BookingStatus.CHECKED_IN
             ):
-                self._auto_resolve_ticket(active_ticket, at, "桌面物品已清理或已被合法签到使用")
+                self._auto_resolve_ticket(active_ticket, at, "桌面物品已清理或座位状态已变更")
                 state.active_ticket_id = None
                 active_ticket = None
             elif active_ticket.anomaly_code == AnomalyCode.UNRESERVED_PERSON and (
                 vision.vision_state == VisionState.EMPTY
-                or booking.booking_status == BookingStatus.CHECKED_IN
+                or booking.booking_status in (BookingStatus.CHECKED_IN, BookingStatus.FREE)
             ):
                 self._auto_resolve_ticket(active_ticket, at, "占座冲突已解除")
                 state.active_ticket_id = None
                 active_ticket = None
+            elif active_ticket.anomaly_code == AnomalyCode.LEFT_WITHOUT_TEMP_LEAVE:
+                if vision.vision_state == VisionState.EMPTY or booking.booking_status == BookingStatus.CHECKED_IN:
+                    reason = (
+                        "桌面遗留物品已取走，座位恢复空置"
+                        if vision.vision_state == VisionState.EMPTY
+                        else "座位已被签到使用，自动消警"
+                    )
+                    self._auto_resolve_ticket(active_ticket, at, reason)
+                    state.active_ticket_id = None
+                    active_ticket = None
+                else:
+                    active_ticket.frame_index = frame_index
+                    active_ticket.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
+                    active_ticket.updated_at = at
+                    active_ticket.confidence = vision.confidence
+                    active_ticket.duration_min = (at - active_ticket.created_at).total_seconds() / 60.0
+                    state.anomaly_code = active_ticket.anomaly_code
 
         # ---------------------------------------------------------------------
         # 2) Anomaly 5: Left without temp-leave / forgotten items (FULL only)
@@ -401,6 +432,9 @@ class AnomalyStateMachine:
                 if existing.status in (TicketStatus.IN_GRACE, TicketStatus.PENDING_VERIFY):
                     existing.duration_min = (at - vision.vision_state_since).total_seconds() / 60.0
                     existing.updated_at = at
+                    existing.frame_index = frame_index
+                    existing.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
+                    existing.confidence = vision.confidence
                     state.anomaly_code = existing.anomaly_code
                     state.active_ticket_id = existing.ticket_id
                 return state
@@ -470,6 +504,9 @@ class AnomalyStateMachine:
                         if existing.status in (TicketStatus.IN_GRACE, TicketStatus.PENDING_VERIFY):
                             existing.duration_min = elapsed / 60.0
                             existing.updated_at = at
+                            existing.frame_index = frame_index
+                            existing.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
+                            existing.confidence = vision.confidence
                             state.anomaly_code = existing.anomaly_code
                             state.active_ticket_id = existing.ticket_id
                         return state
@@ -547,8 +584,13 @@ class AnomalyStateMachine:
                     if episode_id in self._episode_tickets:
                         existing = self._tickets[self._episode_tickets[episode_id]]
                         if existing.status in (TicketStatus.IN_GRACE, TicketStatus.PENDING_VERIFY):
+                            existing.anomaly_code = code
+                            existing.anomaly_title = title
                             existing.duration_min = elapsed / 60.0
                             existing.updated_at = at
+                            existing.frame_index = frame_index
+                            existing.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
+                            existing.confidence = vision.confidence
                             state.anomaly_code = existing.anomaly_code
                             state.active_ticket_id = existing.ticket_id
                         return state
