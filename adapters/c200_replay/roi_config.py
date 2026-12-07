@@ -43,14 +43,42 @@ def _interp_strip_polys(
     return polys
 
 
+def _shrink_quad(
+    poly: list[list[int]], inset_x: float = 0.0, inset_top: float = 0.0, inset_bot: float = 0.0
+) -> list[list[int]]:
+    """Shrink a 4-point perspective trapezoid inward along its local edges."""
+    if len(poly) != 4:
+        return [list(pt) for pt in poly]
+    tl, tr, br, bl = [np.array(p, dtype=np.float64) for p in poly]
+    top_v, bot_v = tr - tl, br - bl
+    top_len = max(1.0, float(np.linalg.norm(top_v)))
+    bot_len = max(1.0, float(np.linalg.norm(bot_v)))
+    ix_top = min(inset_x, top_len * 0.28)
+    ix_bot = min(inset_x, bot_len * 0.28)
+    tl2 = tl + top_v * (ix_top / top_len)
+    tr2 = tr - top_v * (ix_top / top_len)
+    bl2 = bl + bot_v * (ix_bot / bot_len)
+    br2 = br - bot_v * (ix_bot / bot_len)
+
+    lv, rv = bl2 - tl2, br2 - tr2
+    llen = max(1.0, float(np.linalg.norm(lv)))
+    rlen = max(1.0, float(np.linalg.norm(rv)))
+    it_l, ib_l = min(inset_top, llen * 0.30), min(inset_bot, llen * 0.30)
+    it_r, ib_r = min(inset_top, rlen * 0.30), min(inset_bot, rlen * 0.30)
+    tl3, bl3 = tl2 + lv * (it_l / llen), bl2 - lv * (ib_l / llen)
+    tr3, br3 = tr2 + rv * (it_r / rlen), br2 - rv * (ib_r / rlen)
+    return [[round(float(p[0])), round(float(p[1]))] for p in (tl3, tr3, br3, bl3)]
+
+
 def build_c200_roi_config() -> dict[str, Any]:
-    """Audited v5 compact composite ROI configuration for C201 SE camera (1280x720).
+    """Audited v6 compact non-bleeding composite ROI for C201 SE camera (1280x720).
 
     Covers 105 / 108 visible seats (39 FULL + 66 PARTIAL; only 001/002 top-edge BLIND
     and 103 left-clipped NO_CAMERA excluded):
-    - Tight, non-bleeding `person_polys` & `desk_polys` prevent empty seats from
-      absorbing neighboring laptops/cups/bags while keeping full person recall.
-    - Exposed FULL seats pair a tight desktop polygon (`desk_polys[0]`) with a dedicated
+    - Data-proven asymmetry: `person_polys` keep moderate overlap so leaning shoulders/arms
+      retain person recall, while FULL `desk_polys` are shrunk inward with horizontal
+      separation (6-8px gap) so neighboring items/bottles/bags do not bleed across seats.
+    - Exposed FULL seats pair a tight desktop polygon (`desk_polys[0]`) with a tightened
       in-seat chair-bag sub-polygon (`desk_polys[1]`) where visible.
     - High-partition peeking seats (e.g. `LC2-E-013` 6-point L-polygon, `LC2-E-021`)
       include clean `head_poly` + adjacent pillar `head_ref_poly` for illumination-normalized
@@ -233,11 +261,11 @@ def build_c200_roi_config() -> dict[str, Any]:
         head_ref_poly=[[890, 42], [910, 42], [910, 72], [890, 72]],
     )
 
-    # Cluster 3 (011/012 front, 009/010 back)
+    # Cluster 3 (011/012 front, 009/010 back; 012 bottom trimmed to avoid overlapping 014P)
     add_seat(
         "LC2-E-012",
         VisionCoverage.PARTIAL,
-        person_polys=[[[704, 48], [768, 46], [768, 83], [704, 85]]],
+        person_polys=[[[704, 48], [768, 46], [768, 75], [704, 77]]],
         desk_polys=[],
         depth_rank=38,
         zone_group="right_cluster_3_front",
@@ -349,7 +377,7 @@ def build_c200_roi_config() -> dict[str, Any]:
             [[38, 448], [159, 444], [138, 670], [14, 676]],
             [
                 [[44, 466], [156, 461], [144, 522], [32, 526]],
-                [[28, 535], [140, 530], [134, 668], [18, 674]],
+                [[38, 535], [132, 530], [126, 668], [28, 674]],
             ],
         ),
         (
@@ -357,7 +385,7 @@ def build_c200_roi_config() -> dict[str, Any]:
             [[143, 444], [275, 440], [255, 663], [122, 670]],
             [
                 [[150, 461], [271, 456], [260, 517], [138, 522]],
-                [[136, 530], [254, 524], [244, 660], [126, 668]],
+                [[148, 530], [246, 524], [236, 660], [138, 668]],
             ],
         ),
         (
@@ -365,7 +393,7 @@ def build_c200_roi_config() -> dict[str, Any]:
             [[259, 440], [412, 435], [395, 655], [239, 663]],
             [
                 [[265, 456], [408, 451], [398, 512], [254, 517]],
-                [[252, 524], [386, 518], [378, 652], [244, 658]],
+                [[266, 524], [376, 518], [368, 652], [258, 658]],
             ],
         ),
         (
@@ -373,7 +401,7 @@ def build_c200_roi_config() -> dict[str, Any]:
             [[396, 435], [556, 430], [542, 646], [379, 655]],
             [
                 [[404, 451], [552, 444], [542, 506], [394, 512]],
-                [[390, 518], [534, 512], [526, 642], [382, 648]],
+                [[414, 518], [526, 512], [518, 642], [406, 648]],
             ],
         ),
     ]
@@ -454,9 +482,9 @@ def build_c200_roi_config() -> dict[str, Any]:
             anchor_mode="upper",
         )
 
-    # --- Table 5 (Mid: 079..084 south FULL, 073..078 north PARTIAL) ---
+    # --- Table 5 (Mid: 079..084 south FULL, 073..078 north PARTIAL; south desk top lowered 4px off divider) ---
     t5_s_ts = [0.0, 0.16, 0.32, 0.49, 0.66, 0.83, 1.0]
-    t5_south_desks = _interp_strip_polys((248, 176), (618, 139), (242, 200), (614, 159), t5_s_ts, pad_x=2)
+    t5_south_desks = _interp_strip_polys((248, 180), (618, 143), (242, 200), (614, 159), t5_s_ts, pad_x=2)
     t5_south_persons = _interp_strip_polys((252, 164), (618, 130), (232, 240), (610, 208), t5_s_ts, pad_x=6)
     for sid, d_poly, p_poly in zip(
         ["LC2-E-079", "LC2-E-080", "LC2-E-081", "LC2-E-082", "LC2-E-083", "LC2-E-084"],
@@ -489,10 +517,10 @@ def build_c200_roi_config() -> dict[str, Any]:
             anchor_mode="upper",
         )
 
-    # --- Table 4 (Mid-far: 067..072 south FULL, 061..066 north PARTIAL) ---
+    # --- Table 4 (Mid-far: 067..072 south FULL, 061..066 north PARTIAL; south person top trimmed 5px off north row) ---
     t4_ts = [0.0, 0.16, 0.32, 0.49, 0.66, 0.83, 1.0]
     t4_south_desks = _interp_strip_polys((330, 110), (630, 81), (324, 126), (628, 96), t4_ts, pad_x=2)
-    t4_south_persons = _interp_strip_polys((330, 101), (630, 73), (316, 144), (624, 116), t4_ts, pad_x=4)
+    t4_south_persons = _interp_strip_polys((330, 106), (630, 78), (316, 144), (624, 116), t4_ts, pad_x=4)
     for sid, d_poly, p_poly in zip(
         ["LC2-E-067", "LC2-E-068", "LC2-E-069", "LC2-E-070", "LC2-E-071", "LC2-E-072"],
         t4_south_desks,
@@ -555,9 +583,9 @@ def build_c200_roi_config() -> dict[str, Any]:
             anchor_mode="upper",
         )
 
-    # --- Table 2 (Far: ALL 12 seats 037..048 PARTIAL) ---
+    # --- Table 2 (Far: ALL 12 seats 037..048 PARTIAL; south bottom trimmed 4px off Table 3 north) ---
     t2_ts = [0.0, 0.165, 0.33, 0.495, 0.665, 0.835, 1.0]
-    t2_south_polys = _interp_strip_polys((434, 34), (648, 20), (430, 48), (646, 34), t2_ts, pad_x=2)
+    t2_south_polys = _interp_strip_polys((434, 34), (648, 20), (430, 44), (646, 30), t2_ts, pad_x=2)
     for sid, p_poly in zip(
         ["LC2-E-043", "LC2-E-044", "LC2-E-045", "LC2-E-046", "LC2-E-047", "LC2-E-048"],
         t2_south_polys,
@@ -619,6 +647,20 @@ def build_c200_roi_config() -> dict[str, Any]:
             anchor_mode="upper",
         )
 
+    # Systematic inward horizontal shrink on FULL desk_polys (6-8px inter-seat gap)
+    # while keeping person_polys overlap intact for shoulder/arm recall.
+    for spec in seats.values():
+        if spec["vision_coverage"] != VisionCoverage.FULL.value or not spec["desk_polys"]:
+            continue
+        dr = int(spec["depth_rank"])
+        scale = 1.0 if dr >= 85 else (0.75 if dr >= 60 else 0.50)
+        spec["desk_polys"][0] = _shrink_quad(spec["desk_polys"][0], inset_x=4.0 * scale)
+        spec["desk_poly"] = spec["desk_polys"][0]
+        if len(spec["desk_polys"]) > 1:
+            spec["desk_polys"][1] = _shrink_quad(spec["desk_polys"][1], inset_x=4.0 * scale)
+        if len(spec["person_polys"]) > 1:
+            spec["person_polys"][1] = spec["desk_polys"][0]
+
     # Coverage map for all 108 seats (105 monitored + 2 top-edge BLIND 001/002 + 1 left-clipped NO_CAMERA 103)
     all_coverages: dict[str, str] = {}
     no_camera_seats = {"LC2-E-103"}
@@ -636,7 +678,7 @@ def build_c200_roi_config() -> dict[str, Any]:
         "zone": "C200-东区（E）",
         "image_width": 1280,
         "image_height": 720,
-        "roi_version": "v5_compact_composite_105seats",
+        "roi_version": "v6_compact_nonbleeding_105seats",
         "summary": {
             "total_zone_seats": 108,
             "monitored_seats": len(seats),
@@ -692,7 +734,7 @@ def render_roi_overlay(image_path: Path, roi_config: dict[str, Any], output_path
     cv2.rectangle(blended, (10, 8), (740, 34), (0, 0, 0), -1)
     cv2.putText(
         blended,
-        f"v5 Compact Composite ROI ({roi_config['summary']['monitored_seats']} seats: {roi_config['summary']['full_seats']} FULL + {roi_config['summary']['partial_seats']} PARTIAL)",
+        f"v6 Non-Bleeding Composite ROI ({roi_config['summary']['monitored_seats']} seats: {roi_config['summary']['full_seats']} FULL + {roi_config['summary']['partial_seats']} PARTIAL)",
         (16, 26),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.46,
@@ -714,8 +756,8 @@ def main() -> None:
     save_c200_seat_profiles(cleaned_dir / "c200_seat_profiles.json", roi_coverages=roi_cfg["all_seat_coverages"])
 
     for src, dst in [
-        ("2026-10-29_08-05-43_001.jpg", "roi_overlay_v5_001.jpg"),
-        ("2026-10-29_14-45-27_080.jpg", "roi_overlay_v5_080.jpg"),
+        ("2026-10-29_08-05-43_001.jpg", "roi_overlay_v6_001.jpg"),
+        ("2026-10-29_14-45-27_080.jpg", "roi_overlay_v6_080.jpg"),
     ]:
         render_roi_overlay(root / "data/pic_clean" / src, roi_cfg, cleaned_dir / dst)
 

@@ -69,19 +69,25 @@ def evaluate_models_against_ground_truth(cleaned_dir: Path) -> dict[str, Any]:
 
         total = 0
         correct = 0
+        missing_samples = 0
+        excl_ref_total = excl_ref_correct = 0
+        excl_ref_core_total = excl_ref_core_correct = 0
         full_total = full_correct = 0
         partial_total = partial_correct = 0
         core_total = core_correct = 0
         conf_mat: Counter[tuple[int, int]] = Counter()  # (gt, pred)
         per_frame: dict[str, Any] = {}
+        ref_frames = {"1", str(len(manifest["frames"]))}
 
         for fidx_str in sorted(merged_gt.keys(), key=int):
             gt_seats = merged_gt[fidx_str]
             pred_seats = pred_by_idx.get(fidx_str, {})
             f_tot = f_ok = 0
             mismatches = []
+            is_ref_frame = fidx_str in ref_frames
             for sid, gt_val in gt_seats.items():
                 if sid not in pred_seats or sid not in roi_seats:
+                    missing_samples += 1
                     continue
                 pred_val = int(pred_seats[sid]["vision_state"])
                 total += 1
@@ -94,10 +100,19 @@ def evaluate_models_against_ground_truth(cleaned_dir: Path) -> dict[str, Any]:
                 else:
                     mismatches.append({"seat_id": sid, "gt": gt_val, "pred": pred_val})
 
+                if not is_ref_frame:
+                    excl_ref_total += 1
+                    if is_ok:
+                        excl_ref_correct += 1
+
                 if int(roi_seats[sid].get("depth_rank", 0)) >= 44:
                     core_total += 1
                     if is_ok:
                         core_correct += 1
+                    if not is_ref_frame:
+                        excl_ref_core_total += 1
+                        if is_ok:
+                            excl_ref_core_correct += 1
 
                 if roi_seats[sid]["person_only"]:
                     partial_total += 1
@@ -145,9 +160,12 @@ def evaluate_models_against_ground_truth(cleaned_dir: Path) -> dict[str, Any]:
             "model_name": m,
             "avg_ms_per_frame": vis.get("avg_ms_per_frame"),
             "total_samples": total,
+            "missing_samples": missing_samples,
             "correct_samples": correct,
             "accuracy": round(correct / max(1, total), 4),
+            "excl_ref_accuracy": round(excl_ref_correct / max(1, excl_ref_total), 4),
             "core_accuracy": round(core_correct / max(1, core_total), 4),
+            "excl_ref_core_accuracy": round(excl_ref_core_correct / max(1, excl_ref_core_total), 4),
             "full_accuracy": round(full_correct / max(1, full_total), 4),
             "partial_accuracy": round(partial_correct / max(1, partial_total), 4),
             "macro_f1": round(sum(f1_vals) / max(1, len(f1_vals)), 4),
@@ -178,13 +196,16 @@ def main() -> None:
     compact = {
         m: {
             "accuracy": v["accuracy"],
+            "excl_ref_acc": v["excl_ref_accuracy"],
             "core_acc": v["core_accuracy"],
             "full_acc": v["full_accuracy"],
             "partial_acc": v["partial_accuracy"],
             "macro_f1": v["macro_f1"],
-            "person_rec": v["person_recall"],
             "person_prec": v["person_precision"],
+            "person_rec": v["person_recall"],
+            "items_prec": v["items_precision"],
             "items_rec": v["items_recall"],
+            "missing": v["missing_samples"],
             "avg_ms": v["avg_ms_per_frame"],
         }
         for m, v in report["models"].items()

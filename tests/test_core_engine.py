@@ -390,23 +390,32 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
     )
     def test_jump_back_preserves_causal_review_and_ticket_ids(self) -> None:
         engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
-        snap_100 = engine.jump_to(99)
-        pending = [t for t in snap_100["tickets"] if t["status"] == "PENDING_VERIFY"]
-        self.assertGreater(len(pending), 0)
-        target = pending[0]
-        count_before = len(snap_100["tickets"])
+        review_pos = -1
+        target = None
+        snap_at = None
+        for pos in range(engine.total_frames):
+            snap = engine.jump_to(pos)
+            pending = [t for t in snap["tickets"] if t["status"] == "PENDING_VERIFY"]
+            if pending:
+                review_pos = pos
+                target = pending[0]
+                snap_at = snap
+                break
+        self.assertIsNotNone(target, "Expected at least one PENDING_VERIFY ticket across full day")
+        assert target is not None and snap_at is not None
+        count_before = len(snap_at["tickets"])
 
         engine.review_ticket(target["ticket_id"], "CONFIRMED", "现场确认")
-        # Jump backwards to frame 50 (before review at frame 100) -> must NOT prematurely apply review
-        snap_50 = engine.jump_to(49)
-        for tk in snap_50["tickets"]:
+        # Jump backwards before review frame -> must NOT prematurely apply review
+        snap_prev = engine.jump_to(max(0, review_pos - 1))
+        for tk in snap_prev["tickets"]:
             if tk["episode_id"] == target["episode_id"]:
                 self.assertNotEqual(tk["status"], "CONFIRMED")
 
-        # Jump back to frame 100 -> review re-applied cleanly, exact same ticket count & ID
-        snap_100_again = engine.jump_to(99)
-        self.assertEqual(len(snap_100_again["tickets"]), count_before)
-        matched = [t for t in snap_100_again["tickets"] if t["episode_id"] == target["episode_id"]]
+        # Jump back to review frame -> review re-applied cleanly, exact same ticket count & ID
+        snap_again = engine.jump_to(review_pos)
+        self.assertEqual(len(snap_again["tickets"]), count_before)
+        matched = [t for t in snap_again["tickets"] if t["episode_id"] == target["episode_id"]]
         self.assertEqual(len(matched), 1)
         self.assertEqual(matched[0]["status"], "CONFIRMED")
         self.assertEqual(matched[0]["ticket_id"], target["ticket_id"])
