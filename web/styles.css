@@ -835,6 +835,9 @@ html, body {
   flex-direction: column;
   gap: 5px;
   font-size: 12px;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .trace-step {
@@ -842,6 +845,15 @@ html, body {
   align-items: baseline;
   gap: 7px;
   color: var(--ink-muted);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.trace-step > span:last-child {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .trace-badge {
@@ -936,8 +948,46 @@ html, body {
 .agent-answer {
   font-size: 13.5px;
   color: var(--ink);
-  white-space: pre-wrap;
-  line-height: 1.6;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.agent-answer p {
+  margin: 0 0 6px;
+}
+
+.agent-answer p:last-child {
+  margin-bottom: 0;
+}
+
+.agent-answer ul, .agent-answer ol {
+  margin: 4px 0 6px 18px;
+}
+
+.agent-answer li {
+  margin-bottom: 3px;
+}
+
+.agent-answer code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  background: #f1f5f9;
+  color: var(--sjtu);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.agent-answer hr {
+  border: none;
+  border-top: 1px dashed var(--border-strong);
+  margin: 8px 0;
+}
+
+.msg-agent, .chat-feed, .welcome-bubble {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .chat-form {
@@ -1133,6 +1183,9 @@ html, body {
   .workspace[data-mobile-tab="reader"] .panel-reader-chat {
     display: flex !important;
     flex-direction: column;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
     height: auto;
     min-height: 62vh;
   }
@@ -1142,6 +1195,9 @@ html, body {
   .workspace[data-mobile-tab="inbox"] .panel-inbox {
     display: flex !important;
     flex-direction: column;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
     height: auto;
     min-height: 62vh;
   }

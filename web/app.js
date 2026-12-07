@@ -34,6 +34,57 @@
       .replace(/"/g, "&quot;");
   }
 
+  function renderSafeMarkdown(md) {
+    const escaped = escapeHtml(md || "");
+    const lines = escaped.split("\n");
+    const out = [];
+    let inList = false;
+    const inline = (t) =>
+      t
+        .replace(/`([^`]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) {
+        if (inList) {
+          out.push("</ul>");
+          inList = false;
+        }
+        continue;
+      }
+      if (/^---+$/.test(line)) {
+        if (inList) {
+          out.push("</ul>");
+          inList = false;
+        }
+        out.push("<hr/>");
+        continue;
+      }
+      const listMatch = line.match(/^[-*•]\s+(.*)$/);
+      if (listMatch) {
+        if (!inList) {
+          out.push("<ul>");
+          inList = true;
+        }
+        out.push(`<li>${inline(listMatch[1])}</li>`);
+        continue;
+      }
+      if (inList) {
+        out.push("</ul>");
+        inList = false;
+      }
+      const hMatch = line.match(/^#{1,4}\s+(.*)$/);
+      if (hMatch) {
+        out.push(`<p><strong>${inline(hMatch[1])}</strong></p>`);
+      } else {
+        out.push(`<p>${inline(line)}</p>`);
+      }
+    }
+    if (inList) out.push("</ul>");
+    return out.join("");
+  }
+
   // ==================== Render Header & KPIs ====================
   function renderHeaderAndKpi() {
     const snap = state.snap;
@@ -461,11 +512,11 @@
             });
           } else if (evt.type === "delta") {
             if (!answerStarted) {
-              ansEl.textContent = "";
+              ansEl.innerHTML = "";
               answerStarted = true;
             }
             fullAnswer += evt.data.text || "";
-            ansEl.textContent = fullAnswer;
+            ansEl.innerHTML = renderSafeMarkdown(fullAnswer);
           } else if (evt.type === "done") {
             traceEl.insertAdjacentHTML(
               "beforeend",
