@@ -177,7 +177,8 @@ class LibraryReplayEngine:
                 debounced = self._debouncer.update(sample, cov)
 
             roi_spec = self._roi_seats.get(sid)
-            allow_absence_alert = bool(roi_spec and int(roi_spec.get("depth_rank", 0)) >= 44)
+            depth_rank = int(roi_spec.get("depth_rank", 0)) if roi_spec else 0
+            allow_absence_alert = bool(roi_spec and depth_rank >= 44)
             st = self._sm.step_seat(
                 seat_id=sid,
                 at=at,
@@ -186,6 +187,7 @@ class LibraryReplayEngine:
                 booking=booking,
                 vision=debounced,
                 allow_absence_alert=allow_absence_alert,
+                depth_rank=depth_rank,
             )
             self._seat_history[sid].append(
                 FrameHistoryEntry(

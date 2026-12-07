@@ -5,7 +5,7 @@ import threading
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -163,13 +163,16 @@ def get_evidence_crop(frame_index: int, seat_id: str) -> Response:
 
 
 @app.get("/api/seats/{seat_id}")
-def get_seat_detail(seat_id: str, window_min: int = 180) -> dict[str, Any]:
+def get_seat_detail(seat_id: str, window_min: int = Query(default=180, ge=5, le=840)) -> dict[str, Any]:
     with _lock:
-        return _registry.execute(
-            "librarian",
-            "get_seat_detail_and_history",
-            {"seat_id": seat_id, "window_min": window_min},
-        )
+        try:
+            return _registry.execute(
+                "librarian",
+                "get_seat_detail_and_history",
+                {"seat_id": seat_id, "window_min": window_min},
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/tickets/{ticket_id}/review")
@@ -180,7 +183,8 @@ def review_ticket(ticket_id: str, req: TicketReviewRequest) -> dict[str, Any]:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            status_code = 409 if "already closed" in str(exc) else 400
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
         return {"ticket": tk.to_dict(), "snapshot": _engine.get_snapshot()}
 
 

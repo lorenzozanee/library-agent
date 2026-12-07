@@ -145,6 +145,55 @@ class AnomalyStateMachine:
                 m.auto_resolved_at = at
                 m.auto_resolve_reason = reason
 
+    def _close_active_if_superseded(
+        self, seat_id: str, new_episode_id: str, at: datetime, reason: str
+    ) -> None:
+        """Close any currently active ticket before opening a different episode on the same seat."""
+        existing = self._get_active_ticket(seat_id)
+        if existing is not None and existing.episode_id != new_episode_id:
+            self._auto_resolve_ticket(existing, at, reason)
+            st = self._states.get(seat_id)
+            if st and st.active_ticket_id == existing.ticket_id:
+                st.active_ticket_id = None
+
+    def _compute_ep34_metrics(
+        self,
+        seat_id: str,
+        coverage: VisionCoverage,
+        booking: BookingSnapshot,
+        vision: DebouncedVisionSnapshot,
+        at: datetime,
+    ) -> tuple[datetime, float, AnomalyCode, int, str, str]:
+        unocc_start = vision.unoccupied_since or vision.vision_state_since
+        eff_start = (
+            max(unocc_start, booking.booking_status_since)
+            if booking.booking_status_since is not None
+            else unocc_start
+        )
+        elapsed = max(0.0, (at - eff_start).total_seconds())
+        is_partial = coverage == VisionCoverage.PARTIAL
+        if vision.vision_state == VisionState.ITEMS_ONLY and not is_partial:
+            code = AnomalyCode.CHECKED_IN_LONG_LEAVE
+            threshold = self._config.t4_min
+            title = "长时间离座（签完留物）"
+            reminder_body = (
+                f"系统检测到您预约的 {seat_id} 已离座约 {elapsed/60:.0f} 分钟且桌面留有物品。"
+                f"如暂时离开请在交我办办理暂离，或于 {self._config.grace_period_min} 分钟内返回座位。"
+            )
+        else:
+            code = AnomalyCode.CHECKED_IN_EMPTY
+            threshold = self._config.t3_min
+            title = (
+                "已签到长时间未见在座（高隔板遮挡，桌面是否留物需现场确认）"
+                if is_partial
+                else "预约未使用（签完空座）"
+            )
+            reminder_body = (
+                f"系统检测到您已签到的 {seat_id} 已约 {elapsed/60:.0f} 分钟未见在座。"
+                f"如仍需使用请于 {self._config.grace_period_min} 分钟内返回，或办理暂离/签退释放座位。"
+            )
+        return eff_start, elapsed, code, threshold, title, reminder_body
+
     def step_seat(
         self,
         *,
@@ -155,6 +204,7 @@ class AnomalyStateMachine:
         booking: BookingSnapshot,
         vision: Optional[DebouncedVisionSnapshot],
         allow_absence_alert: bool = True,
+        depth_rank: int = 100,
     ) -> SeatRealtimeState:
         prev = self._states.get(seat_id)
         prev_booking_status = prev.booking_status if prev else None
@@ -191,86 +241,149 @@ class AnomalyStateMachine:
         if coverage in (VisionCoverage.BLIND, VisionCoverage.NO_CAMERA) or vision is None:
             return state
 
-        # Pause anomaly triggers on persistent UNCERTAIN (-1)
-        if vision.vision_state == VisionState.UNCERTAIN or vision.health_alert:
-            return state
-
         active_ticket = self._get_active_ticket(seat_id)
+
+        # Pause new visual anomaly triggers on persistent UNCERTAIN (-1),
+        # while still honoring booking-side auto-resolution of existing tickets.
+        if vision.vision_state == VisionState.UNCERTAIN or vision.health_alert:
+            if active_ticket is not None:
+                token_changed = bool(
+                    active_ticket.reservation_token
+                    and booking.reservation_token != active_ticket.reservation_token
+                )
+                if active_ticket.anomaly_code in (
+                    AnomalyCode.CHECKED_IN_EMPTY,
+                    AnomalyCode.CHECKED_IN_LONG_LEAVE,
+                ) and (booking.booking_status != BookingStatus.CHECKED_IN or token_changed):
+                    self._auto_resolve_ticket(
+                        active_ticket,
+                        at,
+                        f"预约状态已变更为 {booking.booking_status.value}，自动消警",
+                    )
+                    state.active_ticket_id = None
+                elif active_ticket.anomaly_code in (
+                    AnomalyCode.UNRESERVED_ITEMS,
+                    AnomalyCode.UNRESERVED_PERSON,
+                    AnomalyCode.LEFT_WITHOUT_TEMP_LEAVE,
+                ) and booking.booking_status == BookingStatus.CHECKED_IN:
+                    self._auto_resolve_ticket(active_ticket, at, "座位已被签到使用，自动消警")
+                    state.active_ticket_id = None
+            return state
 
         # ---------------------------------------------------------------------
         # 1) Manage existing IN_GRACE ticket (auto-resolve or escalate)
         # ---------------------------------------------------------------------
         if active_ticket and active_ticket.status == TicketStatus.IN_GRACE:
-            if vision.vision_state == VisionState.OCCUPIED:
+            token_changed = bool(
+                active_ticket.reservation_token
+                and booking.reservation_token != active_ticket.reservation_token
+            )
+            if vision.vision_state == VisionState.OCCUPIED and vision.confidence >= 0.35:
                 self._auto_resolve_ticket(active_ticket, at, "读者已在宽限期内回到座位（视觉检出有人）")
                 state.active_ticket_id = None
                 active_ticket = None
-            elif booking.booking_status in (BookingStatus.TEMP_LEAVE, BookingStatus.FREE):
-                self._auto_resolve_ticket(
-                    active_ticket,
-                    at,
-                    f"读者已在宽限期内变更状态为 {booking.booking_status.value}",
-                )
-                state.active_ticket_id = None
-                active_ticket = None
-            elif (
-                active_ticket.reminder_sent_at is not None
-                and self._reached(
-                    (at - active_ticket.reminder_sent_at).total_seconds(),
-                    self._config.grace_period_min,
-                )
-            ):
-                active_ticket.status = TicketStatus.PENDING_VERIFY
-                active_ticket.updated_at = at
-                active_ticket.frame_index = frame_index
-                active_ticket.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
-                active_ticket.summary += f"；宽限期（{self._config.grace_period_min}分钟）已满仍未归，已转馆员人工终审。"
-                state.anomaly_code = active_ticket.anomaly_code
-                return state
-            else:
-                active_ticket.frame_index = frame_index
-                active_ticket.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
-                active_ticket.updated_at = at
-                active_ticket.confidence = vision.confidence
-                if active_ticket.created_at is not None:
-                    active_ticket.duration_min = max(
-                        active_ticket.duration_min,
-                        (at - active_ticket.created_at).total_seconds() / 60.0,
-                    )
-                state.anomaly_code = active_ticket.anomaly_code
-                return state
-
-        # Auto-resolve open PENDING_VERIFY whenever live visual or booking state recovers
-        if active_ticket and active_ticket.status == TicketStatus.PENDING_VERIFY:
-            if active_ticket.anomaly_code in (
-                AnomalyCode.CHECKED_IN_EMPTY,
-                AnomalyCode.CHECKED_IN_LONG_LEAVE,
-            ) and (
-                vision.vision_state == VisionState.OCCUPIED
-                or booking.booking_status != BookingStatus.CHECKED_IN
-            ):
+            elif booking.booking_status != BookingStatus.CHECKED_IN or token_changed:
                 reason = (
-                    "视觉实时检出读者已回座，自动消警"
-                    if vision.vision_state == VisionState.OCCUPIED
-                    else f"预约状态已变更为 {booking.booking_status.value}，自动消警"
+                    f"读者已在宽限期内变更状态为 {booking.booking_status.value}"
+                    if not token_changed
+                    else "原预约已释放或切换为新预约，宽限工单自动消警"
                 )
                 self._auto_resolve_ticket(active_ticket, at, reason)
                 state.active_ticket_id = None
                 active_ticket = None
-            elif active_ticket.anomaly_code == AnomalyCode.UNRESERVED_ITEMS and (
-                vision.vision_state != VisionState.ITEMS_ONLY
-                or booking.booking_status == BookingStatus.CHECKED_IN
+                # Do NOT early-return so same-frame Anomaly 5 / EP1C can still evaluate!
+            else:
+                if vision.vision_state != VisionState.OCCUPIED:
+                    _, elapsed, live_code, _, live_title, _ = self._compute_ep34_metrics(
+                        seat_id, coverage, booking, vision, at
+                    )
+                    active_ticket.anomaly_code = live_code
+                    active_ticket.anomaly_title = live_title
+                    active_ticket.duration_min = max(active_ticket.duration_min, elapsed / 60.0)
+                    active_ticket.confidence = vision.confidence
+                    active_ticket.frame_index = frame_index
+                    active_ticket.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
+                active_ticket.updated_at = at
+                if (
+                    active_ticket.reminder_sent_at is not None
+                    and self._reached(
+                        (at - active_ticket.reminder_sent_at).total_seconds(),
+                        self._config.grace_period_min,
+                    )
+                ):
+                    active_ticket.status = TicketStatus.PENDING_VERIFY
+                    active_ticket.summary += f"；宽限期（{self._config.grace_period_min}分钟）已满仍未归，已转馆员人工终审。"
+                state.anomaly_code = active_ticket.anomaly_code
+                return state
+
+        # Auto-resolve or live-sync open PENDING_VERIFY whenever visual/booking state shifts
+        if active_ticket and active_ticket.status == TicketStatus.PENDING_VERIFY:
+            token_changed = bool(
+                active_ticket.reservation_token
+                and booking.reservation_token != active_ticket.reservation_token
+            )
+            if active_ticket.anomaly_code in (
+                AnomalyCode.CHECKED_IN_EMPTY,
+                AnomalyCode.CHECKED_IN_LONG_LEAVE,
             ):
-                self._auto_resolve_ticket(active_ticket, at, "桌面物品已清理或座位状态已变更")
-                state.active_ticket_id = None
-                active_ticket = None
-            elif active_ticket.anomaly_code == AnomalyCode.UNRESERVED_PERSON and (
-                vision.vision_state == VisionState.EMPTY
-                or booking.booking_status in (BookingStatus.CHECKED_IN, BookingStatus.FREE)
-            ):
-                self._auto_resolve_ticket(active_ticket, at, "占座冲突已解除")
-                state.active_ticket_id = None
-                active_ticket = None
+                rechecked_in = bool(
+                    booking.booking_status_since is not None
+                    and booking.booking_status_since > active_ticket.created_at
+                )
+                returned = vision.vision_state == VisionState.OCCUPIED and vision.confidence >= 0.35
+                if (
+                    returned
+                    or booking.booking_status != BookingStatus.CHECKED_IN
+                    or token_changed
+                    or rechecked_in
+                ):
+                    reason = (
+                        "视觉实时检出读者已回座，自动消警"
+                        if returned
+                        else (
+                            "预约已切换或重新签到，旧工单自动消警"
+                            if (token_changed or rechecked_in)
+                            else f"预约状态已变更为 {booking.booking_status.value}，自动消警"
+                        )
+                    )
+                    self._auto_resolve_ticket(active_ticket, at, reason)
+                    state.active_ticket_id = None
+                    active_ticket = None
+                elif vision.vision_state == VisionState.OCCUPIED:
+                    # Low-confidence single-frame flicker (<0.35): keep ticket & badge alive
+                    state.anomaly_code = active_ticket.anomaly_code
+            elif active_ticket.anomaly_code == AnomalyCode.UNRESERVED_ITEMS:
+                if (
+                    vision.vision_state != VisionState.ITEMS_ONLY
+                    or booking.booking_status == BookingStatus.CHECKED_IN
+                ):
+                    self._auto_resolve_ticket(active_ticket, at, "桌面物品已清理或座位状态已变更")
+                    state.active_ticket_id = None
+                    active_ticket = None
+                elif booking.booking_status == BookingStatus.RESERVED_UNCHECKED:
+                    # Keep live-synced while awaiting check-in unless superseded by EP1C below
+                    active_ticket.duration_min = (at - vision.vision_state_since).total_seconds() / 60.0
+                    active_ticket.updated_at = at
+                    active_ticket.frame_index = frame_index
+                    active_ticket.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
+                    active_ticket.confidence = vision.confidence
+                    state.anomaly_code = active_ticket.anomaly_code
+            elif active_ticket.anomaly_code == AnomalyCode.UNRESERVED_PERSON:
+                if (
+                    vision.vision_state == VisionState.EMPTY
+                    or booking.booking_status in (BookingStatus.CHECKED_IN, BookingStatus.FREE)
+                    or token_changed
+                ):
+                    self._auto_resolve_ticket(active_ticket, at, "占座冲突已解除或预约已变更")
+                    state.active_ticket_id = None
+                    active_ticket = None
+                elif booking.booking_status == BookingStatus.RESERVED_UNCHECKED:
+                    active_ticket.duration_min = (at - vision.vision_state_since).total_seconds() / 60.0
+                    active_ticket.updated_at = at
+                    active_ticket.frame_index = frame_index
+                    active_ticket.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
+                    active_ticket.confidence = vision.confidence
+                    state.anomaly_code = active_ticket.anomaly_code
             elif active_ticket.anomaly_code == AnomalyCode.LEFT_WITHOUT_TEMP_LEAVE:
                 if vision.vision_state == VisionState.EMPTY or booking.booking_status == BookingStatus.CHECKED_IN:
                     reason = (
@@ -326,10 +439,7 @@ class AnomalyStateMachine:
                 )
                 if (
                     self._config.anomaly5_recheck_mode == "high_conf_single"
-                    and (
-                        vision.confidence >= self._config.anomaly5_high_conf_threshold
-                        or vision.vision_state == VisionState.ITEMS_ONLY
-                    )
+                    and vision.confidence >= self._config.anomaly5_high_conf_threshold
                 ):
                     trigger_a5_ctx = ctx
                 else:
@@ -337,6 +447,7 @@ class AnomalyStateMachine:
 
             if trigger_a5_ctx is not None:
                 episode_id = f"EP5-{seat_id}-{trigger_a5_ctx.prev_token or 'NA'}-{int(at.timestamp())}"
+                self._close_active_if_superseded(seat_id, episode_id, at, "已转为释放留物工单（Anomaly 5）")
                 cooldown_until = at + timedelta(minutes=self._config.anomaly5_to_2_cooldown_min)
                 self._anomaly5_cooldown_until[seat_id] = cooldown_until
 
@@ -419,14 +530,18 @@ class AnomalyStateMachine:
             )
             or (a5_cooldown_until is not None and at < a5_cooldown_until)
         )
+        squatter_conf_ok = depth_rank >= 30 or vision.confidence >= 0.35
         if (
             not in_a5_items_cooldown
+            and squatter_conf_ok
             and booking.booking_status == BookingStatus.RESERVED_UNCHECKED
             and vision.vision_state in allowed_squatter_states
             and booking.reservation_created_at is not None
             and vision.vision_state_since < booking.reservation_created_at
         ):
-            episode_id = f"EP1C-{seat_id}-{booking.reservation_token or int(vision.vision_state_since.timestamp())}"
+            episode_id = (
+                f"EP1C-{seat_id}-{booking.reservation_token or 'NA'}-{int(vision.vision_state_since.timestamp())}"
+            )
             if episode_id in self._episode_tickets:
                 existing = self._tickets[self._episode_tickets[episode_id]]
                 if existing.status in (TicketStatus.IN_GRACE, TicketStatus.PENDING_VERIFY):
@@ -439,6 +554,7 @@ class AnomalyStateMachine:
                     state.active_ticket_id = existing.ticket_id
                 return state
 
+            self._close_active_if_superseded(seat_id, episode_id, at, "升级为新预约霸座冲突工单")
             state.anomaly_code = AnomalyCode.UNRESERVED_PERSON
             dur_min = (at - vision.vision_state_since).total_seconds() / 60.0
             tk = VerifyTicket(
@@ -511,6 +627,7 @@ class AnomalyStateMachine:
                             state.active_ticket_id = existing.ticket_id
                         return state
 
+                    self._close_active_if_superseded(seat_id, episode_id, at, "转为无约物品占座工单")
                     state.anomaly_code = AnomalyCode.UNRESERVED_ITEMS
                     dur_min = elapsed / 60.0
                     tk = VerifyTicket(
@@ -545,56 +662,30 @@ class AnomalyStateMachine:
         # ---------------------------------------------------------------------
         if booking.booking_status == BookingStatus.CHECKED_IN and allow_absence_alert:
             if vision.vision_state in (VisionState.EMPTY, VisionState.ITEMS_ONLY):
-                # Intersection duration prevents false alarm right after check-in and 0<->2 resets
-                unocc_start = vision.unoccupied_since or vision.vision_state_since
-                eff_start = (
-                    max(unocc_start, booking.booking_status_since)
-                    if booking.booking_status_since is not None
-                    else unocc_start
+                eff_start, elapsed, code, threshold, title, reminder_body = self._compute_ep34_metrics(
+                    seat_id, coverage, booking, vision, at
                 )
-                elapsed = (at - eff_start).total_seconds()
-
                 is_partial = coverage == VisionCoverage.PARTIAL
-                if vision.vision_state == VisionState.ITEMS_ONLY and not is_partial:
-                    code = AnomalyCode.CHECKED_IN_LONG_LEAVE
-                    threshold = self._config.t4_min
-                    title = "长时间离座（签完留物）"
-                    reminder_body = (
-                        f"系统检测到您预约的 {seat_id} 已离座约 {elapsed/60:.0f} 分钟且桌面留有物品。"
-                        f"如暂时离开请在交我办办理暂离，或于 {self._config.grace_period_min} 分钟内返回座位。"
-                    )
-                else:
-                    code = AnomalyCode.CHECKED_IN_EMPTY
-                    threshold = self._config.t3_min
-                    title = (
-                        "已签到长时间未见在座（高隔板遮挡，桌面是否留物需现场确认）"
-                        if is_partial
-                        else "预约未使用（签完空座）"
-                    )
-                    reminder_body = (
-                        f"系统检测到您已签到的 {seat_id} 已约 {elapsed/60:.0f} 分钟未见在座。"
-                        f"如仍需使用请于 {self._config.grace_period_min} 分钟内返回，或办理暂离/签退释放座位。"
-                    )
+                episode_id = (
+                    f"EP34-{seat_id}-{booking.reservation_token or 'NA'}-{int(eff_start.timestamp())}"
+                )
+                # Always live-refresh an already open EP34 ticket regardless of threshold toggle
+                if episode_id in self._episode_tickets:
+                    existing = self._tickets[self._episode_tickets[episode_id]]
+                    if existing.status in (TicketStatus.IN_GRACE, TicketStatus.PENDING_VERIFY):
+                        existing.anomaly_code = code
+                        existing.anomaly_title = title
+                        existing.duration_min = max(existing.duration_min, elapsed / 60.0)
+                        existing.updated_at = at
+                        existing.frame_index = frame_index
+                        existing.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
+                        existing.confidence = vision.confidence
+                        state.anomaly_code = existing.anomaly_code
+                        state.active_ticket_id = existing.ticket_id
+                    return state
 
                 if self._reached(elapsed, threshold):
-                    # Shared episode_id across Anomaly 3 <-> 4 prevents duplicate reminders & orphaned tickets
-                    episode_id = (
-                        f"EP34-{seat_id}-{booking.reservation_token or 'NA'}-{int(eff_start.timestamp())}"
-                    )
-                    if episode_id in self._episode_tickets:
-                        existing = self._tickets[self._episode_tickets[episode_id]]
-                        if existing.status in (TicketStatus.IN_GRACE, TicketStatus.PENDING_VERIFY):
-                            existing.anomaly_code = code
-                            existing.anomaly_title = title
-                            existing.duration_min = elapsed / 60.0
-                            existing.updated_at = at
-                            existing.frame_index = frame_index
-                            existing.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
-                            existing.confidence = vision.confidence
-                            state.anomaly_code = existing.anomaly_code
-                            state.active_ticket_id = existing.ticket_id
-                        return state
-
+                    self._close_active_if_superseded(seat_id, episode_id, at, "转为签后长时间未见在座工单")
                     state.anomaly_code = code
                     dur_min = elapsed / 60.0
                     grace_dl = at + timedelta(minutes=self._config.grace_period_min)
@@ -670,6 +761,8 @@ class AnomalyStateMachine:
         if decision not in valid:
             raise ValueError(f"Invalid decision {decision}; expected one of {list(valid)}")
         tk = self._tickets[ticket_id]
+        if tk.status not in (TicketStatus.IN_GRACE, TicketStatus.PENDING_VERIFY):
+            raise ValueError(f"Ticket {ticket_id} is already closed with status {tk.status.value}")
         now = reviewed_at or datetime.now()
         tk.status = valid[decision]
         tk.reviewer_decision = decision
