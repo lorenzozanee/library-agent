@@ -150,10 +150,28 @@
     const sum = snap.summary;
     const bc = sum.booking_counts;
     const vc = sum.vision_counts;
+    const totalBooked = bc.CHECKED_IN + bc.TEMP_LEAVE + bc.RESERVED_UNCHECKED;
     $("kpiOccupancy").textContent = `${(sum.occupancy_rate * 100).toFixed(1)}%`;
-    $("kpiBookingBreak").textContent = `在座 ${bc.CHECKED_IN} · 暂离 ${bc.TEMP_LEAVE} · 空闲 ${bc.FREE}`;
-    $("kpiVision").textContent = `${sum.monitored_seats} 座`;
-    $("kpiVisionBreak").textContent = `有人 ${vc["1"] || 0} · 仅物 ${vc["2"] || 0} · 空座 ${vc["0"] || 0}`;
+    $("kpiBookingBreak").textContent =
+      `预约 ${totalBooked}（签到 ${bc.CHECKED_IN} · 暂离 ${bc.TEMP_LEAVE} · 未签 ${bc.RESERVED_UNCHECKED}）· 空闲 ${bc.FREE}`;
+
+    const acc = snap.vision_accuracy;
+    const fAcc = snap.current_frame_accuracy;
+    if (acc && typeof acc.accuracy === "number") {
+      $("kpiAccuracy").textContent = `${(acc.accuracy * 100).toFixed(1)}%`;
+      const coreNote = typeof acc.core_accuracy === "number"
+        ? `核心区 ${(acc.core_accuracy * 100).toFixed(1)}%`
+        : `F1 ${(acc.macro_f1 * 100).toFixed(1)}%`;
+      const frameNote = fAcc
+        ? ` · 本帧 ${fAcc.matched}/${fAcc.total}(${(fAcc.accuracy * 100).toFixed(0)}%)`
+        : "";
+      $("kpiVisionBreak").textContent =
+        `监控 ${sum.monitored_seats}座 · ${coreNote}${frameNote}`;
+    } else {
+      $("kpiAccuracy").textContent = `${sum.monitored_seats} 座`;
+      $("kpiVisionBreak").textContent = `有人 ${vc["1"] || 0} · 仅物 ${vc["2"] || 0} · 空座 ${vc["0"] || 0}`;
+    }
+
     $("kpiPending").textContent = String(sum.pending_verify_tickets);
     $("kpiGrace").textContent = `宽限观察中 ${sum.in_grace_tickets} · 绝不自动扣分`;
     $("kpiReminders").textContent = String(sum.total_reminders_sent);
@@ -161,6 +179,28 @@
 
     $("ticketCountBadge").textContent = String(sum.pending_verify_tickets);
     $("inboxCountBadge").textContent = String(sum.total_reminders_sent);
+
+    // Render 5-model accuracy comparison strip
+    const bench = $("modelBenchStrip");
+    if (bench && snap.all_models_accuracy) {
+      const order = ["yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x"];
+      bench.innerHTML = order
+        .filter((m) => (snap.available_models || []).includes(m))
+        .map((m) => {
+          const info = snap.all_models_accuracy[m] || {};
+          const accText = typeof info.accuracy === "number" ? `${(info.accuracy * 100).toFixed(1)}%` : "--";
+          const coreText = typeof info.core_accuracy === "number" ? `核心${(info.core_accuracy * 100).toFixed(0)}%` : "";
+          const msText = info.avg_ms_per_frame ? `${info.avg_ms_per_frame}ms` : "--";
+          return `<button class="bench-pill ${m === snap.active_model ? "active" : ""}" data-switch-model="${m}">
+            <strong>${m.toUpperCase()} · ${accText}</strong>
+            <span>${coreText ? coreText + " · " : ""}${msText}</span>
+          </button>`;
+        })
+        .join("");
+      bench.querySelectorAll("button[data-switch-model]").forEach((btn) => {
+        btn.addEventListener("click", () => switchVisionModel(btn.dataset.switchModel));
+      });
+    }
   }
 
   // ==================== Render Camera + Canvas Overlay ====================
@@ -192,50 +232,91 @@
 
     if (showRoi && state.meta.roi_config) {
       const seatById = Object.fromEntries(snap.seats.map((s) => [s.seat_id, s]));
+      const drawPoly = (poly) => {
+        ctx.beginPath();
+        ctx.moveTo(poly[0][0], poly[0][1]);
+        for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i][0], poly[i][1]);
+        ctx.closePath();
+      };
+
       for (const [sid, spec] of Object.entries(state.meta.roi_config.seats)) {
         const st = seatById[sid];
         if (!st) continue;
-        const poly = spec.desk_poly || spec.seat_poly;
-        if (!poly || poly.length < 3) continue;
+        const deskPolys = Array.isArray(spec.desk_polys) && spec.desk_polys.length
+          ? spec.desk_polys
+          : spec.desk_poly ? [spec.desk_poly] : [];
+        const personPolys = Array.isArray(spec.person_polys) && spec.person_polys.length
+          ? spec.person_polys
+          : spec.seat_poly ? [spec.seat_poly] : [];
+        const primaryPoly = deskPolys[0] || personPolys[0];
+        if (!primaryPoly || primaryPoly.length < 3) continue;
 
         let stroke = "#94a3b8";
-        let fill = "rgba(148,163,184,0.16)";
+        let fill = "rgba(148,163,184,0.14)";
         if (st.anomaly_code && st.anomaly_code !== 0) {
           stroke = "#ef4444";
           fill = "rgba(239,68,68,0.28)";
         } else if (st.vision_state === 1) {
           stroke = "#10b981";
-          fill = "rgba(16,185,129,0.24)";
+          fill = "rgba(16,185,129,0.22)";
         } else if (st.vision_state === 2) {
           stroke = "#f59e0b";
-          fill = "rgba(245,158,11,0.32)";
+          fill = "rgba(245,158,11,0.30)";
         } else if (spec.person_only) {
           stroke = "#fb923c";
           fill = "rgba(251,146,60,0.12)";
         }
 
-        ctx.beginPath();
-        ctx.moveTo(poly[0][0], poly[0][1]);
-        for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i][0], poly[i][1]);
-        ctx.closePath();
-        ctx.fillStyle = fill;
-        ctx.fill();
-        ctx.setLineDash(spec.person_only ? [5, 3] : []);
-        ctx.lineWidth = state.highlightedSeat === sid ? 3.5 : 1.8;
-        ctx.strokeStyle = state.highlightedSeat === sid ? "#9e1b32" : stroke;
-        ctx.stroke();
-        ctx.setLineDash([]);
+        const isHighlighted = state.highlightedSeat === sid;
+        // Draw composite person_polys outline (subtle unless highlighted/anomaly/PARTIAL)
+        for (const pp of personPolys) {
+          if (!pp || pp.length < 3) continue;
+          drawPoly(pp);
+          if (spec.person_only || !deskPolys.length) {
+            ctx.fillStyle = fill;
+            ctx.fill();
+            ctx.setLineDash([4, 3]);
+            ctx.lineWidth = isHighlighted ? 3.2 : 1.5;
+            ctx.strokeStyle = isHighlighted ? "#9e1b32" : stroke;
+            ctx.stroke();
+            ctx.setLineDash([]);
+          } else if (isHighlighted || (st.anomaly_code && st.anomaly_code !== 0)) {
+            ctx.setLineDash([4, 3]);
+            ctx.lineWidth = isHighlighted ? 2.6 : 1.4;
+            ctx.strokeStyle = isHighlighted ? "#9e1b32" : "rgba(239,68,68,0.85)";
+            ctx.stroke();
+            ctx.setLineDash([]);
+          } else {
+            ctx.setLineDash([3, 3]);
+            ctx.lineWidth = 0.85;
+            ctx.strokeStyle = "rgba(56,189,248,0.42)";
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+        }
 
-        const cx = poly.reduce((a, p) => a + p[0], 0) / poly.length;
-        const cy = poly.reduce((a, p) => a + p[1], 0) / poly.length;
-        const shortId = sid.split("-").pop() + (spec.person_only ? "P" : "");
-        ctx.font = "bold 12px ui-monospace, monospace";
+        // Draw desk_polys for FULL seats
+        for (const dp of deskPolys) {
+          if (!dp || dp.length < 3) continue;
+          drawPoly(dp);
+          ctx.fillStyle = fill;
+          ctx.fill();
+          ctx.lineWidth = isHighlighted ? 3.5 : 1.6;
+          ctx.strokeStyle = isHighlighted ? "#9e1b32" : stroke;
+          ctx.stroke();
+        }
+
+        const cx = primaryPoly.reduce((a, p) => a + p[0], 0) / primaryPoly.length;
+        const cy = primaryPoly.reduce((a, p) => a + p[1], 0) / primaryPoly.length;
+        const isFar = (spec.depth_rank || 0) < 38;
+        const shortId = sid.split("-").pop() + (!isFar && spec.person_only ? "P" : "");
+        ctx.font = isFar ? "bold 8.5px ui-monospace, monospace" : "bold 11px ui-monospace, monospace";
         ctx.textAlign = "center";
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = "rgba(15,23,42,0.85)";
-        ctx.strokeText(shortId, cx, cy + 4);
+        ctx.lineWidth = isFar ? 2.2 : 2.8;
+        ctx.strokeStyle = "rgba(15,23,42,0.88)";
+        ctx.strokeText(shortId, cx, cy + 3);
         ctx.fillStyle = "#ffffff";
-        ctx.fillText(shortId, cx, cy + 4);
+        ctx.fillText(shortId, cx, cy + 3);
       }
     }
   }
@@ -670,6 +751,22 @@
     }
   }
 
+  async function switchVisionModel(modelName) {
+    stopPlay();
+    const seq = ++state.reqSeq;
+    try {
+      const snap = await apiJson("/api/replay/model", {
+        method: "POST",
+        body: JSON.stringify({ model: modelName }),
+      });
+      if (seq !== state.reqSeq) return;
+      state.snap = snap;
+      renderAll();
+    } catch (err) {
+      console.error("Model switch failed:", err);
+    }
+  }
+
   // ==================== Bootstrap & Event Wiring ====================
   async function init() {
     state.meta = await apiJson("/api/meta");
@@ -711,21 +808,7 @@
     $("frameSlider").addEventListener("change", (e) => jumpTo(Number(e.target.value)));
 
     document.querySelectorAll("#modelSwitch .seg-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        stopPlay();
-        const seq = ++state.reqSeq;
-        try {
-          const snap = await apiJson("/api/replay/model", {
-            method: "POST",
-            body: JSON.stringify({ model: btn.dataset.model }),
-          });
-          if (seq !== state.reqSeq) return;
-          state.snap = snap;
-          renderAll();
-        } catch (err) {
-          console.error("Model switch failed:", err);
-        }
-      });
+      btn.addEventListener("click", () => switchVisionModel(btn.dataset.model));
     });
 
     $("chkRoi").addEventListener("change", renderCamera);

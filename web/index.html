@@ -26,8 +26,11 @@
         </div>
 
         <div class="segmented" id="modelSwitch" role="group" aria-label="视觉模型选择">
-          <button class="seg-btn" data-model="yolo11n">YOLO11n</button>
-          <button class="seg-btn active" data-model="yolo11s">YOLO11s</button>
+          <button class="seg-btn" data-model="yolo11n">11n</button>
+          <button class="seg-btn" data-model="yolo11s">11s</button>
+          <button class="seg-btn" data-model="yolo11m">11m</button>
+          <button class="seg-btn" data-model="yolo11l">11l</button>
+          <button class="seg-btn active" data-model="yolo11x">11x</button>
         </div>
 
         <nav class="desktop-view-switch" id="desktopViewSwitch">
@@ -61,14 +64,14 @@
   <!-- KPI Summary Ribbon -->
   <section class="kpi-ribbon" id="kpiRibbon">
     <div class="kpi-card">
-      <span class="kpi-label">东区上座率 (108座)</span>
+      <span class="kpi-label">东区预约与在座（108座）</span>
       <strong class="kpi-val mono" id="kpiOccupancy">0.0%</strong>
-      <span class="kpi-sub" id="kpiBookingBreak">在座 0 · 暂离 0 · 空闲 108</span>
+      <span class="kpi-sub" id="kpiBookingBreak">预约 0（签到 0 · 暂离 0 · 未签 0）· 空闲 108</span>
     </div>
-    <div class="kpi-card">
-      <span class="kpi-label">视觉监控覆盖</span>
-      <strong class="kpi-val mono" id="kpiVision">44 座</strong>
-      <span class="kpi-sub" id="kpiVisionBreak">有人 0 · 仅物 0 · 空座 44</span>
+    <div class="kpi-card accent-ok">
+      <span class="kpi-label">视觉感知精度（真值评测）</span>
+      <strong class="kpi-val mono" id="kpiAccuracy">--%</strong>
+      <span class="kpi-sub" id="kpiVisionBreak">覆盖 68 座 · 有人 0 · 仅物 0 · 空座 68</span>
     </div>
     <div class="kpi-card accent-warn">
       <span class="kpi-label">待馆员人工核验</span>
@@ -78,7 +81,7 @@
     <div class="kpi-card">
       <span class="kpi-label">信息中心只读提醒</span>
       <strong class="kpi-val mono" id="kpiReminders">0</strong>
-      <span class="kpi-sub" id="kpiModelSpeed">单次幂等 · YOLO11s</span>
+      <span class="kpi-sub" id="kpiModelSpeed">单次幂等 · YOLO11x</span>
     </div>
   </section>
 
@@ -111,6 +114,7 @@
             <span><i class="dot dot-partial"></i> PARTIAL(仅判人)</span>
             <span><i class="dot dot-anom"></i> 异常预警</span>
           </div>
+          <div class="model-bench-strip" id="modelBenchStrip"></div>
         </article>
 
         <!-- 108-Seat Interactive Floorplan -->
