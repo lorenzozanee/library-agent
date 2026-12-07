@@ -411,7 +411,9 @@ class FixedCameraResidualContext:
             if not st:
                 continue
             clean_mask = inner_bool & (pmask == 0)
-            if int(clean_mask.sum()) < 25:
+            inner_area = max(1, int(inner_bool.sum()))
+            clean_area = int(clean_mask.sum())
+            if clean_area < 25:
                 continue
             bgs = [self._bg_night_lab]
             if self._bg0_lab is not None and sid not in self._f0_dirty_seats:
@@ -435,7 +437,11 @@ class FixedCameraResidualContext:
 
             if st["vision_state"] != VisionState.EMPTY.value:
                 continue
-            if best_fg >= 0.24:
+            # Raise residual bar when a seated neighbor's person bbox already encroaches >=25%
+            # into this desk's inner mask (blocks neighbor arm/shadow edge bleed such as LC2-E-093).
+            neighbor_encroach = 1.0 - (clean_area / inner_area)
+            res_thr = 0.30 if neighbor_encroach >= 0.25 else 0.24
+            if best_fg >= res_thr:
                 # Guard against converting a missed seated reader into ITEMS_ONLY
                 if torso_bool is not None:
                     tc = torso_bool & (pmask == 0)
@@ -443,7 +449,7 @@ class FixedCameraResidualContext:
                         torso_fg = min(self._lab_fg_ratio(lab, bg, tc) for bg in bgs)
                         if torso_fg > 0.36:
                             continue
-                conf = round(min(0.86, 0.58 + (best_fg - 0.24) * 1.1), 4)
+                conf = round(min(0.86, 0.58 + (best_fg - res_thr) * 1.1), 4)
                 seat_states[sid] = {
                     "vision_state": VisionState.ITEMS_ONLY.value,
                     "confidence": conf,
@@ -536,6 +542,8 @@ def run_model_baseline(
     roi_seats = roi_cfg["seats"]
     if residual_ctx is None:
         residual_ctx = FixedCameraResidualContext(manifest, roi_seats, repo_root)
+    else:
+        residual_ctx._f0_dirty_seats.clear()
     target_classes = [PERSON_CLASS_ID, *ITEM_CLASS_IDS.keys()]
 
     frames_out: list[dict[str, Any]] = []
@@ -670,6 +678,7 @@ def remap_existing_model(
     checked_in_total = checked_in_person_detected = 0
     free_total = free_non_person = 0
 
+    residual_ctx._f0_dirty_seats.clear()
     if vis["frames"]:
         residual_ctx.register_opening_detections(vis["frames"][0]["detections"], roi_seats)
 

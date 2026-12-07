@@ -219,7 +219,7 @@ def build_c200_roi_config() -> dict[str, Any]:
         person_polys=[[[712, 90], [816, 86], [816, 186], [712, 190]]],
         desk_polys=[
             [[716, 104], [812, 100], [814, 136], [716, 140]],
-            [[720, 140], [802, 138], [804, 186], [720, 188]],
+            [[720, 143], [802, 141], [804, 186], [720, 188]],
         ],
         depth_rank=52,
         zone_group="right_cluster_4_front",
@@ -231,7 +231,7 @@ def build_c200_roi_config() -> dict[str, Any]:
         person_polys=[[[818, 84], [920, 81], [920, 183], [818, 186]]],
         desk_polys=[
             [[820, 96], [914, 92], [916, 130], [822, 134]],
-            [[840, 134], [904, 131], [906, 180], [840, 183]],
+            [[840, 137], [904, 134], [906, 180], [840, 183]],
         ],
         depth_rank=52,
         zone_group="right_cluster_4_front",
@@ -242,7 +242,7 @@ def build_c200_roi_config() -> dict[str, Any]:
         VisionCoverage.PARTIAL,
         person_polys=[[[714, 70], [814, 68], [814, 85], [714, 88]]],
         desk_polys=[],
-        depth_rank=44,
+        depth_rank=42,
         zone_group="right_cluster_4_back",
         anchor_mode="upper",
         head_poly=[[724, 73], [808, 71], [808, 85], [724, 87]],
@@ -261,7 +261,7 @@ def build_c200_roi_config() -> dict[str, Any]:
         head_ref_poly=[[890, 42], [910, 42], [910, 72], [890, 72]],
     )
 
-    # Cluster 3 (011/012 front, 009/010 back; 012 bottom trimmed to avoid overlapping 014P)
+    # Cluster 3 (011/012 front, 009/010 back; 012 bottom trimmed to y=75..77)
     add_seat(
         "LC2-E-012",
         VisionCoverage.PARTIAL,
@@ -445,8 +445,8 @@ def build_c200_roi_config() -> dict[str, Any]:
 
     # --- Table 6 (Mid-near: ALL 12 seats FULL, compact non-bleeding polygons) ---
     t6_s_ts = [0.0, 0.162, 0.324, 0.496, 0.668, 0.834, 1.0]
-    t6_south_desks = _interp_strip_polys((102, 298), (592, 246), (94, 328), (586, 274), t6_s_ts, pad_x=2)
-    t6_south_bags = _interp_strip_polys((86, 358), (584, 336), (82, 396), (580, 356), t6_s_ts, pad_x=4)
+    t6_south_desks = _interp_strip_polys((102, 298), (592, 246), (94, 328), (586, 274), t6_s_ts, pad_x=0)
+    t6_south_bags = _interp_strip_polys((86, 358), (584, 336), (82, 396), (580, 356), t6_s_ts, pad_x=0)
     t6_south_persons = _interp_strip_polys((98, 272), (590, 222), (76, 404), (580, 362), t6_s_ts, pad_x=7)
     for sid, d_poly, b_poly, p_poly in zip(
         ["LC2-E-091", "LC2-E-092", "LC2-E-093", "LC2-E-094", "LC2-E-095", "LC2-E-096"],
@@ -465,7 +465,7 @@ def build_c200_roi_config() -> dict[str, Any]:
         )
 
     t6_n_ts = [0.0, 0.160, 0.320, 0.485, 0.655, 0.825, 1.0]
-    t6_north_desks = _interp_strip_polys((118, 250), (594, 210), (116, 288), (592, 242), t6_n_ts, pad_x=2)
+    t6_north_desks = _interp_strip_polys((118, 250), (594, 210), (116, 288), (592, 242), t6_n_ts, pad_x=0)
     t6_north_persons = _interp_strip_polys((124, 194), (596, 158), (116, 274), (592, 228), t6_n_ts, pad_x=7)
     for sid, d_poly, p_poly in zip(
         ["LC2-E-090", "LC2-E-089", "LC2-E-088", "LC2-E-087", "LC2-E-086", "LC2-E-085"],
@@ -484,7 +484,7 @@ def build_c200_roi_config() -> dict[str, Any]:
 
     # --- Table 5 (Mid: 079..084 south FULL, 073..078 north PARTIAL; south desk top lowered 4px off divider) ---
     t5_s_ts = [0.0, 0.16, 0.32, 0.49, 0.66, 0.83, 1.0]
-    t5_south_desks = _interp_strip_polys((248, 180), (618, 143), (242, 200), (614, 159), t5_s_ts, pad_x=2)
+    t5_south_desks = _interp_strip_polys((248, 180), (618, 143), (242, 200), (614, 159), t5_s_ts, pad_x=0)
     t5_south_persons = _interp_strip_polys((252, 164), (618, 130), (232, 240), (610, 208), t5_s_ts, pad_x=6)
     for sid, d_poly, p_poly in zip(
         ["LC2-E-079", "LC2-E-080", "LC2-E-081", "LC2-E-082", "LC2-E-083", "LC2-E-084"],
@@ -519,7 +519,7 @@ def build_c200_roi_config() -> dict[str, Any]:
 
     # --- Table 4 (Mid-far: 067..072 south FULL, 061..066 north PARTIAL; south person top trimmed 5px off north row) ---
     t4_ts = [0.0, 0.16, 0.32, 0.49, 0.66, 0.83, 1.0]
-    t4_south_desks = _interp_strip_polys((330, 110), (630, 81), (324, 126), (628, 96), t4_ts, pad_x=2)
+    t4_south_desks = _interp_strip_polys((330, 110), (630, 81), (324, 126), (628, 96), t4_ts, pad_x=0)
     t4_south_persons = _interp_strip_polys((330, 106), (630, 78), (316, 144), (624, 116), t4_ts, pad_x=4)
     for sid, d_poly, p_poly in zip(
         ["LC2-E-067", "LC2-E-068", "LC2-E-069", "LC2-E-070", "LC2-E-071", "LC2-E-072"],
