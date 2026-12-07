@@ -154,6 +154,7 @@ class AnomalyStateMachine:
         coverage: VisionCoverage,
         booking: BookingSnapshot,
         vision: Optional[DebouncedVisionSnapshot],
+        allow_absence_alert: bool = True,
     ) -> SeatRealtimeState:
         prev = self._states.get(seat_id)
         prev_booking_status = prev.booking_status if prev else None
@@ -501,8 +502,11 @@ class AnomalyStateMachine:
 
         # ---------------------------------------------------------------------
         # 6) Anomaly 3 (checked-in empty) & Anomaly 4 (checked-in items leave)
+        #    Gated by `allow_absence_alert` so ultra-far low-pixel seats (<18px heads)
+        #    still report live occupancy & positive Anomaly 1 without spamming false
+        #    "checked-in empty" tickets.
         # ---------------------------------------------------------------------
-        if booking.booking_status == BookingStatus.CHECKED_IN:
+        if booking.booking_status == BookingStatus.CHECKED_IN and allow_absence_alert:
             if vision.vision_state in (VisionState.EMPTY, VisionState.ITEMS_ONLY):
                 # Intersection duration prevents false alarm right after check-in and 0<->2 resets
                 unocc_start = vision.unoccupied_since or vision.vision_state_since

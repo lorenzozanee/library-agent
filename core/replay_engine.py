@@ -52,6 +52,7 @@ class LibraryReplayEngine:
         vision_models: dict[str, dict[str, Any]],
         rule_config: RuleConfig,
         default_model: str = "yolo11s",
+        accuracy_report: dict[str, Any] | None = None,
     ) -> None:
         self._repo_root = repo_root
         self._booking_adapter = booking_adapter
@@ -61,6 +62,7 @@ class LibraryReplayEngine:
         self._roi_seats = roi_config["seats"]
         self._vision_models = vision_models
         self._rule_config = rule_config
+        self._accuracy_report = accuracy_report or {}
 
         self._active_model = default_model if default_model in vision_models else next(iter(vision_models))
         self._debouncer = SeatVisionDebouncer(rule_config)
@@ -82,13 +84,19 @@ class LibraryReplayEngine:
         roi_config = json.loads((cleaned_dir / "c200_roi_config.json").read_text(encoding="utf-8"))
 
         vision_models: dict[str, dict[str, Any]] = {}
-        for m in ("yolo11n", "yolo11s"):
+        for m in ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x"):
             p = cleaned_dir / f"c200_vision_{m}.json"
             if p.exists():
                 vision_models[m] = json.loads(p.read_text(encoding="utf-8"))
         if not vision_models:
             raise FileNotFoundError(f"No c200_vision_*.json found in {cleaned_dir}")
 
+        accuracy_report: dict[str, Any] = {}
+        acc_path = cleaned_dir / "c200_vision_accuracy.json"
+        if acc_path.exists():
+            accuracy_report = json.loads(acc_path.read_text(encoding="utf-8"))
+
+        default_m = "yolo11x" if "yolo11x" in vision_models else ("yolo11s" if "yolo11s" in vision_models else next(iter(vision_models)))
         return cls(
             repo_root=repo_root,
             booking_adapter=booking_adapter,
@@ -96,7 +104,8 @@ class LibraryReplayEngine:
             roi_config=roi_config,
             vision_models=vision_models,
             rule_config=RuleConfig.c200_5min_replay(),
-            default_model="yolo11s",
+            default_model=default_m,
+            accuracy_report=accuracy_report,
         )
 
     @property
@@ -167,6 +176,8 @@ class LibraryReplayEngine:
                 )
                 debounced = self._debouncer.update(sample, cov)
 
+            roi_spec = self._roi_seats.get(sid)
+            allow_absence_alert = bool(roi_spec and int(roi_spec.get("depth_rank", 0)) >= 44)
             st = self._sm.step_seat(
                 seat_id=sid,
                 at=at,
@@ -174,6 +185,7 @@ class LibraryReplayEngine:
                 coverage=cov,
                 booking=booking,
                 vision=debounced,
+                allow_absence_alert=allow_absence_alert,
             )
             self._seat_history[sid].append(
                 FrameHistoryEntry(
@@ -279,19 +291,25 @@ class LibraryReplayEngine:
             raise FileNotFoundError(f"Frame image not found: {img_path}")
 
         h, w = img.shape[:2]
-        pts_list = list(spec["seat_poly"])
-        if spec.get("desk_poly"):
-            pts_list.extend(spec["desk_poly"])
+        person_polys = spec.get("person_polys") or [spec["seat_poly"]]
+        desk_polys = spec.get("desk_polys") or ([spec["desk_poly"]] if spec.get("desk_poly") else [])
+        pts_list = [pt for poly in (person_polys + desk_polys) for pt in poly]
         pts = np.array(pts_list, dtype=np.int32)
         x1 = max(0, int(pts[:, 0].min()) - 28)
         y1 = max(0, int(pts[:, 1].min()) - 28)
         x2 = min(w, int(pts[:, 0].max()) + 28)
         y2 = min(h, int(pts[:, 1].max()) + 28)
         crop = img[y1:y2, x1:x2].copy()
-        local_poly = np.array(spec.get("desk_poly") or spec["seat_poly"], dtype=np.int32)
-        local_poly[:, 0] -= x1
-        local_poly[:, 1] -= y1
-        cv2.polylines(crop, [local_poly], True, (0, 215, 255), 2)
+        for pp in person_polys:
+            local_p = np.array(pp, dtype=np.int32)
+            local_p[:, 0] -= x1
+            local_p[:, 1] -= y1
+            cv2.polylines(crop, [local_p], True, (60, 220, 90), 2)
+        for dp in desk_polys:
+            local_d = np.array(dp, dtype=np.int32)
+            local_d[:, 0] -= x1
+            local_d[:, 1] -= y1
+            cv2.polylines(crop, [local_d], True, (0, 215, 255), 2)
 
         ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         if not ok:
@@ -335,10 +353,27 @@ class LibraryReplayEngine:
         pending_verify_count = sum(1 for t in self._sm.tickets if t.status == TicketStatus.PENDING_VERIFY)
         in_grace_count = sum(1 for t in self._sm.tickets if t.status == TicketStatus.IN_GRACE)
 
+        model_acc = (self._accuracy_report.get("models") or {}).get(self._active_model)
+        frame_acc = None
+        if model_acc and str(frame["frame_index"]) in (model_acc.get("per_frame") or {}):
+            frame_acc = model_acc["per_frame"][str(frame["frame_index"])]
+
         return {
             "active_model": self._active_model,
             "available_models": self.available_models,
             "model_avg_ms": self._vision_models[self._active_model].get("avg_ms_per_frame"),
+            "vision_accuracy": model_acc,
+            "current_frame_accuracy": frame_acc,
+            "all_models_accuracy": {
+                m: {
+                    "accuracy": v.get("accuracy"),
+                    "core_accuracy": v.get("core_accuracy"),
+                    "macro_f1": v.get("macro_f1"),
+                    "person_recall": v.get("person_recall"),
+                    "avg_ms_per_frame": self._vision_models[m].get("avg_ms_per_frame") if m in self._vision_models else None,
+                }
+                for m, v in (self._accuracy_report.get("models") or {}).items()
+            },
             "pos": self._current_pos,
             "total_frames": self.total_frames,
             "frame_index": frame["frame_index"],

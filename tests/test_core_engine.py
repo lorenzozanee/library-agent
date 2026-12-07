@@ -203,26 +203,56 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
     def test_c200_full_day_replay_and_model_switch(self) -> None:
         engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
         self.assertEqual(engine.total_frames, 175)
-        self.assertIn("yolo11n", engine.available_models)
-        self.assertIn("yolo11s", engine.available_models)
+        for m in ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x"):
+            self.assertIn(m, engine.available_models)
 
         snap_end = engine.jump_to(174)
         self.assertEqual(snap_end["frame_index"], 175)
         self.assertEqual(snap_end["summary"]["total_seats"], 108)
+        self.assertEqual(snap_end["summary"]["monitored_seats"], 105)
+        bc = snap_end["summary"]["booking_counts"]
+        self.assertEqual(bc["FREE"] + bc["RESERVED_UNCHECKED"] + bc["CHECKED_IN"] + bc["TEMP_LEAVE"], 108)
         self.assertGreater(snap_end["summary"]["total_reminders_sent"], 0)
         self.assertGreater(len(snap_end["tickets"]), 0)
 
-        # Switch to yolo11n at same frame cleanly
+        # Switch across models at same frame cleanly
         snap_n = engine.switch_model("yolo11n")
         self.assertEqual(snap_n["active_model"], "yolo11n")
         self.assertEqual(snap_n["frame_index"], 175)
+        snap_m = engine.switch_model("yolo11m")
+        self.assertEqual(snap_m["active_model"], "yolo11m")
 
-        # Verify on-demand single-seat unmasked evidence JPEG crop works
+        # Verify on-demand single-seat unmasked evidence JPEG crop works (incl. newly expanded 101/102)
         jpg_bytes = engine.crop_seat_evidence_jpg(41, "LC2-E-097")
         self.assertTrue(jpg_bytes.startswith(b"\xff\xd8"))
-        # Out-of-ROI blind seat must raise KeyError (never expose full-room frame)
+        jpg_101 = engine.crop_seat_evidence_jpg(41, "LC2-E-101")
+        self.assertTrue(jpg_101.startswith(b"\xff\xd8"))
+        # Out-of-ROI blind / no-camera seats must raise KeyError (never expose full-room frame)
         with self.assertRaises(KeyError):
             engine.crop_seat_evidence_jpg(41, "LC2-E-001")
+        with self.assertRaises(KeyError):
+            engine.crop_seat_evidence_jpg(41, "LC2-E-103")
+
+    def test_far_field_absence_alert_gating_prevents_false_code3(self) -> None:
+        cfg = RuleConfig.c200_5min_replay()
+        db = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+        t0 = datetime(2026, 10, 29, 10, 0, 0)
+        v0 = db.update(VisionSample("FAR1", t0, VisionState.EMPTY, 1.0), VisionCoverage.PARTIAL)
+        sm.step_seat(
+            seat_id="FAR1", at=t0, frame_index=1, coverage=VisionCoverage.PARTIAL,
+            booking=BookingSnapshot("FAR1", t0, BookingStatus.CHECKED_IN, t0, "R1", "U1"),
+            vision=v0, allow_absence_alert=False,
+        )
+        t50 = t0 + timedelta(minutes=50)
+        v1 = db.update(VisionSample("FAR1", t50, VisionState.EMPTY, 1.0), VisionCoverage.PARTIAL)
+        st = sm.step_seat(
+            seat_id="FAR1", at=t50, frame_index=11, coverage=VisionCoverage.PARTIAL,
+            booking=BookingSnapshot("FAR1", t50, BookingStatus.CHECKED_IN, t0, "R1", "U1"),
+            vision=v1, allow_absence_alert=False,
+        )
+        self.assertEqual(st.anomaly_code, AnomalyCode.NORMAL)
+        self.assertEqual(len(sm.tickets), 0)
 
     def test_reviewed_ticket_does_not_respawn_on_next_frame(self) -> None:
         cfg = RuleConfig.c200_5min_replay()
