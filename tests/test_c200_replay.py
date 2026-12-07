@@ -128,6 +128,52 @@ class TestC200CausalReplay(unittest.TestCase):
         self.assertEqual(snap.booking_status, BookingStatus.CHECKED_IN)
         self.assertEqual(snap.booking_status_since, datetime(2026, 10, 29, 8, 1, 0))
 
+    def test_pre_start_cancellation_does_not_pollute_free_since(self) -> None:
+        """Canceled future booking (real_end <= start) must not overwrite FREE booking_status_since."""
+        morning_res = CleanedReservation(
+            reservation_token="R_morn",
+            seat_id="LC2-E-061",
+            user_hash="U_morn",
+            submit_time=datetime(2026, 10, 28, 22, 0, 0),
+            start_time=datetime(2026, 10, 29, 9, 0, 0),
+            scheduled_end_time=datetime(2026, 10, 29, 15, 0, 0),
+            real_end_time=datetime(2026, 10, 29, 14, 25, 0),
+        )
+        canceled_evening = CleanedReservation(
+            reservation_token="R_cancel",
+            seat_id="LC2-E-061",
+            user_hash="U_eve",
+            submit_time=datetime(2026, 10, 29, 18, 0, 0),
+            start_time=datetime(2026, 10, 29, 19, 0, 0),
+            scheduled_end_time=datetime(2026, 10, 29, 22, 0, 0),
+            real_end_time=datetime(2026, 10, 29, 18, 47, 17),
+        )
+        adapter = C200ReplayBookingAdapter([morning_res, canceled_evening], [])
+        snap = adapter.get_seat_booking_state("LC2-E-061", datetime(2026, 10, 29, 18, 50, 0))
+        self.assertEqual(snap.booking_status, BookingStatus.FREE)
+        self.assertEqual(snap.booking_status_since, datetime(2026, 10, 29, 14, 25, 0))
+
+    def test_consecutive_gate_in_does_not_reset_checked_in_since(self) -> None:
+        """Missed exit scan resulting in IN -> IN must keep original CHECKED_IN since timestamp."""
+        res = CleanedReservation(
+            reservation_token="R_024",
+            seat_id="LC2-E-024",
+            user_hash="U_024",
+            submit_time=datetime(2026, 10, 28, 22, 0, 0),
+            start_time=datetime(2026, 10, 29, 9, 0, 0),
+            scheduled_end_time=datetime(2026, 10, 29, 22, 0, 0),
+            real_end_time=datetime(2026, 10, 29, 22, 0, 0),
+        )
+        gates = [
+            CleanedGateEvent("U_024", "IN", datetime(2026, 10, 29, 9, 13, 55)),
+            CleanedGateEvent("U_024", "IN", datetime(2026, 10, 29, 12, 40, 15)),
+            CleanedGateEvent("U_024", "IN", datetime(2026, 10, 29, 17, 58, 16)),
+        ]
+        adapter = C200ReplayBookingAdapter([res], gates)
+        snap = adapter.get_seat_booking_state("LC2-E-024", datetime(2026, 10, 29, 18, 5, 0))
+        self.assertEqual(snap.booking_status, BookingStatus.CHECKED_IN)
+        self.assertEqual(snap.booking_status_since, datetime(2026, 10, 29, 9, 13, 55))
+
     @unittest.skipUnless(
         REAL_RES_XLSX.exists() and REAL_GATE_XLSX.exists(),
         "Real C200 Excel files not present locally",

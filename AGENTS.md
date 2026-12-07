@@ -34,7 +34,7 @@
 1. **确定性优先**：视觉防抖、异常判定、交集时长计算、幂等防重与工具权限校验全部下沉到 `core/` 与 `tools/`，绝不交给 LLM 自由决定。
 2. **角色工具白名单物理隔离**：
    - **读者端 Agent**：只读 Tool-Calling 循环（上限 3 轮，支持无完全匹配时自主放宽软条件兜底重试），**仅挂载** `query_available_seats` 与 `get_weather_sunlight`（读 Redis/内存缓存），严禁暴露任何写/推送工具。
-   - **馆员端 Agent**：挂载 `query_zone_analytics`、`get_seat_detail_and_history` 与工单查询工具，支持自然语言空间运维问答。
+   - **馆员端 Agent**：挂载 `query_zone_analytics`（含 `metric="pending_tickets"` 待核验工单队列查询）与 `get_seat_detail_and_history`，支持自然语言空间运维问答。
    - **异常事件协同流**：采用**确定性 DAG 状态图**（拉上下文与同区聚类 → LLM 生成礼貌提醒或馆员简报 → 工具层校验幂等后发送提醒或建工单），不采用自由 ReAct 循环。
 3. **统一 SSE 轨迹协议**：对话接口统一推送结构化 SSE 事件（`intent` / `tool_call` / `tool_result` / `fallback` / `answer` / `cards`），前端实时可视化智能体多步规划与工具调用过程。
 
@@ -47,7 +47,7 @@
   - 异常 `3`/`4` 有效无人时长按 `now - max(unoccupied_since, booking_status_since)` 计算（`unoccupied_since` 合并统计 `vision_state ∈ {0, 2}`，防止签到瞬间误报与 `0 ↔ 2` 跳变重置计时）。
   - 异常 `5` 监控 `prev_booking_status ∈ {CHECKED_IN, TEMP_LEAVE}`，并通过 `user_hash` 排除同一读者连续续约。
   - 新约霸座冲突条件：`RESERVED_UNCHECKED` 且 `vision_state ∈ {1, 2}` 且 `vision_state_since < reservation_created_at`。
-- **测试要求**：`core/`（分层防抖、5 类异常状态机、交集时长、幂等去重）与 `tools/`（`booked_slots` 任意时段筛选、角色白名单拦截）必须编写 `pytest` 单元测试；每次功能改动后先跑聚焦测试再提交。
+- **测试要求**：`core/`（分层防抖、5 类异常状态机、交集时长、幂等去重）与 `tools/`（`booked_slots` 任意时段筛选、角色白名单拦截）必须编写自动化单元测试（兼容 `unittest` 与 `pytest`）；每次功能改动后先跑聚焦测试再提交。
 - **Web 演示与双端验收**：
   - 必须同时适配 **PC 端**（评委大屏 / 馆员工作台）与 **移动端**（读者找座 / 信息中心提醒）。
   - 必须内置演示控制台（角色切换、典型异常剧本一键触发、时间快进），避免现场演示干等分钟级轮询。

@@ -132,12 +132,15 @@ class C200ReplayBookingAdapter(BookingAdapter):
             if ev.event_time <= reservation.start_time:
                 continue
             if ev.direction == "IN":
-                checked_in = True
-                status = BookingStatus.CHECKED_IN
-                since = ev.event_time
+                # Do not reset CHECKED_IN timestamp on consecutive IN->IN (e.g. missed exit scan).
+                if status != BookingStatus.CHECKED_IN:
+                    checked_in = True
+                    status = BookingStatus.CHECKED_IN
+                    since = ev.event_time
             elif ev.direction == "OUT" and checked_in:
-                status = BookingStatus.TEMP_LEAVE
-                since = ev.event_time
+                if status != BookingStatus.TEMP_LEAVE:
+                    status = BookingStatus.TEMP_LEAVE
+                    since = ev.event_time
 
         return status, since
 
@@ -146,6 +149,8 @@ class C200ReplayBookingAdapter(BookingAdapter):
         seat_reservations = self._reservations_by_seat.get(seat_id, ())
 
         # Causal filter: only reservations already submitted AND not yet ended/canceled by `now`.
+        # Checking both `real_end_time` and `scheduled_end_time` also bounds JWB's ~10-57s batch
+        # release skew so a slot ends no later than its scheduled end.
         visible_unreleased = [
             r
             for r in seat_reservations
@@ -168,10 +173,15 @@ class C200ReplayBookingAdapter(BookingAdapter):
 
         if not active_candidates:
             # Find the latest release time <= now as FREE since timestamp (if any).
+            # Exclude pre-start cancellations (`real_end_time <= start_time`) that never took effect.
             ended_before = [
                 min(r.real_end_time, r.scheduled_end_time)
                 for r in seat_reservations
-                if r.submit_time <= now and min(r.real_end_time, r.scheduled_end_time) <= now
+                if (
+                    r.submit_time <= now
+                    and r.real_end_time > r.start_time
+                    and min(r.real_end_time, r.scheduled_end_time) <= now
+                )
             ]
             free_since = max(ended_before) if ended_before else None
             return BookingSnapshot(
