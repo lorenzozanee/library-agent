@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime, timedelta
+import re
+import threading
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel
@@ -44,11 +47,22 @@ def _parse_hhmm(base_day: datetime, hhmm: str | None) -> datetime | None:
     if not hhmm:
         return None
     text = hhmm.strip()
-    if "T" in text:
-        return datetime.fromisoformat(text).replace(tzinfo=None)
-    parts = text.split(":")
-    hour = int(parts[0])
-    minute = int(parts[1]) if len(parts) > 1 else 0
+    if "T" in text or " " in text:
+        try:
+            return datetime.fromisoformat(text.replace(" ", "T")).replace(tzinfo=None)
+        except ValueError:
+            pass
+    m = re.search(r"(\d{1,2})\s*[:：]\s*(\d{1,2})?", text)
+    if not m:
+        m = re.fullmatch(r"(\d{1,2})", text)
+        if not m:
+            raise ValueError(f"无法解析时间格式 '{hhmm}'，请使用 HH:MM（如 '14:00'）")
+        hour, minute = int(m.group(1)), 0
+    else:
+        hour = int(m.group(1))
+        minute = int(m.group(2) or 0)
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"时间超出有效范围 '{hhmm}'（有效 00:00~23:59）")
     return base_day.replace(hour=hour, minute=minute, second=0, microsecond=0)
 
 
@@ -58,9 +72,15 @@ class ToolRegistry:
     Switching agent frameworks later only requires adapting `get_tool_specs(role)`.
     """
 
-    def __init__(self, engine: LibraryReplayEngine, weather_cache: WeatherSunlightCache) -> None:
+    def __init__(
+        self,
+        engine: LibraryReplayEngine,
+        weather_cache: WeatherSunlightCache,
+        lock: threading.RLock | threading.Lock | None = None,
+    ) -> None:
         self._engine = engine
         self._weather = weather_cache
+        self._lock = lock
         self._defs: dict[str, tuple[type[BaseModel], str, Callable[[Any], dict[str, Any]]]] = {
             "query_available_seats": (
                 QueryAvailableSeatsInput,
@@ -124,7 +144,8 @@ class ToolRegistry:
             raise KeyError(f"Unknown tool: {tool_name}")
         model_cls, _, fn = self._defs[tool_name]
         parsed = model_cls.model_validate(raw_args or {})
-        return fn(parsed)
+        with (self._lock if self._lock is not None else nullcontext()):
+            return fn(parsed)
 
     # -------------------------------------------------------------------------
     # Tool implementations (pure Python + core engine)
@@ -134,13 +155,34 @@ class ToolRegistry:
         cfg = self._engine.rule_config
         close_dt = now.replace(hour=cfg.close_hour, minute=cfg.close_minute, second=0, microsecond=0)
 
-        req_start = _parse_hhmm(now, req.start_time) or now
-        if req_start < now:
-            req_start = now
-        if req.end_time:
-            req_end = _parse_hhmm(now, req.end_time) or (req_start + timedelta(hours=req.duration_hours or 2.0))
-        else:
-            req_end = req_start + timedelta(hours=req.duration_hours or 2.0)
+        raw_start = _parse_hhmm(now, req.start_time)
+        raw_end = _parse_hhmm(now, req.end_time) if req.end_time else None
+
+        if raw_end is not None and raw_end <= now:
+            return {
+                "as_of": now.isoformat(),
+                "requested_window": [
+                    (raw_start or now).strftime("%H:%M"),
+                    raw_end.strftime("%H:%M"),
+                ],
+                "total_matched": 0,
+                "recommendations": [],
+                "upcoming_soon": [],
+                "note": f"所请求的结束时间 {raw_end.strftime('%H:%M')} 已早于当前时刻 {now.strftime('%H:%M')}，请查询当前或未来时段。",
+            }
+
+        req_start = max(now, raw_start) if raw_start is not None else now
+        req_end = raw_end if raw_end is not None else (req_start + timedelta(hours=req.duration_hours or 2.0))
+
+        if req_end <= req_start:
+            return {
+                "as_of": now.isoformat(),
+                "requested_window": [req_start.strftime("%H:%M"), req_end.strftime("%H:%M")],
+                "total_matched": 0,
+                "recommendations": [],
+                "upcoming_soon": [],
+                "note": "结束时间必须晚于开始时间，请调整查询时段。",
+            }
 
         capped_by_close = False
         if req_end > close_dt:
@@ -210,9 +252,17 @@ class ToolRegistry:
             )
 
             if has_conflict or physically_busy_now:
-                # Track seats releasing within 45 minutes as fallback options
+                # Track seats releasing within 45 minutes only for near-now queries (and not back-to-back booked)
+                is_near_now_query = (req_start - now).total_seconds() <= 1800
+                has_immediate_next = (
+                    st.next_booking_start_at is not None
+                    and st.current_slot_end_at is not None
+                    and (st.next_booking_start_at - st.current_slot_end_at).total_seconds() < 1800
+                )
                 if (
-                    st.current_slot_end_at is not None
+                    is_near_now_query
+                    and not has_immediate_next
+                    and st.current_slot_end_at is not None
                     and now < st.current_slot_end_at <= now + timedelta(minutes=45)
                 ):
                     upcoming_soon.append(
@@ -288,6 +338,14 @@ class ToolRegistry:
             "zone": "主馆二楼 C200-东区（E）",
             "requested_window": [req_start.strftime("%H:%M"), req_end.strftime("%H:%M")],
             "capped_by_close": capped_by_close,
+            "sunlight": {
+                "condition": sunlight["condition"],
+                "temperature_c": sunlight["temperature_c"],
+                "glare_risk": sunlight["glare_risk"],
+                "has_west_sun": sunlight["has_west_sun"],
+                "has_direct_glare": sunlight["has_direct_glare"],
+                "note": sunlight["sunlight_note"],
+            },
             "sunlight_summary": sunlight["sunlight_note"],
             "total_matched": len(candidates),
             "recommendations": candidates[: req.limit],

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import unittest
 from pathlib import Path
 
@@ -95,6 +96,55 @@ class TestToolsAndAgent(unittest.TestCase):
         self.assertIn("done", event_types)
         done_evt = [e for e in events if e["type"] == "done"][-1]
         self.assertFalse(done_evt["data"]["used_fallback"], f"Live LLM fell back unexpectedly: {events}")
+
+    def test_query_available_seats_past_or_inverted_window_and_bad_time(self) -> None:
+        # Jump to 20:00 evening peak and query past window 14:00~17:00
+        lock = threading.RLock()
+        eng = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
+        eng.jump_to(142)  # ~20:00
+        reg = ToolRegistry(eng, self.weather, lock=lock)
+
+        res_past = reg.execute(
+            "reader",
+            "query_available_seats",
+            {"start_time": "14:00", "end_time": "17:00", "limit": 3},
+        )
+        self.assertEqual(res_past["total_matched"], 0)
+        self.assertEqual(res_past["recommendations"], [])
+        self.assertIn("早于当前时刻", res_past["note"])
+
+        with self.assertRaises(ValueError):
+            reg.execute("reader", "query_available_seats", {"start_time": "25:99"})
+
+    def test_concurrent_replay_and_tool_execution_thread_safety(self) -> None:
+        lock = threading.RLock()
+        eng = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
+        reg = ToolRegistry(eng, self.weather, lock=lock)
+        errors: list[Exception] = []
+
+        def playback_worker() -> None:
+            try:
+                for pos in [10, 40, 80, 120, 40, 80]:
+                    with lock:
+                        eng.jump_to(pos)
+            except Exception as exc:
+                errors.append(exc)
+
+        def query_worker() -> None:
+            try:
+                for _ in range(15):
+                    reg.execute("reader", "query_available_seats", {"duration_hours": 2.0, "limit": 3})
+                    reg.execute("librarian", "query_zone_analytics", {"metric": "overview"})
+            except Exception as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=playback_worker)
+        t2 = threading.Thread(target=query_worker)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

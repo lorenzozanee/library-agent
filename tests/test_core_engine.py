@@ -220,6 +220,117 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         # Verify on-demand single-seat unmasked evidence JPEG crop works
         jpg_bytes = engine.crop_seat_evidence_jpg(41, "LC2-E-097")
         self.assertTrue(jpg_bytes.startswith(b"\xff\xd8"))
+        # Out-of-ROI blind seat must raise KeyError (never expose full-room frame)
+        with self.assertRaises(KeyError):
+            engine.crop_seat_evidence_jpg(41, "LC2-E-001")
+
+    def test_reviewed_ticket_does_not_respawn_on_next_frame(self) -> None:
+        cfg = RuleConfig.c200_5min_replay()
+        db = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+        t0 = datetime(2026, 10, 29, 10, 0, 0)
+
+        v0 = db.update(VisionSample("S1", t0, VisionState.ITEMS_ONLY, 0.9), VisionCoverage.FULL)
+        sm.step_seat(seat_id="S1", at=t0, frame_index=1, coverage=VisionCoverage.FULL, booking=BookingSnapshot("S1", t0, BookingStatus.FREE), vision=v0)
+
+        t1 = t0 + timedelta(minutes=15)
+        v1 = db.update(VisionSample("S1", t1, VisionState.ITEMS_ONLY, 0.9), VisionCoverage.FULL)
+        sm.step_seat(seat_id="S1", at=t1, frame_index=4, coverage=VisionCoverage.FULL, booking=BookingSnapshot("S1", t1, BookingStatus.FREE), vision=v1)
+        self.assertEqual(len(sm.tickets), 1)
+
+        sm.review_ticket(sm.tickets[0].ticket_id, "CONFIRMED", "已现场确认")
+        # Next frame: same items still there -> must NOT respawn a duplicate ticket!
+        t2 = t1 + timedelta(minutes=5)
+        v2 = db.update(VisionSample("S1", t2, VisionState.ITEMS_ONLY, 0.9), VisionCoverage.FULL)
+        sm.step_seat(seat_id="S1", at=t2, frame_index=5, coverage=VisionCoverage.FULL, booking=BookingSnapshot("S1", t2, BookingStatus.FREE), vision=v2)
+        self.assertEqual(len(sm.tickets), 1)
+
+    def test_anomaly3_to_4_toggle_does_not_duplicate_or_orphan_ticket(self) -> None:
+        cfg = RuleConfig.c200_5min_replay()
+        db = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+        t0 = datetime(2026, 10, 29, 10, 0, 0)
+        b_ci = lambda at: BookingSnapshot("S1", at, BookingStatus.CHECKED_IN, t0, "R1", "U1")
+
+        v0 = db.update(VisionSample("S1", t0, VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+        sm.step_seat(seat_id="S1", at=t0, frame_index=1, coverage=VisionCoverage.FULL, booking=b_ci(t0), vision=v0)
+
+        # 45 min EMPTY -> Anomaly 3 IN_GRACE, 1 reminder
+        t45 = t0 + timedelta(minutes=45)
+        v1 = db.update(VisionSample("S1", t45, VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+        sm.step_seat(seat_id="S1", at=t45, frame_index=10, coverage=VisionCoverage.FULL, booking=b_ci(t45), vision=v1)
+        self.assertEqual(len(sm.tickets), 1)
+        self.assertEqual(len(sm.messages), 1)
+
+        # Escalates to PENDING_VERIFY at +10min, then desktop toggles 0 -> 2 (ITEMS_ONLY)
+        for m in (55, 60, 65):
+            tm = t0 + timedelta(minutes=m)
+            vm = db.update(VisionSample("S1", tm, VisionState.ITEMS_ONLY, 0.9), VisionCoverage.FULL)
+            sm.step_seat(seat_id="S1", at=tm, frame_index=10 + m // 5, coverage=VisionCoverage.FULL, booking=b_ci(tm), vision=vm)
+
+        # Must still be 1 ticket and 1 reminder (no duplicate Anomaly 4, no orphan!)
+        self.assertEqual(len(sm.tickets), 1)
+        self.assertEqual(len(sm.messages), 1)
+        self.assertEqual(sm.tickets[0].status, TicketStatus.PENDING_VERIFY)
+
+    def test_anomaly5_next_frame_does_not_spawn_dup_squatter_ticket(self) -> None:
+        cfg = RuleConfig.c200_5min_replay()
+        db = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+        t0 = datetime(2026, 10, 29, 11, 20, 0)
+
+        v0 = db.update(VisionSample("S1", t0, VisionState.ITEMS_ONLY, 0.85), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="S1", at=t0, frame_index=40, coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S1", t0, BookingStatus.CHECKED_IN, t0 - timedelta(minutes=30), "R_OLD", "U_OLD"),
+            vision=v0,
+        )
+        t1 = t0 + timedelta(minutes=5)
+        v1 = db.update(VisionSample("S1", t1, VisionState.ITEMS_ONLY, 0.88), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="S1", at=t1, frame_index=41, coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S1", t1, BookingStatus.RESERVED_UNCHECKED, t1, "R_NEW", "U_NEW", t1),
+            vision=v1,
+        )
+        self.assertEqual(len(sm.tickets), 1)
+        self.assertEqual(sm.tickets[0].anomaly_code, AnomalyCode.LEFT_WITHOUT_TEMP_LEAVE)
+
+        # Frame N+1: new reader still RESERVED_UNCHECKED, items still on desk -> must NOT add squatter ticket
+        t2 = t1 + timedelta(minutes=5)
+        v2 = db.update(VisionSample("S1", t2, VisionState.ITEMS_ONLY, 0.88), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="S1", at=t2, frame_index=42, coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S1", t2, BookingStatus.RESERVED_UNCHECKED, t1, "R_NEW", "U_NEW", t1),
+            vision=v2,
+        )
+        self.assertEqual(len(sm.tickets), 1)
+
+    @unittest.skipUnless(
+        (REPO_ROOT / "data/cleaned/c200_vision_yolo11s.json").exists(),
+        "Real C200 cleaned vision files not present",
+    )
+    def test_jump_back_preserves_causal_review_and_ticket_ids(self) -> None:
+        engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
+        snap_100 = engine.jump_to(99)
+        pending = [t for t in snap_100["tickets"] if t["status"] == "PENDING_VERIFY"]
+        self.assertGreater(len(pending), 0)
+        target = pending[0]
+        count_before = len(snap_100["tickets"])
+
+        engine.review_ticket(target["ticket_id"], "CONFIRMED", "现场确认")
+        # Jump backwards to frame 50 (before review at frame 100) -> must NOT prematurely apply review
+        snap_50 = engine.jump_to(49)
+        for tk in snap_50["tickets"]:
+            if tk["episode_id"] == target["episode_id"]:
+                self.assertNotEqual(tk["status"], "CONFIRMED")
+
+        # Jump back to frame 100 -> review re-applied cleanly, exact same ticket count & ID
+        snap_100_again = engine.jump_to(99)
+        self.assertEqual(len(snap_100_again["tickets"]), count_before)
+        matched = [t for t in snap_100_again["tickets"] if t["episode_id"] == target["episode_id"]]
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0]["status"], "CONFIRMED")
+        self.assertEqual(matched[0]["ticket_id"], target["ticket_id"])
 
 
 if __name__ == "__main__":

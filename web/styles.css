@@ -984,6 +984,29 @@ html, body {
   margin: 8px 0;
 }
 
+.md-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 6px 0;
+}
+
+.md-table-wrap table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.md-table-wrap th, .md-table-wrap td {
+  border: 1px solid var(--border);
+  padding: 5px 8px;
+  text-align: left;
+}
+
+.md-table-wrap th {
+  background: var(--surface-alt);
+  font-weight: 600;
+}
+
 .msg-agent, .chat-feed, .welcome-bubble {
   min-width: 0;
   max-width: 100%;

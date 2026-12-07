@@ -4,6 +4,7 @@
     snap: null,
     playing: false,
     playTimer: null,
+    reqSeq: 0,
     ticketFilter: "PENDING_VERIFY",
     chatHistory: { reader: [], librarian: [] },
     streaming: { reader: false, librarian: false },
@@ -31,57 +32,101 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function renderSafeMarkdown(md) {
     const escaped = escapeHtml(md || "");
-    const lines = escaped.split("\n");
+    const lines = escaped.split(/\r?\n/);
     const out = [];
-    let inList = false;
+    let listTag = null; // "ul" | "ol" | null
     const inline = (t) =>
       t
         .replace(/`([^`]+)`/g, "<code>$1</code>")
         .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    const closeList = () => {
+      if (listTag) {
+        out.push(`</${listTag}>`);
+        listTag = null;
+      }
+    };
 
-    for (const raw of lines) {
-      const line = raw.trim();
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i].trim();
       if (!line) {
-        if (inList) {
-          out.push("</ul>");
-          inList = false;
-        }
+        closeList();
+        i++;
         continue;
       }
       if (/^---+$/.test(line)) {
-        if (inList) {
-          out.push("</ul>");
-          inList = false;
-        }
+        closeList();
         out.push("<hr/>");
+        i++;
         continue;
       }
-      const listMatch = line.match(/^[-*•]\s+(.*)$/);
-      if (listMatch) {
-        if (!inList) {
-          out.push("<ul>");
-          inList = true;
+      // Markdown pipe table block fallback
+      if (
+        line.startsWith("|") &&
+        line.endsWith("|") &&
+        i + 1 < lines.length &&
+        /^\|[\s:|-]+\|$/.test(lines[i + 1].trim())
+      ) {
+        closeList();
+        const parseCells = (row) =>
+          row
+            .slice(1, -1)
+            .split("|")
+            .map((c) => inline(c.trim()));
+        const headers = parseCells(line);
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].trim().startsWith("|") && lines[i].trim().endsWith("|")) {
+          bodyRows.push(parseCells(lines[i].trim()));
+          i++;
         }
-        out.push(`<li>${inline(listMatch[1])}</li>`);
+        out.push(
+          `<div class="md-table-wrap"><table><thead><tr>${headers
+            .map((h) => `<th>${h}</th>`)
+            .join("")}</tr></thead><tbody>${bodyRows
+            .map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`)
+            .join("")}</tbody></table></div>`
+        );
         continue;
       }
-      if (inList) {
-        out.push("</ul>");
-        inList = false;
+      const ulMatch = line.match(/^[-*•]\s+(.*)$/);
+      if (ulMatch) {
+        if (listTag !== "ul") {
+          closeList();
+          out.push("<ul>");
+          listTag = "ul";
+        }
+        out.push(`<li>${inline(ulMatch[1])}</li>`);
+        i++;
+        continue;
       }
+      const olMatch = line.match(/^\d+\.\s+(.*)$/);
+      if (olMatch) {
+        if (listTag !== "ol") {
+          closeList();
+          out.push("<ol>");
+          listTag = "ol";
+        }
+        out.push(`<li>${inline(olMatch[1])}</li>`);
+        i++;
+        continue;
+      }
+      closeList();
       const hMatch = line.match(/^#{1,4}\s+(.*)$/);
       if (hMatch) {
         out.push(`<p><strong>${inline(hMatch[1])}</strong></p>`);
       } else {
         out.push(`<p>${inline(line)}</p>`);
       }
+      i++;
     }
-    if (inList) out.push("</ul>");
+    closeList();
     return out.join("");
   }
 
@@ -265,34 +310,42 @@
     list.innerHTML = filtered
       .map((tk) => {
         const canReview = tk.status === "PENDING_VERIFY" || tk.status === "IN_GRACE";
-        const evidenceHtml = tk.evidence_img_ref
-          ? `<img class="evidence-thumb" src="${tk.evidence_img_ref}" alt="${tk.seat_id} 局部原图" onclick="window.open('${tk.evidence_img_ref}','_blank')" />`
+        const safeRef =
+          typeof tk.evidence_img_ref === "string" && tk.evidence_img_ref.startsWith("/api/evidence/")
+            ? escapeHtml(tk.evidence_img_ref)
+            : "";
+        const safeSeat = escapeHtml(tk.seat_id);
+        const safeTid = escapeHtml(tk.ticket_id);
+        const safeStatus = escapeHtml(tk.status);
+        const safePrio = escapeHtml(tk.priority);
+        const evidenceHtml = safeRef
+          ? `<img class="evidence-thumb" src="${safeRef}" alt="${safeSeat} 局部原图" data-evidence-url="${safeRef}" />`
           : `<div class="evidence-thumb"></div>`;
         const actionsHtml = canReview
           ? `
             <div class="ticket-actions">
-              <button class="act-btn confirm" data-tid="${tk.ticket_id}" data-dec="CONFIRMED">确认异常并处置</button>
-              <button class="act-btn ignore" data-tid="${tk.ticket_id}" data-dec="IGNORED">忽略</button>
-              <button class="act-btn fp" data-tid="${tk.ticket_id}" data-dec="FALSE_POSITIVE">误报驳回</button>
-              <button class="act-btn" data-inspect="${tk.seat_id}">看轨迹</button>
+              <button class="act-btn confirm" data-tid="${safeTid}" data-dec="CONFIRMED">确认异常并处置</button>
+              <button class="act-btn ignore" data-tid="${safeTid}" data-dec="IGNORED">忽略</button>
+              <button class="act-btn fp" data-tid="${safeTid}" data-dec="FALSE_POSITIVE">误报驳回</button>
+              <button class="act-btn" data-inspect="${safeSeat}">看轨迹</button>
             </div>`
           : `
             <div class="ticket-meta">
-              终审/结案说明：${escapeHtml(tk.reviewer_note || tk.reviewer_decision || "已闭环")}（${fmtTime(tk.closed_at)}）
+              终审/结案说明：${escapeHtml(tk.reviewer_note || tk.reviewer_decision || "已闭环")}（${escapeHtml(fmtTime(tk.closed_at))}）
             </div>`;
 
         return `
-          <div class="ticket-card prio-${tk.priority}">
+          <div class="ticket-card prio-${safePrio}">
             <div class="ticket-head">
-              <span class="ticket-seat mono">${tk.seat_id} · ${escapeHtml(tk.anomaly_title)}</span>
-              <span class="status-tag status-${tk.status}">${statusLabel[tk.status] || tk.status}</span>
+              <span class="ticket-seat mono">${safeSeat} · ${escapeHtml(tk.anomaly_title)}</span>
+              <span class="status-tag status-${safeStatus}">${escapeHtml(statusLabel[tk.status] || tk.status)}</span>
             </div>
             <div class="ticket-body">
               ${evidenceHtml}
               <div>
                 <div class="ticket-summary">${escapeHtml(tk.summary)}</div>
                 <div class="ticket-meta mono">
-                  ${tk.ticket_id} | 触发 ${fmtTime(tk.created_at)} | 持续 ${tk.duration_min}min | 置信 ${(tk.confidence * 100).toFixed(0)}%
+                  ${safeTid} | 触发 ${escapeHtml(fmtTime(tk.created_at))} | 持续 ${escapeHtml(tk.duration_min)}min | 置信 ${(Number(tk.confidence || 0) * 100).toFixed(0)}%
                 </div>
               </div>
             </div>
@@ -301,8 +354,15 @@
       })
       .join("");
 
+    list.querySelectorAll("img[data-evidence-url]").forEach((img) => {
+      img.addEventListener("click", () => {
+        window.open(img.dataset.evidenceUrl, "_blank", "noopener,noreferrer");
+      });
+    });
+
     list.querySelectorAll("button[data-tid]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (btn.disabled) return;
         const tid = btn.dataset.tid;
         const dec = btn.dataset.dec;
         const noteMap = {
@@ -310,12 +370,22 @@
           IGNORED: "馆员核验后暂不处置",
           FALSE_POSITIVE: "馆员标定为视觉误报，已加入负样本回流",
         };
-        const resp = await apiJson(`/api/tickets/${tid}/review`, {
-          method: "POST",
-          body: JSON.stringify({ decision: dec, note: noteMap[dec] }),
-        });
-        state.snap = resp.snapshot;
-        renderAll();
+        const siblingBtns = btn.closest(".ticket-actions")?.querySelectorAll("button") || [btn];
+        siblingBtns.forEach((b) => (b.disabled = true));
+        const seq = ++state.reqSeq;
+        try {
+          const resp = await apiJson(`/api/tickets/${encodeURIComponent(tid)}/review`, {
+            method: "POST",
+            body: JSON.stringify({ decision: dec, note: noteMap[dec] }),
+          });
+          if (seq === state.reqSeq) {
+            state.snap = resp.snapshot;
+            renderAll();
+          }
+        } catch (err) {
+          console.error("Ticket review failed:", err);
+          siblingBtns.forEach((b) => (b.disabled = false));
+        }
       });
     });
 
@@ -342,8 +412,8 @@
             <div class="inbox-title">${escapeHtml(m.title)}</div>
             <div>${escapeHtml(m.content)}</div>
             <div class="inbox-meta mono">
-              <span>${m.seat_id} · ${m.recipient_token} · ${roleTag}</span>
-              <span>发送 ${fmtTime(m.sent_at)}</span>
+              <span>${escapeHtml(m.seat_id)} · ${escapeHtml(m.recipient_token)} · ${escapeHtml(roleTag)}</span>
+              <span>发送 ${escapeHtml(fmtTime(m.sent_at))}</span>
             </div>
             ${
               resolved
@@ -371,50 +441,61 @@
     renderCamera();
     renderFloorplan();
 
-    const detail = await apiJson(`/api/seats/${seatId}?window_min=240`);
-    const p = detail.profile;
-    const rt = detail.realtime_state;
-    $("modalSeatTitle").textContent = seatId;
-    $("modalSeatSub").textContent = `${p.sub_zone} · ${p.desk_type} · 视觉覆盖 ${p.vision_coverage}`;
+    try {
+      const detail = await apiJson(`/api/seats/${encodeURIComponent(seatId)}?window_min=240`);
+      if (detail.error || !detail.profile) {
+        $("modalSeatTitle").textContent = seatId;
+        $("modalSeatSub").textContent = "查询受限";
+        $("modalBody").innerHTML = `<div class="panel-meta">${escapeHtml(detail.error || "暂无座位详情")}</div>`;
+        $("seatModal").classList.remove("hidden");
+        return;
+      }
+      const p = detail.profile;
+      const rt = detail.realtime_state;
+      $("modalSeatTitle").textContent = seatId;
+      $("modalSeatSub").textContent = `${p.sub_zone} · ${p.desk_type} · 视觉覆盖 ${p.vision_coverage}`;
 
-    const slotsHtml = rt.booked_slots.length
-      ? rt.booked_slots
-          .map(
-            (sl) =>
-              `<div class="kv-item"><span class="mono">${sl.reservation_token}</span><strong class="mono">${fmtTime(sl.start)} ~ ${fmtTime(sl.end)}</strong></div>`
-          )
-          .join("")
-      : `<div class="panel-meta">当前因果时刻下，今日后续暂无已约时段</div>`;
+      const slotsHtml = rt.booked_slots.length
+        ? rt.booked_slots
+            .map(
+              (sl) =>
+                `<div class="kv-item"><span class="mono">${escapeHtml(sl.reservation_token)}</span><strong class="mono">${escapeHtml(fmtTime(sl.start))} ~ ${escapeHtml(fmtTime(sl.end))}</strong></div>`
+            )
+            .join("")
+        : `<div class="panel-meta">当前因果时刻下，今日后续暂无已约时段</div>`;
 
-    const histHtml = (detail.recent_history || [])
-      .slice(-8)
-      .reverse()
-      .map(
-        (h) =>
-          `<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;border-bottom:1px dashed #e2e8f0" class="mono">
-            <span>#${String(h.frame_index).padStart(3, "0")} ${fmtTime(h.timestamp)}</span>
-            <span>${h.booking_status} / 视觉:${h.vision_state ?? "-"} / 异常:${h.anomaly_code}</span>
-          </div>`
-      )
-      .join("");
+      const histHtml = (detail.recent_history || [])
+        .slice(-8)
+        .reverse()
+        .map(
+          (h) =>
+            `<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;border-bottom:1px dashed #e2e8f0" class="mono">
+              <span>#${String(h.frame_index).padStart(3, "0")} ${escapeHtml(fmtTime(h.timestamp))}</span>
+              <span>${escapeHtml(h.booking_status)} / 视觉:${escapeHtml(h.vision_state ?? "-")} / 异常:${escapeHtml(h.anomaly_code)}</span>
+            </div>`
+        )
+        .join("");
 
-    $("modalBody").innerHTML = `
-      <div class="detail-kv">
-        <div class="kv-item"><span>当前预约态</span><strong class="mono">${rt.booking_status}</strong></div>
-        <div class="kv-item"><span>防抖后视觉态</span><strong class="mono">${rt.vision_state ?? "未入镜"} (conf ${(rt.vision_confidence * 100).toFixed(0)}%)</strong></div>
-        <div class="kv-item"><span>靠窗与立柱</span><strong>${p.window_proximity} · ${p.near_pillar ? "紧邻立柱" : "无柱遮挡"}</strong></div>
-        <div class="kv-item"><span>过道与插座</span><strong>${p.is_aisle ? "临主过道" : "内侧位"} · ${p.has_power ? "有插座" : "无插座"}</strong></div>
-      </div>
-      <div>
-        <strong style="font-size:13px">当日可见预约排期（booked_slots · 严格无未来泄露）</strong>
-        <div class="detail-kv" style="margin-top:6px">${slotsHtml}</div>
-      </div>
-      <div>
-        <strong style="font-size:13px">近期状态轨迹（最多最近 8 帧）</strong>
-        <div style="margin-top:6px">${histHtml || '<span class="panel-meta">暂无轨迹</span>'}</div>
-      </div>
-    `;
-    $("seatModal").classList.remove("hidden");
+      $("modalBody").innerHTML = `
+        <div class="detail-kv">
+          <div class="kv-item"><span>当前预约态</span><strong class="mono">${escapeHtml(rt.booking_status)}</strong></div>
+          <div class="kv-item"><span>防抖后视觉态</span><strong class="mono">${escapeHtml(rt.vision_state ?? "未入镜")} (conf ${(Number(rt.vision_confidence || 0) * 100).toFixed(0)}%)</strong></div>
+          <div class="kv-item"><span>靠窗与立柱</span><strong>${escapeHtml(p.window_proximity)} · ${p.near_pillar ? "紧邻立柱" : "无柱遮挡"}</strong></div>
+          <div class="kv-item"><span>过道与插座</span><strong>${p.is_aisle ? "临主过道" : "内侧位"} · ${p.has_power ? "有插座" : "无插座"}</strong></div>
+        </div>
+        <div>
+          <strong style="font-size:13px">当日可见预约排期（booked_slots · 严格无未来泄露）</strong>
+          <div class="detail-kv" style="margin-top:6px">${slotsHtml}</div>
+        </div>
+        <div>
+          <strong style="font-size:13px">近期状态轨迹（最多最近 8 帧）</strong>
+          <div style="margin-top:6px">${histHtml || '<span class="panel-meta">暂无轨迹</span>'}</div>
+        </div>
+      `;
+      $("seatModal").classList.remove("hidden");
+    } catch (err) {
+      console.error("openSeatModal failed:", err);
+    }
   }
 
   // ==================== SSE Agent Chat ====================
@@ -454,78 +535,84 @@
       let buf = "";
       let answerStarted = false;
 
+      const handleChunk = (chunk) => {
+        const line = chunk.trim();
+        if (!line.startsWith("data:")) return;
+        let evt;
+        try {
+          evt = JSON.parse(line.slice(5).trim());
+        } catch {
+          return;
+        }
+        if (evt.type === "intent") {
+          const toolsList = (evt.data.allowed_tools || []).join(", ");
+          traceEl.insertAdjacentHTML(
+            "beforeend",
+            `<div class="trace-step"><span class="trace-badge tb-intent">INTENT</span><span>角色白名单 [${escapeHtml(toolsList)}] · 时刻 ${escapeHtml(fmtTime(evt.data.as_of))}</span></div>`
+          );
+        } else if (evt.type === "tool_call") {
+          traceEl.insertAdjacentHTML(
+            "beforeend",
+            `<div class="trace-step"><span class="trace-badge tb-call">TOOL #${escapeHtml(evt.data.step)}</span><span class="mono">${escapeHtml(evt.data.name)}(${escapeHtml(JSON.stringify(evt.data.arguments))})</span></div>`
+          );
+        } else if (evt.type === "tool_result") {
+          traceEl.insertAdjacentHTML(
+            "beforeend",
+            `<div class="trace-step"><span class="trace-badge tb-res">RESULT</span><span>${escapeHtml(evt.data.summary)}</span></div>`
+          );
+        } else if (evt.type === "fallback") {
+          traceEl.insertAdjacentHTML(
+            "beforeend",
+            `<div class="trace-step"><span class="trace-badge tb-fb">FALLBACK</span><span>${escapeHtml(evt.data.reason)}</span></div>`
+          );
+        } else if (evt.type === "cards" && Array.isArray(evt.data.seats)) {
+          cardsEl.className = "seat-cards-row";
+          cardsEl.innerHTML = evt.data.seats
+            .map(
+              (r) => `
+              <div class="rec-card">
+                <div class="rec-card-top">
+                  <span class="rec-seat-id">${escapeHtml(r.seat_id)}</span>
+                  <span class="rec-score">匹配 ${escapeHtml(r.score)}</span>
+                </div>
+                <div class="rec-tags">
+                  ${(r.tags || []).map((t) => `<span class="rec-tag">${escapeHtml(t)}</span>`).join("")}
+                </div>
+                <div class="rec-foot">
+                  <span class="mono">可用 ${escapeHtml(r.available_window)}</span>
+                  <button class="link-btn" data-locate="${escapeHtml(r.seat_id)}">查看平面位置</button>
+                </div>
+              </div>`
+            )
+            .join("");
+          cardsEl.querySelectorAll("button[data-locate]").forEach((b) => {
+            b.addEventListener("click", () => openSeatModal(b.dataset.locate));
+          });
+        } else if (evt.type === "delta") {
+          if (!answerStarted) {
+            ansEl.innerHTML = "";
+            answerStarted = true;
+          }
+          fullAnswer += evt.data.text || "";
+          ansEl.innerHTML = renderSafeMarkdown(fullAnswer);
+        } else if (evt.type === "done") {
+          traceEl.insertAdjacentHTML(
+            "beforeend",
+            `<div class="trace-step"><span class="trace-badge tb-res">DONE</span><span>耗时 ${escapeHtml(evt.data.elapsed_ms)} ms · ${escapeHtml(evt.data.model || "")}${evt.data.used_fallback ? " (确定性兜底)" : ""}</span></div>`
+          );
+        }
+        feed.scrollTop = feed.scrollHeight;
+      };
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         buf += decoder.decode(value, { stream: true });
-        const parts = buf.split("\n\n");
+        const parts = buf.split(/\r?\n\r?\n/);
         buf = parts.pop() || "";
-
-        for (const chunk of parts) {
-          const line = chunk.trim();
-          if (!line.startsWith("data:")) continue;
-          const evt = JSON.parse(line.slice(5).trim());
-
-          if (evt.type === "intent") {
-            const toolsList = (evt.data.allowed_tools || []).join(", ");
-            traceEl.insertAdjacentHTML(
-              "beforeend",
-              `<div class="trace-step"><span class="trace-badge tb-intent">INTENT</span><span>角色白名单 [${escapeHtml(toolsList)}] · 时刻 ${fmtTime(evt.data.as_of)}</span></div>`
-            );
-          } else if (evt.type === "tool_call") {
-            traceEl.insertAdjacentHTML(
-              "beforeend",
-              `<div class="trace-step"><span class="trace-badge tb-call">TOOL #${evt.data.step}</span><span class="mono">${escapeHtml(evt.data.name)}(${escapeHtml(JSON.stringify(evt.data.arguments))})</span></div>`
-            );
-          } else if (evt.type === "tool_result") {
-            traceEl.insertAdjacentHTML(
-              "beforeend",
-              `<div class="trace-step"><span class="trace-badge tb-res">RESULT</span><span>${escapeHtml(evt.data.summary)}</span></div>`
-            );
-          } else if (evt.type === "fallback") {
-            traceEl.insertAdjacentHTML(
-              "beforeend",
-              `<div class="trace-step"><span class="trace-badge tb-fb">FALLBACK</span><span>${escapeHtml(evt.data.reason)}</span></div>`
-            );
-          } else if (evt.type === "cards" && Array.isArray(evt.data.seats)) {
-            cardsEl.className = "seat-cards-row";
-            cardsEl.innerHTML = evt.data.seats
-              .map(
-                (r) => `
-                <div class="rec-card">
-                  <div class="rec-card-top">
-                    <span class="rec-seat-id">${r.seat_id}</span>
-                    <span class="rec-score">匹配 ${r.score}</span>
-                  </div>
-                  <div class="rec-tags">
-                    ${(r.tags || []).map((t) => `<span class="rec-tag">${escapeHtml(t)}</span>`).join("")}
-                  </div>
-                  <div class="rec-foot">
-                    <span class="mono">可用 ${escapeHtml(r.available_window)}</span>
-                    <button class="link-btn" data-locate="${r.seat_id}">查看平面位置</button>
-                  </div>
-                </div>`
-              )
-              .join("");
-            cardsEl.querySelectorAll("button[data-locate]").forEach((b) => {
-              b.addEventListener("click", () => openSeatModal(b.dataset.locate));
-            });
-          } else if (evt.type === "delta") {
-            if (!answerStarted) {
-              ansEl.innerHTML = "";
-              answerStarted = true;
-            }
-            fullAnswer += evt.data.text || "";
-            ansEl.innerHTML = renderSafeMarkdown(fullAnswer);
-          } else if (evt.type === "done") {
-            traceEl.insertAdjacentHTML(
-              "beforeend",
-              `<div class="trace-step"><span class="trace-badge tb-res">DONE</span><span>耗时 ${evt.data.elapsed_ms} ms · ${escapeHtml(evt.data.model || "")}${evt.data.used_fallback ? " (确定性兜底)" : ""}</span></div>`
-            );
-          }
-          feed.scrollTop = feed.scrollHeight;
-        }
+        for (const chunk of parts) handleChunk(chunk);
       }
+      if (buf.trim()) handleChunk(buf);
 
       state.chatHistory[role].push({ role: "user", content: text });
       if (fullAnswer) state.chatHistory[role].push({ role: "assistant", content: fullAnswer });
@@ -545,27 +632,42 @@
   }
 
   async function scheduleNextTick() {
-    if (!state.playing) return;
+    if (!state.playing || !state.snap) return;
     if (state.snap.pos >= state.snap.total_frames - 1) {
       stopPlay();
       return;
     }
-    state.snap = await apiJson("/api/replay/step", {
-      method: "POST",
-      body: JSON.stringify({ delta: 1 }),
-    });
-    renderAll();
-    const ms = Number($("speedSelect").value) || 600;
-    state.playTimer = setTimeout(scheduleNextTick, ms);
+    const seq = ++state.reqSeq;
+    try {
+      const snap = await apiJson("/api/replay/step", {
+        method: "POST",
+        body: JSON.stringify({ delta: 1 }),
+      });
+      if (!state.playing || seq !== state.reqSeq) return;
+      state.snap = snap;
+      renderAll();
+      const ms = Number($("speedSelect").value) || 600;
+      state.playTimer = setTimeout(scheduleNextTick, ms);
+    } catch (err) {
+      console.error("Playback step failed:", err);
+      stopPlay();
+    }
   }
 
   async function jumpTo(pos) {
     stopPlay();
-    state.snap = await apiJson("/api/replay/jump", {
-      method: "POST",
-      body: JSON.stringify({ pos }),
-    });
-    renderAll();
+    const seq = ++state.reqSeq;
+    try {
+      const snap = await apiJson("/api/replay/jump", {
+        method: "POST",
+        body: JSON.stringify({ pos }),
+      });
+      if (seq !== state.reqSeq) return;
+      state.snap = snap;
+      renderAll();
+    } catch (err) {
+      console.error("Jump failed:", err);
+    }
   }
 
   // ==================== Bootstrap & Event Wiring ====================
@@ -605,16 +707,24 @@
     });
     $("btnPrev").addEventListener("click", () => jumpTo(Math.max(0, state.snap.pos - 1)));
     $("btnNext").addEventListener("click", () => jumpTo(Math.min(state.snap.total_frames - 1, state.snap.pos + 1)));
+    $("frameSlider").addEventListener("input", () => stopPlay());
     $("frameSlider").addEventListener("change", (e) => jumpTo(Number(e.target.value)));
 
     document.querySelectorAll("#modelSwitch .seg-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
         stopPlay();
-        state.snap = await apiJson("/api/replay/model", {
-          method: "POST",
-          body: JSON.stringify({ model: btn.dataset.model }),
-        });
-        renderAll();
+        const seq = ++state.reqSeq;
+        try {
+          const snap = await apiJson("/api/replay/model", {
+            method: "POST",
+            body: JSON.stringify({ model: btn.dataset.model }),
+          });
+          if (seq !== state.reqSeq) return;
+          state.snap = snap;
+          renderAll();
+        } catch (err) {
+          console.error("Model switch failed:", err);
+        }
       });
     });
 

@@ -68,9 +68,13 @@ class SeatVisionDebouncer:
             health_alert = uncertain_sec >= max(
                 0, self._config.uncertain_health_min * 60 - self._config.timing_tolerance_sec
             )
-            if mem.confirmed_state is None:
+            if mem.confirmed_state is None or health_alert:
                 mem.confirmed_state = VisionState.UNCERTAIN
-                mem.confirmed_since = sample.captured_at
+                mem.confirmed_since = mem.uncertain_since
+                mem.unoccupied_since = None
+                mem.pending_state = None
+                mem.pending_first_at = None
+                mem.pending_count = 0
             return DebouncedVisionSnapshot(
                 seat_id=sample.seat_id,
                 updated_at=sample.captured_at,

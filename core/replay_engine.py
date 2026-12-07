@@ -68,8 +68,8 @@ class LibraryReplayEngine:
 
         self._current_pos = -1  # 0-based index into frames list
         self._seat_history: dict[str, list[FrameHistoryEntry]] = {sid: [] for sid in self._seat_ids}
-        # Persist human librarian reviews across model/frame jumps by (model, ticket_id)
-        self._saved_reviews: dict[tuple[str, str], tuple[str, str]] = {}
+        # Persist human librarian reviews causally by (model, episode_id) -> (decision, note, frame_index, reviewed_at)
+        self._saved_reviews: dict[tuple[str, str], tuple[str, str, int, datetime]] = {}
 
         # Bootstrap at frame 0 (first frame of the day)
         self.jump_to(0)
@@ -187,11 +187,15 @@ class LibraryReplayEngine:
             )
         self._current_pos = pos
 
-        # Re-apply any saved human reviews for tickets already created up to this frame
+        # Re-apply saved human reviews causally only once replay reaches reviewed_frame_index
         for tk in self._sm.tickets:
-            saved = self._saved_reviews.get((self._active_model, tk.ticket_id))
-            if saved and tk.status in (TicketStatus.PENDING_VERIFY, TicketStatus.IN_GRACE):
-                self._sm.review_ticket(tk.ticket_id, saved[0], saved[1], reviewed_at=at)
+            saved = self._saved_reviews.get((self._active_model, tk.episode_id))
+            if (
+                saved
+                and frame_index >= saved[2]
+                and tk.status in (TicketStatus.PENDING_VERIFY, TicketStatus.IN_GRACE)
+            ):
+                self._sm.review_ticket(tk.ticket_id, saved[0], saved[1], reviewed_at=saved[3])
 
     def reset(self) -> None:
         self._debouncer.reset()
@@ -224,8 +228,15 @@ class LibraryReplayEngine:
         return self.jump_to(pos)
 
     def review_ticket(self, ticket_id: str, decision: str, note: str = "") -> VerifyTicket:
-        tk = self._sm.review_ticket(ticket_id, decision, note, reviewed_at=self.current_time)
-        self._saved_reviews[(self._active_model, ticket_id)] = (decision, note)
+        cur_frame_idx = int(self.current_frame["frame_index"])
+        cur_time = self.current_time
+        tk = self._sm.review_ticket(ticket_id, decision, note, reviewed_at=cur_time)
+        self._saved_reviews[(self._active_model, tk.episode_id)] = (
+            decision,
+            note,
+            cur_frame_idx,
+            cur_time,
+        )
         return tk
 
     def get_seat_history(self, seat_id: str, window_min: int = 120) -> list[dict[str, Any]]:
@@ -249,9 +260,18 @@ class LibraryReplayEngine:
         return out
 
     def crop_seat_evidence_jpg(self, frame_index: int, seat_id: str) -> bytes:
-        """Crop unmasked single-seat evidence image around ROI polygon (no blur)."""
-        pos = max(0, min(self.total_frames - 1, frame_index - 1))
-        frame = self.frames[pos]
+        """Crop unmasked single-seat evidence image around ROI polygon (no blur).
+
+        Strictly rejects out-of-range frame indices or non-monitored seat IDs so
+        full-room surveillance images are never exposed as seat evidence.
+        """
+        if frame_index < 1 or frame_index > self.total_frames:
+            raise KeyError(f"Frame index out of range: {frame_index}")
+        spec = self._roi_seats.get(seat_id)
+        if spec is None:
+            raise KeyError(f"Seat has no monitored camera ROI: {seat_id}")
+
+        frame = self.frames[frame_index - 1]
         cf = Path(frame["clean_file"])
         img_path = cf if cf.is_absolute() else (self._repo_root / cf)
         img = cv2.imread(str(img_path))
@@ -259,24 +279,19 @@ class LibraryReplayEngine:
             raise FileNotFoundError(f"Frame image not found: {img_path}")
 
         h, w = img.shape[:2]
-        spec = self._roi_seats.get(seat_id)
-        if spec:
-            pts_list = list(spec["seat_poly"])
-            if spec.get("desk_poly"):
-                pts_list.extend(spec["desk_poly"])
-            pts = np.array(pts_list, dtype=np.int32)
-            x1 = max(0, int(pts[:, 0].min()) - 28)
-            y1 = max(0, int(pts[:, 1].min()) - 28)
-            x2 = min(w, int(pts[:, 0].max()) + 28)
-            y2 = min(h, int(pts[:, 1].max()) + 28)
-            crop = img[y1:y2, x1:x2].copy()
-            # Draw subtle thin ROI guide on crop so librarian immediately locates the target seat
-            local_poly = np.array(spec.get("desk_poly") or spec["seat_poly"], dtype=np.int32)
-            local_poly[:, 0] -= x1
-            local_poly[:, 1] -= y1
-            cv2.polylines(crop, [local_poly], True, (0, 215, 255), 2)
-        else:
-            crop = img
+        pts_list = list(spec["seat_poly"])
+        if spec.get("desk_poly"):
+            pts_list.extend(spec["desk_poly"])
+        pts = np.array(pts_list, dtype=np.int32)
+        x1 = max(0, int(pts[:, 0].min()) - 28)
+        y1 = max(0, int(pts[:, 1].min()) - 28)
+        x2 = min(w, int(pts[:, 0].max()) + 28)
+        y2 = min(h, int(pts[:, 1].max()) + 28)
+        crop = img[y1:y2, x1:x2].copy()
+        local_poly = np.array(spec.get("desk_poly") or spec["seat_poly"], dtype=np.int32)
+        local_poly[:, 0] -= x1
+        local_poly[:, 1] -= y1
+        cv2.polylines(crop, [local_poly], True, (0, 215, 255), 2)
 
         ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         if not ok:

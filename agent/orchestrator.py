@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from pathlib import Path
@@ -8,30 +9,33 @@ from typing import Any, Generator
 
 from dotenv import load_dotenv
 from openai import OpenAI
+from pydantic import ValidationError
 
 from tools.registry import AgentRole, ToolRegistry
 
+logger = logging.getLogger(__name__)
+
 READER_SYSTEM_PROMPT = """你是上海交通大学主馆 C200 东区（E区）自习座位智能找座助手。
 工作准则：
-1. 只能基于工具返回的实时数据推荐座位，绝不编造不存在的座位号或空闲时段。
-2. 收到读者的找座需求后，优先调用 `query_available_seats`（涉及采光/西晒/靠窗时同时调用 `get_weather_sunlight`）。
-3. 如果第一次查询 `total_matched == 0`，请主动放宽 1 个低优先级软条件（例如取消贴窗/避柱/桌型限制，或缩短连坐时长）再调用一次 `query_available_seats` 给出折中方案，并在回复中明确说明放宽了什么条件；若仍无空座，结合 `upcoming_soon` 推荐即将释放的座位。
-4. 推荐默认给出 Top-3 座位，简洁列出编号、可用时段与核心推荐理由；明确提示本系统为只读智能推荐，请前往交我办完成预约（一期不代预约）。
-5. 语气亲切、简洁、结论前置。"""
+1. 只能基于工具返回的实时数据推荐座位，绝不编造座位号或空闲时段。
+2. 收到找座需求后直接调用 `query_available_seats`（该工具已内置气象与采光/西晒评估，找座时无需再重复调用 `get_weather_sunlight`；仅用户单独问天气/采光时不找座才调它）。
+3. 若首次查询 `total_matched == 0` 且不是因为时段已过，主动放宽 1 个软条件再调用一次 `query_available_seats` 给出折中建议；若仍无空座，结合 `upcoming_soon` 推荐即将释放的座位。
+4. 回复控制在 180 字以内，使用简洁编号列表直给结论，严禁输出 Markdown 表格（前端推荐卡片已展示完整标签，勿重复罗列）；末尾一句提示“一期仅只读推荐，请前往交我办完成预约”。"""
 
 LIBRARIAN_SYSTEM_PROMPT = """你是上海交通大学主馆 C200 东区（E区）图书馆管理员智能运维助手。
 工作准则：
 1. 只能基于工具返回的实时统计、轨迹与工单数据回答，绝不编造数字或座位状态。
 2. 查询区域态势、上座率或待核验队列时调用 `query_zone_analytics`；追问单个座位原因时调用 `get_seat_detail_and_history`。
-3. 严守人工终审边界（Human-in-the-Loop）：你只负责汇总客观证据与建议，不替馆员做扣分或强行释座决定。
-4. 输出精炼、条理清晰、数据前置。"""
+3. 严守人工终审边界（Human-in-the-Loop）：只汇总客观证据与建议，不替馆员做扣分或强行释座决定。
+4. 回复精炼（200 字以内），数据前置，避免使用 Markdown 表格。"""
 
 
 class SeatAgentOrchestrator:
-    """Thin OpenAI-SDK orchestrator (~180 lines) strictly decoupled from core/ and tools/.
+    """Thin OpenAI-SDK orchestrator strictly decoupled from core/ and tools/.
 
-    Replacing this module with LangGraph / PydanticAI / MCP requires zero changes
-    to `core/`, `adapters/`, `tools/`, or `web/`.
+    Uses true streaming (`stream=True`) on every round for low TTFT and clean
+    SSE event delivery. Replacing this module with LangGraph / PydanticAI / MCP
+    requires zero changes to `core/`, `adapters/`, `tools/`, or `web/`.
     """
 
     def __init__(self, registry: ToolRegistry, repo_root: Path | None = None) -> None:
@@ -55,7 +59,11 @@ class SeatAgentOrchestrator:
         return f"{base}\n\n当前系统因果回放时刻：{current_time_iso}（主馆二楼 C200-东区，108座）。"
 
     def _summarize_tool_result(self, name: str, result: dict[str, Any]) -> str:
+        if "error" in result:
+            return f"工具受限：{result['error']}"
         if name == "query_available_seats":
+            if result.get("note") and result.get("total_matched", 0) == 0:
+                return str(result["note"])
             n = result.get("total_matched", 0)
             win = result.get("requested_window", [])
             win_s = f"{win[0]}~{win[1]}" if len(win) == 2 else ""
@@ -188,25 +196,46 @@ class SeatAgentOrchestrator:
 
         try:
             for round_idx in range(max_steps):
-                resp = self._client.chat.completions.create(
+                # True streaming on every round so final answer streams immediately (low TTFT)
+                stream = self._client.chat.completions.create(
                     model=self._model,
                     messages=messages,
                     tools=tool_schemas,
                     tool_choice="auto",
                     temperature=0.2,
+                    max_tokens=512,
+                    stream=True,
                 )
-                choice_msg = resp.choices[0].message
-                tool_calls = choice_msg.tool_calls or []
 
-                if not tool_calls:
-                    if latest_cards:
+                tc_acc: dict[int, dict[str, str]] = {}
+                content_parts: list[str] = []
+                cards_emitted = False
+
+                for chunk in stream:
+                    if not chunk.choices:
+                        continue
+                    delta = chunk.choices[0].delta
+                    if delta.tool_calls:
+                        for tc_delta in delta.tool_calls:
+                            idx = tc_delta.index
+                            slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                            if tc_delta.id:
+                                slot["id"] = tc_delta.id
+                            if tc_delta.function:
+                                if tc_delta.function.name:
+                                    slot["name"] += tc_delta.function.name
+                                if tc_delta.function.arguments:
+                                    slot["arguments"] += tc_delta.function.arguments
+                    elif delta.content:
+                        if not cards_emitted and latest_cards:
+                            yield {"type": "cards", "data": {"seats": latest_cards}}
+                            cards_emitted = True
+                        content_parts.append(delta.content)
+                        yield {"type": "delta", "data": {"text": delta.content}}
+
+                if not tc_acc:
+                    if not cards_emitted and latest_cards:
                         yield {"type": "cards", "data": {"seats": latest_cards}}
-                    final_text = (choice_msg.content or "").strip()
-                    if final_text:
-                        # Stream smoothly in readable chunks for responsive UI feel
-                        chunk_size = 24
-                        for i in range(0, len(final_text), chunk_size):
-                            yield {"type": "delta", "data": {"text": final_text[i : i + chunk_size]}}
                     yield {
                         "type": "done",
                         "data": {
@@ -217,30 +246,28 @@ class SeatAgentOrchestrator:
                     }
                     return
 
-                # Append assistant tool_calls turn
+                ordered_calls = [tc_acc[i] for i in sorted(tc_acc)]
                 messages.append(
                     {
                         "role": "assistant",
-                        "content": choice_msg.content or "",
+                        "content": "".join(content_parts),
                         "tool_calls": [
                             {
-                                "id": tc.id,
+                                "id": tc["id"] or f"call_{round_idx}_{idx}",
                                 "type": "function",
-                                "function": {
-                                    "name": tc.function.name,
-                                    "arguments": tc.function.arguments or "{}",
-                                },
+                                "function": {"name": tc["name"], "arguments": tc["arguments"] or "{}"},
                             }
-                            for tc in tool_calls
+                            for idx, tc in enumerate(ordered_calls)
                         ],
                     }
                 )
 
-                for tc in tool_calls:
+                for idx, tc in enumerate(ordered_calls):
                     step_idx += 1
-                    tname = tc.function.name
+                    tname = tc["name"]
+                    tc_id = tc["id"] or f"call_{round_idx}_{idx}"
                     try:
-                        targs = json.loads(tc.function.arguments or "{}")
+                        targs = json.loads(tc["arguments"] or "{}")
                     except json.JSONDecodeError:
                         targs = {}
 
@@ -250,14 +277,19 @@ class SeatAgentOrchestrator:
                     }
                     try:
                         result = self._registry.execute(role, tname, targs)
-                    except Exception as exc:
-                        result = {"error": str(exc)}
+                    except PermissionError:
+                        result = {"error": "当前角色无权调用该工具"}
+                    except (ValidationError, ValueError) as exc:
+                        result = {"error": f"参数校验未通过：{exc}"}
+                    except Exception:
+                        logger.exception("Unexpected tool error in %s", tname)
+                        result = {"error": "工具内部执行异常，请稍后重试"}
 
-                    if tname == "query_available_seats":
+                    if tname == "query_available_seats" and "error" not in result:
                         recs = result.get("recommendations", [])
                         if recs:
                             latest_cards = recs
-                        elif round_idx == 0:
+                        elif round_idx == 0 and not result.get("note"):
                             yield {
                                 "type": "fallback",
                                 "data": {"reason": "首次条件筛选无完全匹配座位，智能体正在自动放宽软条件二次规划"},
@@ -275,16 +307,17 @@ class SeatAgentOrchestrator:
                     messages.append(
                         {
                             "role": "tool",
-                            "tool_call_id": tc.id,
+                            "tool_call_id": tc_id,
                             "content": json.dumps(result, ensure_ascii=False),
                         }
                     )
 
-            # Final synthesis turn after reaching max tool rounds
+            # Final synthesis round after exhausting max tool calls
             stream = self._client.chat.completions.create(
                 model=self._model,
                 messages=messages,
                 temperature=0.2,
+                max_tokens=512,
                 stream=True,
             )
             if latest_cards:
@@ -301,8 +334,9 @@ class SeatAgentOrchestrator:
                     "used_fallback": False,
                 },
             }
-        except Exception as exc:
-            yield {"type": "fallback", "data": {"reason": f"校内模型接口波动（{type(exc).__name__}），已自动切换确定性兜底引擎"}}
+        except Exception:
+            logger.exception("LLM stream_chat failed; switching to deterministic fallback")
+            yield {"type": "fallback", "data": {"reason": "校内模型服务响应波动，已自动切换确定性兜底引擎"}}
             yield from self._deterministic_fallback(role, user_message)
             yield {
                 "type": "done",

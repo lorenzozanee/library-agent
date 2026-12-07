@@ -30,10 +30,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 _engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
 _weather = WeatherSunlightCache()
-_registry = ToolRegistry(_engine, _weather)
+_registry = ToolRegistry(_engine, _weather, lock=_lock)
 _orchestrator = SeatAgentOrchestrator(_registry, repo_root=REPO_ROOT)
 
 
@@ -76,38 +76,40 @@ class TicketReviewRequest(BaseModel):
 
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
-    content: str
+    content: str = Field(..., min_length=1, max_length=2000)
 
 
 class AgentChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=1000)
-    history: list[ChatMessage] = Field(default_factory=list)
+    history: list[ChatMessage] = Field(default_factory=list, max_length=12)
 
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {
-        "status": "ok",
-        "active_model": _engine.active_model,
-        "available_models": _engine.available_models,
-        "total_frames": _engine.total_frames,
-    }
+    with _lock:
+        return {
+            "status": "ok",
+            "active_model": _engine.active_model,
+            "available_models": _engine.available_models,
+            "total_frames": _engine.total_frames,
+        }
 
 
 @app.get("/api/meta")
 def get_meta() -> dict[str, Any]:
-    return {
-        "zone": "主馆二楼 C200-东区（E）",
-        "date": "2026-10-29",
-        "total_frames": _engine.total_frames,
-        "available_models": _engine.available_models,
-        "roi_config": _engine.roi_config,
-        "highlights": HIGHLIGHTS,
-        "frames_index": [
-            {"pos": idx, "frame_index": f["frame_index"], "timestamp": f["timestamp"]}
-            for idx, f in enumerate(_engine.frames)
-        ],
-    }
+    with _lock:
+        return {
+            "zone": "主馆二楼 C200-东区（E）",
+            "date": "2026-10-29",
+            "total_frames": _engine.total_frames,
+            "available_models": _engine.available_models,
+            "roi_config": _engine.roi_config,
+            "highlights": HIGHLIGHTS,
+            "frames_index": [
+                {"pos": idx, "frame_index": f["frame_index"], "timestamp": f["timestamp"]}
+                for idx, f in enumerate(_engine.frames)
+            ],
+        }
 
 
 @app.get("/api/replay/state")
@@ -139,9 +141,10 @@ def switch_vision_model(req: ModelSwitchRequest) -> dict[str, Any]:
 
 @app.get("/api/frames/{frame_index}.jpg")
 def get_clean_frame(frame_index: int) -> FileResponse:
-    if frame_index < 1 or frame_index > _engine.total_frames:
-        raise HTTPException(status_code=404, detail="Frame index out of range")
-    frame = _engine.frames[frame_index - 1]
+    with _lock:
+        if frame_index < 1 or frame_index > _engine.total_frames:
+            raise HTTPException(status_code=404, detail="Frame index out of range")
+        frame = _engine.frames[frame_index - 1]
     cf = Path(frame["clean_file"])
     img_path = cf if cf.is_absolute() else (REPO_ROOT / cf)
     if not img_path.exists():
@@ -151,10 +154,11 @@ def get_clean_frame(frame_index: int) -> FileResponse:
 
 @app.get("/api/evidence/{frame_index}/{seat_id}.jpg")
 def get_evidence_crop(frame_index: int, seat_id: str) -> Response:
-    try:
-        jpg_bytes = _engine.crop_seat_evidence_jpg(frame_index, seat_id)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    with _lock:
+        try:
+            jpg_bytes = _engine.crop_seat_evidence_jpg(frame_index, seat_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail="Evidence image not found") from exc
     return Response(content=jpg_bytes, media_type="image/jpeg")
 
 

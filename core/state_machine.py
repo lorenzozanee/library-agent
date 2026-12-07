@@ -45,6 +45,7 @@ class AnomalyStateMachine:
         self._states: dict[str, SeatRealtimeState] = {}
         self._tickets: dict[str, VerifyTicket] = {}
         self._tickets_order: list[str] = []
+        self._episode_tickets: dict[str, str] = {}
         self._messages: list[ReaderReminderMessage] = []
         self._reminded_episodes: set[str] = set()
         self._booking_reminder_counts: dict[str, int] = {}
@@ -57,6 +58,7 @@ class AnomalyStateMachine:
         self._states.clear()
         self._tickets.clear()
         self._tickets_order.clear()
+        self._episode_tickets.clear()
         self._messages.clear()
         self._reminded_episodes.clear()
         self._booking_reminder_counts.clear()
@@ -271,10 +273,15 @@ class AnomalyStateMachine:
             )
             trigger_a5_ctx: Optional[_PendingAnomaly5] = None
 
-            # Check pending next-frame recheck first
+            # Check pending next-frame recheck first (guard against same reader re-checking in)
             if seat_id in self._pending_anomaly5:
                 pending = self._pending_anomaly5.pop(seat_id)
-                if vision.raw_state == VisionState.ITEMS_ONLY:
+                same_user_rechecked = (
+                    booking.booking_status == BookingStatus.CHECKED_IN
+                    and booking.user_hash is not None
+                    and booking.user_hash == pending.prev_user_hash
+                )
+                if vision.raw_state == VisionState.ITEMS_ONLY and not same_user_rechecked:
                     trigger_a5_ctx = pending
 
             if released_or_switched and vision.raw_state == VisionState.ITEMS_ONLY:
@@ -358,6 +365,7 @@ class AnomalyStateMachine:
                     )
                     self._tickets[tk.ticket_id] = tk
                     self._tickets_order.append(tk.ticket_id)
+                    self._episode_tickets[tk.episode_id] = tk.ticket_id
                     state.active_ticket_id = tk.ticket_id
 
                 state.anomaly_code = AnomalyCode.LEFT_WITHOUT_TEMP_LEAVE
@@ -371,42 +379,60 @@ class AnomalyStateMachine:
             if coverage == VisionCoverage.PARTIAL
             else (VisionState.OCCUPIED, VisionState.ITEMS_ONLY)
         )
+        a5_cooldown_until = self._anomaly5_cooldown_until.get(seat_id)
+        in_a5_items_cooldown = vision.vision_state == VisionState.ITEMS_ONLY and (
+            (
+                active_ticket is not None
+                and active_ticket.anomaly_code == AnomalyCode.LEFT_WITHOUT_TEMP_LEAVE
+            )
+            or (a5_cooldown_until is not None and at < a5_cooldown_until)
+        )
         if (
-            booking.booking_status == BookingStatus.RESERVED_UNCHECKED
+            not in_a5_items_cooldown
+            and booking.booking_status == BookingStatus.RESERVED_UNCHECKED
             and vision.vision_state in allowed_squatter_states
             and booking.reservation_created_at is not None
             and vision.vision_state_since < booking.reservation_created_at
         ):
+            episode_id = f"EP1C-{seat_id}-{booking.reservation_token or int(vision.vision_state_since.timestamp())}"
+            if episode_id in self._episode_tickets:
+                existing = self._tickets[self._episode_tickets[episode_id]]
+                if existing.status in (TicketStatus.IN_GRACE, TicketStatus.PENDING_VERIFY):
+                    existing.duration_min = (at - vision.vision_state_since).total_seconds() / 60.0
+                    existing.updated_at = at
+                    state.anomaly_code = existing.anomaly_code
+                    state.active_ticket_id = existing.ticket_id
+                return state
+
             state.anomaly_code = AnomalyCode.UNRESERVED_PERSON
-            if not active_ticket or active_ticket.anomaly_code != AnomalyCode.UNRESERVED_PERSON:
-                dur_min = (at - vision.vision_state_since).total_seconds() / 60.0
-                episode_id = f"EP1C-{seat_id}-{booking.reservation_token or int(at.timestamp())}"
-                tk = VerifyTicket(
-                    ticket_id=self._next_ticket_id(),
-                    episode_id=episode_id,
-                    seat_id=seat_id,
-                    anomaly_code=AnomalyCode.UNRESERVED_PERSON,
-                    anomaly_title="新预约霸座冲突（预约前已被占用）",
-                    status=TicketStatus.PENDING_VERIFY,
-                    created_at=at,
-                    updated_at=at,
-                    frame_index=frame_index,
-                    reservation_token=booking.reservation_token,
-                    user_hash=booking.user_hash,
-                    duration_min=dur_min,
-                    confidence=vision.confidence,
-                    priority="HIGH",
-                    is_partial_degraded=(coverage == VisionCoverage.PARTIAL),
-                    summary=(
-                        f"该座在本次新预约下单前已持续被占用约 {dur_min:.0f} 分钟，"
-                        "存在霸座冲突，请馆员人工核验协调。"
-                    ),
-                    rule_basis="RESERVED_UNCHECKED + vision∈{1,2} + vision_state_since < reservation_created_at",
-                    evidence_img_ref=self._evidence_ref(frame_index, seat_id),
-                )
-                self._tickets[tk.ticket_id] = tk
-                self._tickets_order.append(tk.ticket_id)
-                state.active_ticket_id = tk.ticket_id
+            dur_min = (at - vision.vision_state_since).total_seconds() / 60.0
+            tk = VerifyTicket(
+                ticket_id=self._next_ticket_id(),
+                episode_id=episode_id,
+                seat_id=seat_id,
+                anomaly_code=AnomalyCode.UNRESERVED_PERSON,
+                anomaly_title="新预约霸座冲突（预约前已被占用）",
+                status=TicketStatus.PENDING_VERIFY,
+                created_at=at,
+                updated_at=at,
+                frame_index=frame_index,
+                reservation_token=booking.reservation_token,
+                user_hash=booking.user_hash,
+                duration_min=dur_min,
+                confidence=vision.confidence,
+                priority="HIGH",
+                is_partial_degraded=(coverage == VisionCoverage.PARTIAL),
+                summary=(
+                    f"该座在本次新预约下单前已持续被占用约 {dur_min:.0f} 分钟，"
+                    "存在霸座冲突，请馆员人工核验协调。"
+                ),
+                rule_basis="RESERVED_UNCHECKED + vision∈{1,2} + vision_state_since < reservation_created_at",
+                evidence_img_ref=self._evidence_ref(frame_index, seat_id),
+            )
+            self._tickets[tk.ticket_id] = tk
+            self._tickets_order.append(tk.ticket_id)
+            self._episode_tickets[tk.episode_id] = tk.ticket_id
+            state.active_ticket_id = tk.ticket_id
             return state
 
         # ---------------------------------------------------------------------
@@ -437,30 +463,39 @@ class AnomalyStateMachine:
                     return state
                 elapsed = (at - vision.vision_state_since).total_seconds()
                 if self._reached(elapsed, self._config.t2_min):
+                    episode_id = f"EP2-{seat_id}-{int(vision.vision_state_since.timestamp())}"
+                    if episode_id in self._episode_tickets:
+                        existing = self._tickets[self._episode_tickets[episode_id]]
+                        if existing.status in (TicketStatus.IN_GRACE, TicketStatus.PENDING_VERIFY):
+                            existing.duration_min = elapsed / 60.0
+                            existing.updated_at = at
+                            state.anomaly_code = existing.anomaly_code
+                            state.active_ticket_id = existing.ticket_id
+                        return state
+
                     state.anomaly_code = AnomalyCode.UNRESERVED_ITEMS
-                    if not active_ticket or active_ticket.anomaly_code != AnomalyCode.UNRESERVED_ITEMS:
-                        dur_min = elapsed / 60.0
-                        episode_id = f"EP2-{seat_id}-{int(vision.vision_state_since.timestamp())}"
-                        tk = VerifyTicket(
-                            ticket_id=self._next_ticket_id(),
-                            episode_id=episode_id,
-                            seat_id=seat_id,
-                            anomaly_code=AnomalyCode.UNRESERVED_ITEMS,
-                            anomaly_title="物品占座（无约留物）",
-                            status=TicketStatus.PENDING_VERIFY,
-                            created_at=at,
-                            updated_at=at,
-                            frame_index=frame_index,
-                            duration_min=dur_min,
-                            confidence=vision.confidence,
-                            priority="NORMAL",
-                            summary=f"未预约状态下桌面持续遗留物品约 {dur_min:.0f} 分钟，请馆员人工核验后决定处置。",
-                            rule_basis=f"FREE + vision==2 持续 >= {self._config.t2_min}min",
-                            evidence_img_ref=self._evidence_ref(frame_index, seat_id),
-                        )
-                        self._tickets[tk.ticket_id] = tk
-                        self._tickets_order.append(tk.ticket_id)
-                        state.active_ticket_id = tk.ticket_id
+                    dur_min = elapsed / 60.0
+                    tk = VerifyTicket(
+                        ticket_id=self._next_ticket_id(),
+                        episode_id=episode_id,
+                        seat_id=seat_id,
+                        anomaly_code=AnomalyCode.UNRESERVED_ITEMS,
+                        anomaly_title="物品占座（无约留物）",
+                        status=TicketStatus.PENDING_VERIFY,
+                        created_at=at,
+                        updated_at=at,
+                        frame_index=frame_index,
+                        duration_min=dur_min,
+                        confidence=vision.confidence,
+                        priority="NORMAL",
+                        summary=f"未预约状态下桌面持续遗留物品约 {dur_min:.0f} 分钟，请馆员人工核验后决定处置。",
+                        rule_basis=f"FREE + vision==2 持续 >= {self._config.t2_min}min",
+                        evidence_img_ref=self._evidence_ref(frame_index, seat_id),
+                    )
+                    self._tickets[tk.ticket_id] = tk
+                    self._tickets_order.append(tk.ticket_id)
+                    self._episode_tickets[tk.episode_id] = tk.ticket_id
+                    state.active_ticket_id = tk.ticket_id
                 return state
             return state
 
@@ -501,16 +536,21 @@ class AnomalyStateMachine:
                     )
 
                 if self._reached(elapsed, threshold):
-                    state.anomaly_code = code
-                    if active_ticket and active_ticket.anomaly_code == code:
-                        active_ticket.duration_min = elapsed / 60.0
-                        active_ticket.updated_at = at
+                    # Shared episode_id across Anomaly 3 <-> 4 prevents duplicate reminders & orphaned tickets
+                    episode_id = (
+                        f"EP34-{seat_id}-{booking.reservation_token or 'NA'}-{int(eff_start.timestamp())}"
+                    )
+                    if episode_id in self._episode_tickets:
+                        existing = self._tickets[self._episode_tickets[episode_id]]
+                        if existing.status in (TicketStatus.IN_GRACE, TicketStatus.PENDING_VERIFY):
+                            existing.duration_min = elapsed / 60.0
+                            existing.updated_at = at
+                            state.anomaly_code = existing.anomaly_code
+                            state.active_ticket_id = existing.ticket_id
                         return state
 
+                    state.anomaly_code = code
                     dur_min = elapsed / 60.0
-                    episode_id = (
-                        f"EP{code.value}-{seat_id}-{booking.reservation_token or 'NA'}-{int(eff_start.timestamp())}"
-                    )
                     grace_dl = at + timedelta(minutes=self._config.grace_period_min)
                     sent_msg: Optional[ReaderReminderMessage] = None
                     if booking.reservation_token:
@@ -564,6 +604,7 @@ class AnomalyStateMachine:
                     )
                     self._tickets[tk.ticket_id] = tk
                     self._tickets_order.append(tk.ticket_id)
+                    self._episode_tickets[tk.episode_id] = tk.ticket_id
                     state.active_ticket_id = tk.ticket_id
             return state
 
