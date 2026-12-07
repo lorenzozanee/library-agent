@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from core.config import RuleConfig
+from core.debouncer import SeatVisionDebouncer
+from core.models import (
+    AnomalyCode,
+    BookingSnapshot,
+    BookingStatus,
+    TicketStatus,
+    VisionCoverage,
+    VisionSample,
+    VisionState,
+)
+from core.replay_engine import LibraryReplayEngine
+from core.state_machine import AnomalyStateMachine
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class TestCoreDebouncerAndStateMachine(unittest.TestCase):
+    def test_bidirectional_debounce_backtrack_and_merged_unoccupied(self) -> None:
+        cfg = RuleConfig.c200_5min_replay()
+        db = SeatVisionDebouncer(cfg)
+        t0 = datetime(2026, 10, 29, 10, 0, 0)
+
+        # Bootstrap OCCUPIED at 10:00
+        s0 = db.update(VisionSample("S1", t0, VisionState.OCCUPIED, 0.9), VisionCoverage.FULL)
+        self.assertEqual(s0.vision_state, VisionState.OCCUPIED)
+        self.assertIsNone(s0.unoccupied_since)
+
+        # Single transient EMPTY at 10:05 -> must stay OCCUPIED
+        s1 = db.update(VisionSample("S1", t0 + timedelta(minutes=5), VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+        self.assertEqual(s1.vision_state, VisionState.OCCUPIED)
+
+        # Second consecutive EMPTY at 10:10 -> switches to EMPTY and backtracks since to 10:05!
+        s2 = db.update(VisionSample("S1", t0 + timedelta(minutes=10), VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+        self.assertEqual(s2.vision_state, VisionState.EMPTY)
+        self.assertEqual(s2.vision_state_since, t0 + timedelta(minutes=5))
+        self.assertEqual(s2.unoccupied_since, t0 + timedelta(minutes=5))
+
+        # Single passerby OCCUPIED at 10:15 -> must NOT reset EMPTY timer!
+        s3 = db.update(VisionSample("S1", t0 + timedelta(minutes=15), VisionState.OCCUPIED, 0.8), VisionCoverage.FULL)
+        self.assertEqual(s3.vision_state, VisionState.EMPTY)
+        self.assertEqual(s3.unoccupied_since, t0 + timedelta(minutes=5))
+
+        # Switches 0 -> 2 (ITEMS_ONLY) at 10:20, 10:25 -> merged unoccupied_since MUST STAY 10:05!
+        db.update(VisionSample("S1", t0 + timedelta(minutes=20), VisionState.ITEMS_ONLY, 0.85), VisionCoverage.FULL)
+        s5 = db.update(VisionSample("S1", t0 + timedelta(minutes=25), VisionState.ITEMS_ONLY, 0.85), VisionCoverage.FULL)
+        self.assertEqual(s5.vision_state, VisionState.ITEMS_ONLY)
+        self.assertEqual(s5.unoccupied_since, t0 + timedelta(minutes=5))
+
+    def test_intersection_duration_prevents_immediate_false_alarm_on_checkin(self) -> None:
+        """Seat empty for 60 min before check-in at 10:00 must NOT alarm at 10:05."""
+        cfg = RuleConfig.c200_5min_replay()
+        db = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+
+        t_empty = datetime(2026, 10, 29, 9, 0, 0)
+        v0 = db.update(VisionSample("S1", t_empty, VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="S1",
+            at=t_empty,
+            frame_index=1,
+            coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S1", t_empty, BookingStatus.FREE),
+            vision=v0,
+        )
+
+        # User checks in at 10:00, still empty at 10:05 (only 5 min since check-in, NOT 65 min!)
+        t_ci = datetime(2026, 10, 29, 10, 0, 0)
+        t_check = datetime(2026, 10, 29, 10, 5, 0)
+        v1 = db.update(VisionSample("S1", t_check, VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+        st = sm.step_seat(
+            seat_id="S1",
+            at=t_check,
+            frame_index=13,
+            coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S1", t_check, BookingStatus.CHECKED_IN, t_ci, "R1", "U1"),
+            vision=v1,
+        )
+        self.assertEqual(st.anomaly_code, AnomalyCode.NORMAL)
+        self.assertEqual(len(sm.messages), 0)
+
+        # At 10:44:50 (44m50s, within 15s tolerance of 45m) -> triggers Anomaly 3 + 1 reminder + IN_GRACE
+        t_45 = datetime(2026, 10, 29, 10, 44, 50)
+        v2 = db.update(VisionSample("S1", t_45, VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+        st2 = sm.step_seat(
+            seat_id="S1",
+            at=t_45,
+            frame_index=21,
+            coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S1", t_45, BookingStatus.CHECKED_IN, t_ci, "R1", "U1"),
+            vision=v2,
+        )
+        self.assertEqual(st2.anomaly_code, AnomalyCode.CHECKED_IN_EMPTY)
+        self.assertEqual(len(sm.messages), 1)
+        self.assertEqual(sm.tickets[0].status, TicketStatus.IN_GRACE)
+
+        # At 10:55 (grace 10 min passed, still empty) -> escalates to PENDING_VERIFY without 2nd reminder
+        t_55 = datetime(2026, 10, 29, 10, 55, 0)
+        v3 = db.update(VisionSample("S1", t_55, VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="S1",
+            at=t_55,
+            frame_index=23,
+            coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S1", t_55, BookingStatus.CHECKED_IN, t_ci, "R1", "U1"),
+            vision=v3,
+        )
+        self.assertEqual(len(sm.messages), 1)  # Strict single-reminder idempotency!
+        self.assertEqual(sm.tickets[0].status, TicketStatus.PENDING_VERIFY)
+
+        # Librarian final review -> CONFIRMED
+        reviewed = sm.review_ticket(sm.tickets[0].ticket_id, "CONFIRMED", "现场核验确为空座")
+        self.assertEqual(reviewed.status, TicketStatus.CONFIRMED)
+
+    def test_partial_seat_policy_and_degraded_anomaly3(self) -> None:
+        """PARTIAL seats never emit ITEMS_ONLY(2) or trigger Anomaly 2/4/5, and degrade Anomaly 3 copy."""
+        cfg = RuleConfig.c200_5min_replay()
+        db = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+
+        t0 = datetime(2026, 10, 29, 10, 0, 0)
+        # Raw ITEMS_ONLY on PARTIAL must map to EMPTY(0)
+        v0 = db.update(VisionSample("P1", t0, VisionState.ITEMS_ONLY, 0.9), VisionCoverage.PARTIAL)
+        self.assertEqual(v0.vision_state, VisionState.EMPTY)
+        sm.step_seat(
+            seat_id="P1",
+            at=t0,
+            frame_index=1,
+            coverage=VisionCoverage.PARTIAL,
+            booking=BookingSnapshot("P1", t0, BookingStatus.CHECKED_IN, t0, "RP1", "UP1"),
+            vision=v0,
+        )
+
+        t1 = t0 + timedelta(minutes=45)
+        v1 = db.update(VisionSample("P1", t1, VisionState.ITEMS_ONLY, 0.9), VisionCoverage.PARTIAL)
+        st = sm.step_seat(
+            seat_id="P1",
+            at=t1,
+            frame_index=10,
+            coverage=VisionCoverage.PARTIAL,
+            booking=BookingSnapshot("P1", t1, BookingStatus.CHECKED_IN, t0, "RP1", "UP1"),
+            vision=v1,
+        )
+        self.assertEqual(st.anomaly_code, AnomalyCode.CHECKED_IN_EMPTY)
+        self.assertTrue(sm.tickets[0].is_partial_degraded)
+        self.assertIn("高隔板遮挡", sm.tickets[0].anomaly_title)
+
+    def test_anomaly5_release_new_reader_and_cooldown_prevents_dup_anomaly2(self) -> None:
+        cfg = RuleConfig.c200_5min_replay()
+        db = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+
+        t0 = datetime(2026, 10, 29, 11, 20, 0)
+        v0 = db.update(VisionSample("LC2-E-097", t0, VisionState.ITEMS_ONLY, 0.85), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="LC2-E-097",
+            at=t0,
+            frame_index=40,
+            coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("LC2-E-097", t0, BookingStatus.CHECKED_IN, t0 - timedelta(minutes=30), "R_OLD", "U_OLD"),
+            vision=v0,
+        )
+
+        # At 11:25: original booking released and new reader booked, items still present -> Anomaly 5!
+        t1 = datetime(2026, 10, 29, 11, 25, 0)
+        v1 = db.update(VisionSample("LC2-E-097", t1, VisionState.ITEMS_ONLY, 0.88), VisionCoverage.FULL)
+        st1 = sm.step_seat(
+            seat_id="LC2-E-097",
+            at=t1,
+            frame_index=41,
+            coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("LC2-E-097", t1, BookingStatus.RESERVED_UNCHECKED, t1, "R_NEW", "U_NEW", t1),
+            vision=v1,
+        )
+        self.assertEqual(st1.anomaly_code, AnomalyCode.LEFT_WITHOUT_TEMP_LEAVE)
+        self.assertEqual(len(sm.messages), 2)  # 1 to ORIGINAL_READER + 1 to NEW_READER
+        self.assertEqual(len(sm.tickets), 1)
+        self.assertEqual(sm.tickets[0].priority, "HIGH")
+
+        # 20 min later (within 30-min cooldown) seat FREE & still items -> must NOT duplicate Anomaly 2
+        t2 = datetime(2026, 10, 29, 11, 45, 0)
+        v2 = db.update(VisionSample("LC2-E-097", t2, VisionState.ITEMS_ONLY, 0.88), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="LC2-E-097",
+            at=t2,
+            frame_index=45,
+            coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("LC2-E-097", t2, BookingStatus.FREE, t1),
+            vision=v2,
+        )
+        self.assertEqual(len(sm.tickets), 1)
+
+    @unittest.skipUnless(
+        (REPO_ROOT / "data/cleaned/c200_vision_yolo11s.json").exists(),
+        "Real C200 cleaned vision files not present",
+    )
+    def test_c200_full_day_replay_and_model_switch(self) -> None:
+        engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
+        self.assertEqual(engine.total_frames, 175)
+        self.assertIn("yolo11n", engine.available_models)
+        self.assertIn("yolo11s", engine.available_models)
+
+        snap_end = engine.jump_to(174)
+        self.assertEqual(snap_end["frame_index"], 175)
+        self.assertEqual(snap_end["summary"]["total_seats"], 108)
+        self.assertGreater(snap_end["summary"]["total_reminders_sent"], 0)
+        self.assertGreater(len(snap_end["tickets"]), 0)
+
+        # Switch to yolo11n at same frame cleanly
+        snap_n = engine.switch_model("yolo11n")
+        self.assertEqual(snap_n["active_model"], "yolo11n")
+        self.assertEqual(snap_n["frame_index"], 175)
+
+        # Verify on-demand single-seat unmasked evidence JPEG crop works
+        jpg_bytes = engine.crop_seat_evidence_jpg(41, "LC2-E-097")
+        self.assertTrue(jpg_bytes.startswith(b"\xff\xd8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

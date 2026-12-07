@@ -1,0 +1,350 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+import cv2
+import numpy as np
+
+from adapters.base import BookingAdapter
+from adapters.c200_replay.booking_adapter import C200ReplayBookingAdapter
+from core.config import RuleConfig
+from core.debouncer import SeatVisionDebouncer
+from core.models import (
+    SeatRealtimeState,
+    TicketStatus,
+    VerifyTicket,
+    VisionCoverage,
+    VisionSample,
+    VisionState,
+)
+from core.state_machine import AnomalyStateMachine
+
+
+@dataclass
+class FrameHistoryEntry:
+    frame_index: int
+    timestamp: str
+    vision_state: Optional[int]
+    booking_status: str
+    anomaly_code: int
+    confidence: float
+
+
+class LibraryReplayEngine:
+    """Scenario-agnostic causal replay & live state engine.
+
+    Supports instant model switching (e.g., yolo11n <-> yolo11s), deterministic
+    stepping or jumping to any frame index without future leakage, on-demand
+    unmasked single-seat evidence cropping, and persistent librarian reviews.
+    """
+
+    def __init__(
+        self,
+        *,
+        repo_root: Path,
+        booking_adapter: BookingAdapter,
+        seat_profiles: list[dict[str, Any]],
+        roi_config: dict[str, Any],
+        vision_models: dict[str, dict[str, Any]],
+        rule_config: RuleConfig,
+        default_model: str = "yolo11s",
+    ) -> None:
+        self._repo_root = repo_root
+        self._booking_adapter = booking_adapter
+        self._seat_profiles = {p["seat_id"]: p for p in seat_profiles}
+        self._seat_ids = sorted(self._seat_profiles.keys())
+        self._roi_config = roi_config
+        self._roi_seats = roi_config["seats"]
+        self._vision_models = vision_models
+        self._rule_config = rule_config
+
+        self._active_model = default_model if default_model in vision_models else next(iter(vision_models))
+        self._debouncer = SeatVisionDebouncer(rule_config)
+        self._sm = AnomalyStateMachine(rule_config)
+
+        self._current_pos = -1  # 0-based index into frames list
+        self._seat_history: dict[str, list[FrameHistoryEntry]] = {sid: [] for sid in self._seat_ids}
+        # Persist human librarian reviews across model/frame jumps by (model, ticket_id)
+        self._saved_reviews: dict[tuple[str, str], tuple[str, str]] = {}
+
+        # Bootstrap at frame 0 (first frame of the day)
+        self.jump_to(0)
+
+    @classmethod
+    def for_c200_demo(cls, repo_root: Path) -> LibraryReplayEngine:
+        cleaned_dir = repo_root / "data/cleaned"
+        booking_adapter = C200ReplayBookingAdapter.from_cleaned_dir(cleaned_dir)
+        seat_profiles = json.loads((cleaned_dir / "c200_seat_profiles.json").read_text(encoding="utf-8"))
+        roi_config = json.loads((cleaned_dir / "c200_roi_config.json").read_text(encoding="utf-8"))
+
+        vision_models: dict[str, dict[str, Any]] = {}
+        for m in ("yolo11n", "yolo11s"):
+            p = cleaned_dir / f"c200_vision_{m}.json"
+            if p.exists():
+                vision_models[m] = json.loads(p.read_text(encoding="utf-8"))
+        if not vision_models:
+            raise FileNotFoundError(f"No c200_vision_*.json found in {cleaned_dir}")
+
+        return cls(
+            repo_root=repo_root,
+            booking_adapter=booking_adapter,
+            seat_profiles=seat_profiles,
+            roi_config=roi_config,
+            vision_models=vision_models,
+            rule_config=RuleConfig.c200_5min_replay(),
+            default_model="yolo11s",
+        )
+
+    @property
+    def active_model(self) -> str:
+        return self._active_model
+
+    @property
+    def available_models(self) -> list[str]:
+        return list(self._vision_models.keys())
+
+    @property
+    def frames(self) -> list[dict[str, Any]]:
+        return self._vision_models[self._active_model]["frames"]
+
+    @property
+    def total_frames(self) -> int:
+        return len(self.frames)
+
+    @property
+    def current_pos(self) -> int:
+        return self._current_pos
+
+    @property
+    def current_frame(self) -> dict[str, Any]:
+        return self.frames[max(0, self._current_pos)]
+
+    @property
+    def current_time(self) -> datetime:
+        return datetime.fromisoformat(self.current_frame["timestamp"])
+
+    @property
+    def seat_profiles(self) -> dict[str, dict[str, Any]]:
+        return self._seat_profiles
+
+    @property
+    def roi_config(self) -> dict[str, Any]:
+        return self._roi_config
+
+    @property
+    def rule_config(self) -> RuleConfig:
+        return self._rule_config
+
+    @property
+    def state_machine(self) -> AnomalyStateMachine:
+        return self._sm
+
+    def _apply_frame(self, pos: int) -> None:
+        frame = self.frames[pos]
+        at = datetime.fromisoformat(frame["timestamp"])
+        frame_index = int(frame["frame_index"])
+        booking_map = self._booking_adapter.get_all_booking_states(at)
+        vision_map = frame["seat_states"]
+
+        for sid in self._seat_ids:
+            prof = self._seat_profiles[sid]
+            cov = VisionCoverage(prof["vision_coverage"])
+            booking = booking_map[sid]
+
+            debounced = None
+            if sid in vision_map and cov in (VisionCoverage.FULL, VisionCoverage.PARTIAL):
+                raw_v = vision_map[sid]
+                sample = VisionSample(
+                    seat_id=sid,
+                    captured_at=at,
+                    raw_state=VisionState(int(raw_v["vision_state"])),
+                    confidence=float(raw_v["confidence"]),
+                    item_labels=tuple(raw_v.get("item_labels", ())),
+                )
+                debounced = self._debouncer.update(sample, cov)
+
+            st = self._sm.step_seat(
+                seat_id=sid,
+                at=at,
+                frame_index=frame_index,
+                coverage=cov,
+                booking=booking,
+                vision=debounced,
+            )
+            self._seat_history[sid].append(
+                FrameHistoryEntry(
+                    frame_index=frame_index,
+                    timestamp=frame["timestamp"],
+                    vision_state=st.vision_state.value if st.vision_state is not None else None,
+                    booking_status=st.booking_status.value,
+                    anomaly_code=st.anomaly_code.value,
+                    confidence=round(st.vision_confidence, 4),
+                )
+            )
+        self._current_pos = pos
+
+        # Re-apply any saved human reviews for tickets already created up to this frame
+        for tk in self._sm.tickets:
+            saved = self._saved_reviews.get((self._active_model, tk.ticket_id))
+            if saved and tk.status in (TicketStatus.PENDING_VERIFY, TicketStatus.IN_GRACE):
+                self._sm.review_ticket(tk.ticket_id, saved[0], saved[1], reviewed_at=at)
+
+    def reset(self) -> None:
+        self._debouncer.reset()
+        self._sm.reset()
+        self._seat_history = {sid: [] for sid in self._seat_ids}
+        self._current_pos = -1
+
+    def jump_to(self, target_pos: int) -> dict[str, Any]:
+        target_pos = max(0, min(self.total_frames - 1, target_pos))
+        if target_pos < self._current_pos or self._current_pos < 0:
+            self.reset()
+            for p in range(0, target_pos + 1):
+                self._apply_frame(p)
+        elif target_pos > self._current_pos:
+            for p in range(self._current_pos + 1, target_pos + 1):
+                self._apply_frame(p)
+        return self.get_snapshot()
+
+    def step(self, delta: int = 1) -> dict[str, Any]:
+        return self.jump_to(self._current_pos + delta)
+
+    def switch_model(self, model_name: str) -> dict[str, Any]:
+        if model_name not in self._vision_models:
+            raise ValueError(f"Unsupported model {model_name}; available={self.available_models}")
+        if model_name == self._active_model:
+            return self.get_snapshot()
+        pos = max(0, self._current_pos)
+        self._active_model = model_name
+        self.reset()
+        return self.jump_to(pos)
+
+    def review_ticket(self, ticket_id: str, decision: str, note: str = "") -> VerifyTicket:
+        tk = self._sm.review_ticket(ticket_id, decision, note, reviewed_at=self.current_time)
+        self._saved_reviews[(self._active_model, ticket_id)] = (decision, note)
+        return tk
+
+    def get_seat_history(self, seat_id: str, window_min: int = 120) -> list[dict[str, Any]]:
+        entries = self._seat_history.get(seat_id, [])
+        if not entries:
+            return []
+        cutoff = self.current_time.timestamp() - window_min * 60
+        out = []
+        for e in entries:
+            if datetime.fromisoformat(e.timestamp).timestamp() >= cutoff:
+                out.append(
+                    {
+                        "frame_index": e.frame_index,
+                        "timestamp": e.timestamp,
+                        "vision_state": e.vision_state,
+                        "booking_status": e.booking_status,
+                        "anomaly_code": e.anomaly_code,
+                        "confidence": e.confidence,
+                    }
+                )
+        return out
+
+    def crop_seat_evidence_jpg(self, frame_index: int, seat_id: str) -> bytes:
+        """Crop unmasked single-seat evidence image around ROI polygon (no blur)."""
+        pos = max(0, min(self.total_frames - 1, frame_index - 1))
+        frame = self.frames[pos]
+        cf = Path(frame["clean_file"])
+        img_path = cf if cf.is_absolute() else (self._repo_root / cf)
+        img = cv2.imread(str(img_path))
+        if img is None:
+            raise FileNotFoundError(f"Frame image not found: {img_path}")
+
+        h, w = img.shape[:2]
+        spec = self._roi_seats.get(seat_id)
+        if spec:
+            pts_list = list(spec["seat_poly"])
+            if spec.get("desk_poly"):
+                pts_list.extend(spec["desk_poly"])
+            pts = np.array(pts_list, dtype=np.int32)
+            x1 = max(0, int(pts[:, 0].min()) - 28)
+            y1 = max(0, int(pts[:, 1].min()) - 28)
+            x2 = min(w, int(pts[:, 0].max()) + 28)
+            y2 = min(h, int(pts[:, 1].max()) + 28)
+            crop = img[y1:y2, x1:x2].copy()
+            # Draw subtle thin ROI guide on crop so librarian immediately locates the target seat
+            local_poly = np.array(spec.get("desk_poly") or spec["seat_poly"], dtype=np.int32)
+            local_poly[:, 0] -= x1
+            local_poly[:, 1] -= y1
+            cv2.polylines(crop, [local_poly], True, (0, 215, 255), 2)
+        else:
+            crop = img
+
+        ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        if not ok:
+            raise RuntimeError("Failed to encode evidence crop")
+        return buf.tobytes()
+
+    def get_snapshot(self) -> dict[str, Any]:
+        frame = self.current_frame
+        states = self._sm.realtime_states
+        seats_list = []
+        booking_counts = {"FREE": 0, "RESERVED_UNCHECKED": 0, "CHECKED_IN": 0, "TEMP_LEAVE": 0}
+        vision_counts = {"0": 0, "1": 0, "2": 0, "-1": 0}
+        anomaly_counts: dict[str, int] = {}
+
+        for sid in self._seat_ids:
+            st = states[sid]
+            prof = self._seat_profiles[sid]
+            booking_counts[st.booking_status.value] = booking_counts.get(st.booking_status.value, 0) + 1
+            if st.vision_state is not None:
+                vision_counts[str(st.vision_state.value)] = vision_counts.get(str(st.vision_state.value), 0) + 1
+            if st.anomaly_code.value != 0:
+                k = str(st.anomaly_code.value)
+                anomaly_counts[k] = anomaly_counts.get(k, 0) + 1
+
+            merged = st.to_dict()
+            merged["profile"] = {
+                "desk_type": prof["desk_type"],
+                "sub_zone": prof["sub_zone"],
+                "quiet_level": prof["quiet_level"],
+                "is_window": prof["is_window"],
+                "window_proximity": prof["window_proximity"],
+                "window_orientation": prof["window_orientation"],
+                "has_power": prof["has_power"],
+                "is_aisle": prof["is_aisle"],
+                "near_pillar": prof["near_pillar"],
+                "layout_pos": prof["layout_pos"],
+            }
+            seats_list.append(merged)
+
+        tickets = [t.to_dict() for t in reversed(self._sm.tickets)]
+        pending_verify_count = sum(1 for t in self._sm.tickets if t.status == TicketStatus.PENDING_VERIFY)
+        in_grace_count = sum(1 for t in self._sm.tickets if t.status == TicketStatus.IN_GRACE)
+
+        return {
+            "active_model": self._active_model,
+            "available_models": self.available_models,
+            "model_avg_ms": self._vision_models[self._active_model].get("avg_ms_per_frame"),
+            "pos": self._current_pos,
+            "total_frames": self.total_frames,
+            "frame_index": frame["frame_index"],
+            "timestamp": frame["timestamp"],
+            "image_url": f"/api/frames/{frame['frame_index']}.jpg",
+            "detections": frame["detections"],
+            "summary": {
+                "total_seats": len(self._seat_ids),
+                "monitored_seats": len(self._roi_seats),
+                "booking_counts": booking_counts,
+                "vision_counts": vision_counts,
+                "anomaly_counts": anomaly_counts,
+                "occupancy_rate": round(
+                    (booking_counts["CHECKED_IN"] + booking_counts["TEMP_LEAVE"]) / max(1, len(self._seat_ids)),
+                    4,
+                ),
+                "pending_verify_tickets": pending_verify_count,
+                "in_grace_tickets": in_grace_count,
+                "total_reminders_sent": len(self._sm.messages),
+            },
+            "seats": seats_list,
+            "tickets": tickets,
+            "messages": [m.to_dict() for m in reversed(self._sm.messages)],
+        }
