@@ -10,8 +10,6 @@ from typing import Any
 
 import cv2
 import numpy as np
-import torch
-from ultralytics import YOLO
 
 from adapters.c200_replay.booking_adapter import C200ReplayBookingAdapter
 from core.models import BookingStatus, VisionState
@@ -230,6 +228,136 @@ def map_detections_to_seats(
     return results
 
 
+class FixedCameraResidualContext:
+    """Stage-2 fixed-camera background-residual fusion (zero GT leakage).
+
+    Calibrated strictly from empty-room reference frames (opening morning F001 +
+    closing night F175) to cover two objective COCO-YOLO11 boundaries:
+    1) Pillar-backed high-partition peeking heads (`head_poly` + `head_ref_poly`,
+       e.g., LC2-E-013 / LC2-E-021) where a bowed reader shows only a 10-20px
+       crown of dark hair above the blue partition.
+    2) Unoccluded exposed desktops (`anchor_mode == 'lower'`, `depth_rank >= 50`)
+       where non-COCO items (flat iPads, notebooks, pencil cases, folded coats)
+       sit on bare white wood desks, with detected person bboxes masked out.
+    """
+
+    def __init__(self, manifest: dict[str, Any], roi_seats: dict[str, dict[str, Any]], repo_root: Path) -> None:
+        frames = manifest["frames"]
+        ref_indices = [0, len(frames) - 1]
+        self._bgs_lab: list[np.ndarray] = []
+        self._bg_night_gray: np.ndarray | None = None
+        for idx in ref_indices:
+            cf = Path(frames[idx]["clean_file"])
+            img = cv2.imread(str(cf if cf.is_absolute() else (repo_root / cf)))
+            if img is None:
+                continue
+            self._bgs_lab.append(cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32))
+            if idx == len(frames) - 1:
+                self._bg_night_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+        self._head_specs: dict[str, tuple[np.ndarray, np.ndarray, float, float]] = {}
+        self._desk_inner_masks: dict[str, np.ndarray] = {}
+
+        for sid, spec in roi_seats.items():
+            # 1) Pillar-backed high-partition head-crown masks
+            if (
+                spec.get("person_only")
+                and spec.get("head_poly")
+                and spec.get("head_ref_poly")
+                and self._bg_night_gray is not None
+            ):
+                hm = np.zeros((720, 1280), dtype=np.uint8)
+                rm = np.zeros((720, 1280), dtype=np.uint8)
+                cv2.fillPoly(hm, [np.array(spec["head_poly"], dtype=np.int32)], 255)
+                cv2.fillPoly(rm, [np.array(spec["head_ref_poly"], dtype=np.int32)], 255)
+                h_bool, r_bool = hm > 0, rm > 0
+                bg_ref_l = float(np.median(self._bg_night_gray[r_bool]))
+                thr = 0.11 if int(spec.get("depth_rank", 0)) < 60 else 0.36
+                self._head_specs[sid] = (h_bool, r_bool, bg_ref_l, thr)
+
+            # 2) Exposed lower-anchor inner desktop masks (FULL, depth_rank >= 50)
+            if (
+                not spec.get("person_only")
+                and spec.get("anchor_mode") == "lower"
+                and int(spec.get("depth_rank", 0)) >= 50
+                and spec.get("desk_polys")
+            ):
+                dm = np.zeros((720, 1280), dtype=np.uint8)
+                cv2.fillPoly(dm, [np.array(spec["desk_polys"][0], dtype=np.int32)], 255)
+                ys, _ = np.where(dm > 0)
+                if len(ys) > 0:
+                    k = max(3, min(11, int((ys.max() - ys.min()) * 0.22) | 1))
+                    inner = cv2.erode(dm, np.ones((k, k), np.uint8), iterations=1)
+                    self._desk_inner_masks[sid] = (inner > 0) if inner.sum() >= 30 * 255 else (dm > 0)
+
+    def refine_seat_states(
+        self,
+        img_bgr: np.ndarray,
+        detections: list[dict[str, Any]],
+        seat_states: dict[str, dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        if not self._bgs_lab or self._bg_night_gray is None:
+            return seat_states
+
+        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+        # (A) Pillar-backed head-crown presence rescue (0 -> 1)
+        for sid, (h_bool, r_bool, bg_ref_l, thr) in self._head_specs.items():
+            st = seat_states.get(sid)
+            if not st or st["vision_state"] != VisionState.EMPTY.value:
+                continue
+            gain = float(np.median(gray[r_bool])) / max(1.0, bg_ref_l)
+            drop = (self._bg_night_gray[h_bool] * gain) - gray[h_bool]
+            frac = float(np.mean(drop > 42.0))
+            if frac >= thr:
+                conf = round(min(0.88, 0.55 + (frac - thr) * 1.2), 4)
+                seat_states[sid] = {
+                    "vision_state": VisionState.OCCUPIED.value,
+                    "confidence": conf,
+                    "person_count": 1,
+                    "item_labels": ["head_crown_residual"],
+                }
+
+        # (B) Person-masked exposed-desk residual rescue for non-COCO items (0 -> 2)
+        pmask = np.zeros((720, 1280), dtype=np.uint8)
+        for d in detections:
+            if d["category"] == "person" and d["conf"] >= 0.14:
+                x1, y1, x2, y2 = [int(round(v)) for v in d["bbox"]]
+                cv2.rectangle(pmask, (max(0, x1 - 4), max(0, y1 - 4)), (min(1279, x2 + 4), min(719, y2 + 4)), 255, -1)
+
+        for sid, inner_bool in self._desk_inner_masks.items():
+            st = seat_states.get(sid)
+            if not st or st["vision_state"] != VisionState.EMPTY.value:
+                continue
+            clean_mask = inner_bool & (pmask == 0)
+            if int(clean_mask.sum()) < 30:
+                continue
+            best_fg = 1.0
+            for bg_lab in self._bgs_lab:
+                l_cur = lab[:, :, 0][clean_mask]
+                l_bg = bg_lab[:, :, 0][clean_mask]
+                shift = float(np.percentile(l_cur, 85) - np.percentile(l_bg, 85))
+                dark_drop = (l_bg + shift) - l_cur
+                c_diff = np.hypot(
+                    lab[:, :, 1][clean_mask] - bg_lab[:, :, 1][clean_mask],
+                    lab[:, :, 2][clean_mask] - bg_lab[:, :, 2][clean_mask],
+                )
+                fg = float(np.mean((dark_drop > 38.0) | (c_diff > 22.0)))
+                if fg < best_fg:
+                    best_fg = fg
+            if best_fg >= 0.24:
+                conf = round(min(0.86, 0.58 + (best_fg - 0.24) * 1.1), 4)
+                seat_states[sid] = {
+                    "vision_state": VisionState.ITEMS_ONLY.value,
+                    "confidence": conf,
+                    "person_count": 0,
+                    "item_labels": ["desktop_item_residual"],
+                }
+
+        return seat_states
+
+
 def _extract_preds(preds_obj: Any, ox: int = 0, oy: int = 0) -> list[dict[str, Any]]:
     dets: list[dict[str, Any]] = []
     if preds_obj.boxes is None or len(preds_obj.boxes) == 0:
@@ -304,9 +432,14 @@ def run_model_baseline(
     imgsz: int = 1280,
     device: str = "mps",
     use_tiles: bool = True,
+    residual_ctx: FixedCameraResidualContext | None = None,
 ) -> dict[str, Any]:
+    from ultralytics import YOLO
+
     model = YOLO(str(weights_path))
     roi_seats = roi_cfg["seats"]
+    if residual_ctx is None:
+        residual_ctx = FixedCameraResidualContext(manifest, roi_seats, repo_root)
     target_classes = [PERSON_CLASS_ID, *ITEM_CLASS_IDS.keys()]
 
     frames_out: list[dict[str, Any]] = []
@@ -349,6 +482,7 @@ def run_model_baseline(
             dets = _merge_detections_nms(dets, iou_thresh=0.50)
 
         seat_states = map_detections_to_seats(dets, roi_seats)
+        seat_states = residual_ctx.refine_seat_states(img_bgr, dets, seat_states)
         for res in seat_states.values():
             state_counter[res["vision_state"]] += 1
 
@@ -376,14 +510,14 @@ def run_model_baseline(
             }
         )
 
-        if frame["frame_index"] in (41, 80, 145) and model_name in ("yolo11s", "yolo11x"):
+        if frame["frame_index"] in (41, 80, 102, 145) and model_name in ("yolo11s", "yolo11x"):
             render_vision_qa(
                 img_path,
                 roi_seats,
                 seat_states,
                 dets,
-                title=f"{model_name} v3-101seats | #{frame['frame_index']:03d} {frame['timestamp']}",
-                output_path=cleaned_dir / f"yolo_qa_v3_{frame['frame_index']:03d}_{model_name}.jpg",
+                title=f"{model_name} v5-105seats | #{frame['frame_index']:03d} {frame['timestamp']}",
+                output_path=cleaned_dir / f"yolo_qa_v5_{frame['frame_index']:03d}_{model_name}.jpg",
             )
 
     elapsed = time.perf_counter() - t0
@@ -421,40 +555,127 @@ def run_model_baseline(
     }
 
 
+def remap_existing_model(
+    model_name: str,
+    manifest: dict[str, Any],
+    roi_cfg: dict[str, Any],
+    booking_adapter: C200ReplayBookingAdapter,
+    repo_root: Path,
+    cleaned_dir: Path,
+    residual_ctx: FixedCameraResidualContext,
+) -> dict[str, Any]:
+    """Re-map saved raw YOLO detections onto updated ROI + Stage-2 fixed-camera residuals."""
+    vis_path = cleaned_dir / f"c200_vision_{model_name}.json"
+    vis = json.loads(vis_path.read_text(encoding="utf-8"))
+    roi_seats = roi_cfg["seats"]
+    state_counter: Counter[int] = Counter()
+    checked_in_total = checked_in_person_detected = 0
+    free_total = free_non_person = 0
+
+    for frame in vis["frames"]:
+        cf = Path(frame["clean_file"])
+        img_path = cf if cf.is_absolute() else (repo_root / cf)
+        img_bgr = cv2.imread(str(img_path))
+        dets = frame["detections"]
+        seat_states = map_detections_to_seats(dets, roi_seats)
+        if img_bgr is not None:
+            seat_states = residual_ctx.refine_seat_states(img_bgr, dets, seat_states)
+        frame["seat_states"] = seat_states
+        for res in seat_states.values():
+            state_counter[res["vision_state"]] += 1
+
+        at_dt = datetime.fromisoformat(frame["timestamp"])
+        b_states = booking_adapter.get_all_booking_states(at_dt)
+        for sid, res in seat_states.items():
+            bs = b_states[sid].booking_status
+            vs = res["vision_state"]
+            if bs == BookingStatus.CHECKED_IN:
+                checked_in_total += 1
+                if vs == 1:
+                    checked_in_person_detected += 1
+            elif bs == BookingStatus.FREE:
+                free_total += 1
+                if vs in (0, 2):
+                    free_non_person += 1
+
+        if frame["frame_index"] in (41, 80, 102, 145) and model_name in ("yolo11s", "yolo11x"):
+            render_vision_qa(
+                img_path,
+                roi_seats,
+                seat_states,
+                dets,
+                title=f"{model_name} v5-105seats | #{frame['frame_index']:03d} {frame['timestamp']}",
+                output_path=cleaned_dir / f"yolo_qa_v5_{frame['frame_index']:03d}_{model_name}.jpg",
+            )
+
+    vis["roi_version"] = roi_cfg.get("roi_version", "v5")
+    vis["monitored_seats"] = len(roi_seats)
+    vis["stage2_residual_fusion"] = True
+    vis_path.write_text(json.dumps(vis, ensure_ascii=False), encoding="utf-8")
+    return {
+        "model_name": model_name,
+        "avg_ms_per_frame": vis.get("avg_ms_per_frame"),
+        "state_counts": {str(k): v for k, v in sorted(state_counter.items())},
+        "items_only_seat_frames": state_counter[2],
+        "checked_in_person_recall_proxy": round(checked_in_person_detected / max(1, checked_in_total), 4),
+        "free_non_person_rate_proxy": round(free_non_person / max(1, free_total), 4),
+    }
+
+
 def main() -> None:
     root = Path(__file__).resolve().parents[2]
-    parser = argparse.ArgumentParser(description="Run yolo11 n/s/m/l/x on 175 C200 frames.")
+    parser = argparse.ArgumentParser(description="Run or remap yolo11 n/s/m/l/x on 175 C200 frames.")
     parser.add_argument("--imgsz", type=int, default=1280)
     parser.add_argument("--models", nargs="+", default=list(ALL_YOLO11_MODELS))
     parser.add_argument("--no-tiles", action="store_true")
+    parser.add_argument("--remap-only", action="store_true", help="Remap saved raw detections onto current ROI + Stage-2 residuals.")
     args = parser.parse_args()
 
-    device = "mps" if torch.backends.mps.is_available() else "cpu"
     cleaned_dir = root / "data/cleaned"
     weights_dir = root / "test_yolo/weights"
 
     manifest = json.loads((cleaned_dir / "c200_frames_manifest.json").read_text(encoding="utf-8"))
     roi_cfg = json.loads((cleaned_dir / "c200_roi_config.json").read_text(encoding="utf-8"))
     booking_adapter = C200ReplayBookingAdapter.from_cleaned_dir(cleaned_dir)
+    residual_ctx = FixedCameraResidualContext(manifest, roi_cfg["seats"], root)
 
     report = {}
-    for model_name in args.models:
-        wpath = weights_dir / f"{model_name}.pt"
-        if not wpath.exists():
-            raise FileNotFoundError(f"Missing weights: {wpath}")
-        summary = run_model_baseline(
-            model_name=model_name,
-            weights_path=wpath,
-            manifest=manifest,
-            roi_cfg=roi_cfg,
-            booking_adapter=booking_adapter,
-            repo_root=root,
-            cleaned_dir=cleaned_dir,
-            imgsz=args.imgsz,
-            device=device,
-            use_tiles=not args.no_tiles,
-        )
-        report[model_name] = summary
+    if args.remap_only:
+        for model_name in args.models:
+            summary = remap_existing_model(
+                model_name=model_name,
+                manifest=manifest,
+                roi_cfg=roi_cfg,
+                booking_adapter=booking_adapter,
+                repo_root=root,
+                cleaned_dir=cleaned_dir,
+                residual_ctx=residual_ctx,
+            )
+            report[model_name] = summary
+            print(f"Remapped {model_name}: {json.dumps(summary, ensure_ascii=False)}")
+    else:
+        import torch
+
+        device = "mps" if torch.backends.mps.is_available() else "cpu"
+        for model_name in args.models:
+            wpath = weights_dir / f"{model_name}.pt"
+            if not wpath.exists():
+                raise FileNotFoundError(f"Missing weights: {wpath}")
+            summary = run_model_baseline(
+                model_name=model_name,
+                weights_path=wpath,
+                manifest=manifest,
+                roi_cfg=roi_cfg,
+                booking_adapter=booking_adapter,
+                repo_root=root,
+                cleaned_dir=cleaned_dir,
+                imgsz=args.imgsz,
+                device=device,
+                use_tiles=not args.no_tiles,
+                residual_ctx=residual_ctx,
+            )
+            report[model_name] = summary
+            print(f"Finished {model_name}: {json.dumps(summary, ensure_ascii=False)}")
         print(f"Finished {model_name}: {json.dumps(summary, ensure_ascii=False)}")
 
     (cleaned_dir / "c200_yolo_baseline_report.json").write_text(
