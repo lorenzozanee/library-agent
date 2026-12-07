@@ -1,0 +1,196 @@
+from __future__ import annotations
+
+import json
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+ALL_MODELS = ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x")
+
+
+def _compute_f1(tp: int, fp: int, fn: int) -> float:
+    denom = 2 * tp + fp + fn
+    return round((2 * tp / denom), 4) if denom > 0 else 0.0
+
+
+def evaluate_models_against_ground_truth(cleaned_dir: Path) -> dict[str, Any]:
+    # Merge gt_batch_*.json first, then overlay gt_delta_*.json (for newly added & re-indexed seats)
+    merged_gt: dict[str, dict[str, int]] = {}
+    for batch_path in sorted(cleaned_dir.glob("gt_batch_*.json")):
+        data = json.loads(batch_path.read_text(encoding="utf-8"))
+        for fidx, seat_map in data.items():
+            key = str(int(fidx))
+            merged_gt.setdefault(key, {}).update({sid: int(val) for sid, val in seat_map.items()})
+    for delta_path in sorted(cleaned_dir.glob("gt_delta_*.json")):
+        data = json.loads(delta_path.read_text(encoding="utf-8"))
+        for fidx, seat_map in data.items():
+            key = str(int(fidx))
+            merged_gt.setdefault(key, {}).update({sid: int(val) for sid, val in seat_map.items()})
+    for t12_path in sorted(cleaned_dir.glob("gt_t12_*.json")):
+        data = json.loads(t12_path.read_text(encoding="utf-8"))
+        for fidx, seat_map in data.items():
+            key = str(int(fidx))
+            merged_gt.setdefault(key, {}).update({sid: int(val) for sid, val in seat_map.items()})
+
+    gt_path = cleaned_dir / "c200_ground_truth.json"
+    if not merged_gt and gt_path.exists():
+        merged_gt = json.loads(gt_path.read_text(encoding="utf-8")).get("frames", {})
+
+    if not merged_gt:
+        raise FileNotFoundError(f"No ground truth batch files found in {cleaned_dir}")
+
+    roi_cfg = json.loads((cleaned_dir / "c200_roi_config.json").read_text(encoding="utf-8"))
+    roi_seats = roi_cfg["seats"]
+    manifest = json.loads((cleaned_dir / "c200_frames_manifest.json").read_text(encoding="utf-8"))
+    ts_by_idx = {str(f["frame_index"]): f["timestamp"] for f in manifest["frames"]}
+
+    # Sanitize PARTIAL seats in GT (defensive: never allow 2 on person_only)
+    for fidx, smap in merged_gt.items():
+        for sid in list(smap.keys()):
+            if sid in roi_seats and roi_seats[sid]["person_only"] and smap[sid] == 2:
+                smap[sid] = 0
+
+    gt_payload = {
+        "benchmark_frames": sorted(int(k) for k in merged_gt.keys()),
+        "total_labeled_frames": len(merged_gt),
+        "monitored_seats_per_frame": len(roi_seats),
+        "total_seat_frame_samples": sum(len(v) for v in merged_gt.values()),
+        "frames": {k: merged_gt[k] for k in sorted(merged_gt.keys(), key=int)},
+    }
+    gt_path.write_text(json.dumps(gt_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    models_report: dict[str, Any] = {}
+    for m in ALL_MODELS:
+        vis_path = cleaned_dir / f"c200_vision_{m}.json"
+        if not vis_path.exists():
+            continue
+        vis = json.loads(vis_path.read_text(encoding="utf-8"))
+        pred_by_idx = {str(f["frame_index"]): f["seat_states"] for f in vis["frames"]}
+
+        total = 0
+        correct = 0
+        full_total = full_correct = 0
+        partial_total = partial_correct = 0
+        core_total = core_correct = 0
+        conf_mat: Counter[tuple[int, int]] = Counter()  # (gt, pred)
+        per_frame: dict[str, Any] = {}
+
+        for fidx_str in sorted(merged_gt.keys(), key=int):
+            gt_seats = merged_gt[fidx_str]
+            pred_seats = pred_by_idx.get(fidx_str, {})
+            f_tot = f_ok = 0
+            mismatches = []
+            for sid, gt_val in gt_seats.items():
+                if sid not in pred_seats or sid not in roi_seats:
+                    continue
+                pred_val = int(pred_seats[sid]["vision_state"])
+                total += 1
+                f_tot += 1
+                conf_mat[(gt_val, pred_val)] += 1
+                is_ok = pred_val == gt_val
+                if is_ok:
+                    correct += 1
+                    f_ok += 1
+                else:
+                    mismatches.append({"seat_id": sid, "gt": gt_val, "pred": pred_val})
+
+                if int(roi_seats[sid].get("depth_rank", 0)) >= 44:
+                    core_total += 1
+                    if is_ok:
+                        core_correct += 1
+
+                if roi_seats[sid]["person_only"]:
+                    partial_total += 1
+                    if is_ok:
+                        partial_correct += 1
+                else:
+                    full_total += 1
+                    if is_ok:
+                        full_correct += 1
+
+            per_frame[fidx_str] = {
+                "frame_index": int(fidx_str),
+                "timestamp": ts_by_idx.get(fidx_str),
+                "matched": f_ok,
+                "total": f_tot,
+                "accuracy": round(f_ok / max(1, f_tot), 4),
+                "mismatch_count": len(mismatches),
+                "mismatches_preview": mismatches[:10],
+            }
+
+        # Per-class precision/recall/F1 for classes 0, 1, 2
+        class_metrics: dict[str, Any] = {}
+        f1_vals = []
+        for cls_id in (0, 1, 2):
+            tp = conf_mat[(cls_id, cls_id)]
+            fp = sum(v for (g, p), v in conf_mat.items() if p == cls_id and g != cls_id)
+            fn = sum(v for (g, p), v in conf_mat.items() if g == cls_id and p != cls_id)
+            prec = round(tp / max(1, tp + fp), 4)
+            rec = round(tp / max(1, tp + fn), 4)
+            f1 = _compute_f1(tp, fp, fn)
+            support = tp + fn
+            class_metrics[str(cls_id)] = {
+                "tp": tp,
+                "fp": fp,
+                "fn": fn,
+                "support": support,
+                "precision": prec,
+                "recall": rec,
+                "f1": f1,
+            }
+            if support > 0:
+                f1_vals.append(f1)
+
+        models_report[m] = {
+            "model_name": m,
+            "avg_ms_per_frame": vis.get("avg_ms_per_frame"),
+            "total_samples": total,
+            "correct_samples": correct,
+            "accuracy": round(correct / max(1, total), 4),
+            "core_accuracy": round(core_correct / max(1, core_total), 4),
+            "full_accuracy": round(full_correct / max(1, full_total), 4),
+            "partial_accuracy": round(partial_correct / max(1, partial_total), 4),
+            "macro_f1": round(sum(f1_vals) / max(1, len(f1_vals)), 4),
+            "person_precision": class_metrics["1"]["precision"],
+            "person_recall": class_metrics["1"]["recall"],
+            "items_precision": class_metrics["2"]["precision"],
+            "items_recall": class_metrics["2"]["recall"],
+            "class_metrics": class_metrics,
+            "per_frame": per_frame,
+        }
+
+    out = {
+        "benchmark_frames": gt_payload["benchmark_frames"],
+        "total_labeled_frames": gt_payload["total_labeled_frames"],
+        "total_seat_frame_samples": gt_payload["total_seat_frame_samples"],
+        "models": models_report,
+    }
+    (cleaned_dir / "c200_vision_accuracy.json").write_text(
+        json.dumps(out, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return out
+
+
+def main() -> None:
+    root = Path(__file__).resolve().parents[2]
+    report = evaluate_models_against_ground_truth(root / "data/cleaned")
+    compact = {
+        m: {
+            "accuracy": v["accuracy"],
+            "core_acc": v["core_accuracy"],
+            "full_acc": v["full_accuracy"],
+            "partial_acc": v["partial_accuracy"],
+            "macro_f1": v["macro_f1"],
+            "person_rec": v["person_recall"],
+            "person_prec": v["person_precision"],
+            "items_rec": v["items_recall"],
+            "avg_ms": v["avg_ms_per_frame"],
+        }
+        for m, v in report["models"].items()
+    }
+    print(json.dumps(compact, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

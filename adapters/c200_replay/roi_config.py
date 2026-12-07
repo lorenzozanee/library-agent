@@ -21,220 +21,437 @@ def _interp_strip_polys(
     bot_left: tuple[float, float],
     bot_right: tuple[float, float],
     ts: list[float],
+    pad_x: int = 0,
+    pad_top: int = 0,
+    pad_bot: int = 0,
 ) -> list[list[list[int]]]:
-    """Slice a quadrilateral strip along parametric divisions `ts` (0..1 left->right)."""
+    """Slice a quadrilateral strip along parametric divisions `ts` with optional overlap padding."""
     polys: list[list[list[int]]] = []
     for t0, t1 in zip(ts[:-1], ts[1:]):
+        tl = _lerp(top_left, top_right, t0)
+        tr = _lerp(top_left, top_right, t1)
+        br = _lerp(bot_left, bot_right, t1)
+        bl = _lerp(bot_left, bot_right, t0)
         polys.append(
             [
-                _lerp(top_left, top_right, t0),
-                _lerp(top_left, top_right, t1),
-                _lerp(bot_left, bot_right, t1),
-                _lerp(bot_left, bot_right, t0),
+                [max(0, tl[0] - pad_x), max(0, tl[1] - pad_top)],
+                [min(1279, tr[0] + pad_x), max(0, tr[1] - pad_top)],
+                [min(1279, br[0] + pad_x), min(719, br[1] + pad_bot)],
+                [max(0, bl[0] - pad_x), min(719, bl[1] + pad_bot)],
             ]
         )
     return polys
 
 
 def build_c200_roi_config() -> dict[str, Any]:
-    """Pixel-calibrated Polygon ROI configuration for C201 Southeast Corner (1280x720).
+    """Upgraded overlapping multi-polygon ROI configuration for C201 SE camera (1280x720).
 
-    Each monitored seat defines:
-    - `vision_coverage`: FULL (3-state 0/1/2) or PARTIAL (person_only 0/1)
-    - `person_only`: True for back-facing high-partition cubicles (no desk visibility)
-    - `desk_poly`: desktop surface polygon for personal_item detection (None for PARTIAL)
-    - `seat_poly`: seated person torso/head + chair polygon for person assignment
-    - `depth_rank`: larger = closer to camera (near-to-far priority for oblique anti-occlusion)
+    Covers 68 visible seats (38 FULL + 30 PARTIAL), allowing natural polygon overlap:
+    - Each seat defines `person_polys` (list of composite polygons covering head/torso/chair/desk)
+      and `desk_polys` (list of desktop polygons for item detection on FULL seats; empty on PARTIAL).
+    - Exposed seats (south long tables & front right cubicles) cover full desk + chair + head/torso.
+    - North-row long tables (facing camera behind glass divider) explicitly extend upward above the
+      divider to capture seated/leaning heads & shoulders without bleeding into south-row seats.
+    - Back-facing high-partition cubicles (PARTIAL) tightly target the head/shoulder peeking zone.
+    - Keeps legacy `seat_poly` / `desk_poly` aliases for backwards-compatible canvas/crop rendering.
     """
     seats: dict[str, dict[str, Any]] = {}
 
     def add_seat(
         seat_id: str,
         coverage: VisionCoverage,
-        seat_poly: list[list[int]],
-        desk_poly: list[list[int]] | None,
+        person_polys: list[list[list[int]]],
+        desk_polys: list[list[list[int]]],
         depth_rank: int,
         zone_group: str,
+        anchor_mode: str = "center",  # "upper" (behind divider/partition) | "center" (full exposed)
     ) -> None:
         seats[seat_id] = {
             "seat_id": seat_id,
             "vision_coverage": coverage.value,
             "person_only": coverage == VisionCoverage.PARTIAL,
-            "desk_poly": desk_poly,
-            "seat_poly": seat_poly,
+            "anchor_mode": anchor_mode,
+            "person_polys": person_polys,
+            "desk_polys": desk_polys,
+            # Legacy primary polygon aliases for simple renderers
+            "seat_poly": person_polys[0],
+            "desk_poly": desk_polys[0] if desk_polys else None,
             "depth_rank": depth_rank,
             "zone_group": zone_group,
         }
 
     # =========================================================================
-    # A. Right Column: East-Window High-Partition Single Cubicles (Clusters 4, 5, 6)
+    # A. Right Column: East-Window High-Partition Single Cubicles (Clusters 2..6 = 18 seats)
     # =========================================================================
-    # Cluster 6 (Closest to camera: 021, 022 back PARTIAL; 023, 024 front FULL)
+    # Cluster 6 (Closest: 023/024 front FULL, 021/022 back PARTIAL head-only)
     add_seat(
         "LC2-E-024",
         VisionCoverage.FULL,
-        seat_poly=[[788, 396], [1004, 386], [1004, 648], [790, 648]],
-        desk_poly=[[792, 428], [984, 412], [1008, 464], [794, 484]],
+        person_polys=[
+            [[786, 390], [1006, 380], [1012, 656], [786, 656]],  # full desk + head + chair
+        ],
+        desk_polys=[[[792, 424], [986, 408], [1008, 464], [794, 484]]],
         depth_rank=100,
         zone_group="right_cluster_6_front",
+        anchor_mode="lower",
     )
     add_seat(
         "LC2-E-023",
         VisionCoverage.FULL,
-        seat_poly=[[1026, 384], [1228, 372], [1228, 600], [1026, 600]],
-        desk_poly=[[1024, 412], [1192, 392], [1224, 444], [1034, 464]],
+        person_polys=[
+            [[1024, 378], [1234, 368], [1234, 620], [1024, 620]],  # full desk + seated body + chair
+        ],
+        desk_polys=[[[1024, 408], [1194, 388], [1224, 444], [1034, 464]]],
         depth_rank=100,
         zone_group="right_cluster_6_front",
+        anchor_mode="lower",
     )
     add_seat(
         "LC2-E-022",
         VisionCoverage.PARTIAL,
-        seat_poly=[[828, 296], [946, 290], [948, 352], [826, 356]],
-        desk_poly=None,
+        person_polys=[[[820, 286], [952, 280], [954, 356], [818, 360]]],
+        desk_polys=[],
         depth_rank=85,
         zone_group="right_cluster_6_back",
+        anchor_mode="upper",
     )
     add_seat(
         "LC2-E-021",
         VisionCoverage.PARTIAL,
-        seat_poly=[[992, 276], [1116, 270], [1118, 344], [990, 348]],
-        desk_poly=None,
+        person_polys=[[[986, 266], [1124, 260], [1126, 348], [984, 352]]],
+        desk_polys=[],
         depth_rank=85,
         zone_group="right_cluster_6_back",
+        anchor_mode="upper",
     )
 
-    # Cluster 5 (Mid-near: 017, 018 back PARTIAL; 019, 020 front FULL)
+    # Cluster 5 (Mid-near: 019/020 front FULL, 017/018 back PARTIAL)
     add_seat(
         "LC2-E-020",
         VisionCoverage.FULL,
-        seat_poly=[[742, 200], [894, 194], [894, 340], [742, 346]],
-        desk_poly=[[744, 236], [886, 228], [894, 256], [744, 266]],
+        person_polys=[[[740, 198], [898, 192], [898, 350], [740, 356]]],
+        desk_polys=[[[744, 234], [888, 226], [896, 258], [744, 268]]],
         depth_rank=75,
         zone_group="right_cluster_5_front",
+        anchor_mode="lower",
     )
     add_seat(
         "LC2-E-019",
         VisionCoverage.FULL,
-        seat_poly=[[906, 192], [1042, 186], [1042, 326], [906, 332]],
-        desk_poly=[[908, 228], [1038, 220], [1042, 250], [912, 256]],
+        person_polys=[[[904, 190], [1046, 184], [1046, 336], [904, 342]]],
+        desk_polys=[[[908, 226], [1040, 218], [1044, 252], [912, 258]]],
         depth_rank=75,
         zone_group="right_cluster_5_front",
+        anchor_mode="lower",
     )
     add_seat(
         "LC2-E-018",
         VisionCoverage.PARTIAL,
-        seat_poly=[[778, 150], [864, 146], [866, 188], [776, 192]],
-        desk_poly=None,
+        person_polys=[[[772, 142], [872, 138], [874, 192], [770, 196]]],
+        desk_polys=[],
         depth_rank=62,
         zone_group="right_cluster_5_back",
+        anchor_mode="upper",
     )
     add_seat(
         "LC2-E-017",
         VisionCoverage.PARTIAL,
-        seat_poly=[[912, 144], [1006, 140], [1006, 186], [912, 188]],
-        desk_poly=None,
+        person_polys=[[[908, 136], [1012, 132], [1012, 188], [908, 190]]],
+        desk_polys=[],
         depth_rank=62,
         zone_group="right_cluster_5_back",
+        anchor_mode="upper",
     )
 
-    # Cluster 4 (Mid: 013, 014 back PARTIAL; 015, 016 front FULL)
+    # Cluster 4 (Mid: 015/016 front FULL with generous head+chair height, 013/014 back PARTIAL)
     add_seat(
         "LC2-E-016",
         VisionCoverage.FULL,
-        seat_poly=[[714, 94], [812, 90], [814, 186], [714, 190]],
-        desk_poly=[[716, 118], [810, 114], [812, 134], [716, 140]],
+        person_polys=[[[712, 92], [816, 88], [818, 194], [712, 198]]],
+        desk_polys=[[[716, 118], [810, 114], [812, 136], [716, 142]]],
         depth_rank=52,
         zone_group="right_cluster_4_front",
+        anchor_mode="lower",
     )
     add_seat(
         "LC2-E-015",
         VisionCoverage.FULL,
-        seat_poly=[[820, 88], [916, 84], [916, 180], [820, 184]],
-        desk_poly=[[822, 112], [912, 108], [914, 128], [824, 134]],
+        person_polys=[[[818, 86], [920, 82], [920, 188], [818, 192]]],
+        desk_polys=[[[822, 112], [914, 108], [916, 130], [824, 136]]],
         depth_rank=52,
         zone_group="right_cluster_4_front",
+        anchor_mode="lower",
     )
     add_seat(
         "LC2-E-014",
         VisionCoverage.PARTIAL,
-        seat_poly=[[714, 56], [790, 54], [790, 90], [714, 92]],
-        desk_poly=None,
-        depth_rank=42,
+        person_polys=[[[714, 72], [798, 70], [800, 94], [714, 96]]],
+        desk_polys=[],
+        depth_rank=44,
         zone_group="right_cluster_4_back",
+        anchor_mode="upper",
     )
     add_seat(
         "LC2-E-013",
         VisionCoverage.PARTIAL,
-        seat_poly=[[796, 52], [866, 50], [866, 86], [796, 88]],
-        desk_poly=None,
-        depth_rank=42,
+        person_polys=[[[846, 60], [894, 58], [894, 88], [846, 90]]],
+        desk_polys=[],
+        depth_rank=44,
         zone_group="right_cluster_4_back",
+        anchor_mode="upper",
+    )
+
+    # Cluster 3 (Corrected true cluster position: 011/012 front y=36..82, 009/010 back y=24..54)
+    add_seat(
+        "LC2-E-012",
+        VisionCoverage.PARTIAL,
+        person_polys=[[[698, 38], [768, 36], [770, 80], [698, 82]]],
+        desk_polys=[],
+        depth_rank=38,
+        zone_group="right_cluster_3_front",
+        anchor_mode="center",
+    )
+    add_seat(
+        "LC2-E-011",
+        VisionCoverage.PARTIAL,
+        person_polys=[[[768, 36], [844, 34], [846, 80], [768, 82]]],
+        desk_polys=[],
+        depth_rank=38,
+        zone_group="right_cluster_3_front",
+        anchor_mode="center",
+    )
+    add_seat(
+        "LC2-E-010",
+        VisionCoverage.PARTIAL,
+        person_polys=[[[700, 28], [764, 26], [764, 48], [700, 50]]],
+        desk_polys=[],
+        depth_rank=32,
+        zone_group="right_cluster_3_back",
+        anchor_mode="upper",
+    )
+    add_seat(
+        "LC2-E-009",
+        VisionCoverage.PARTIAL,
+        person_polys=[[[764, 26], [844, 24], [844, 52], [764, 54]]],
+        desk_polys=[],
+        depth_rank=32,
+        zone_group="right_cluster_3_back",
+        anchor_mode="upper",
+    )
+
+    # Cluster 2 (Corrected true cluster position: 007/008 front y=12..48, 005/006 back y=2..21)
+    add_seat(
+        "LC2-E-008",
+        VisionCoverage.PARTIAL,
+        person_polys=[[[696, 15], [762, 14], [762, 46], [696, 48]]],
+        desk_polys=[],
+        depth_rank=26,
+        zone_group="right_cluster_2_front",
+        anchor_mode="center",
+    )
+    add_seat(
+        "LC2-E-007",
+        VisionCoverage.PARTIAL,
+        person_polys=[[[762, 14], [828, 12], [828, 44], [762, 46]]],
+        desk_polys=[],
+        depth_rank=26,
+        zone_group="right_cluster_2_front",
+        anchor_mode="center",
+    )
+    add_seat(
+        "LC2-E-006",
+        VisionCoverage.PARTIAL,
+        person_polys=[[[700, 4], [756, 3], [756, 20], [700, 21]]],
+        desk_polys=[],
+        depth_rank=20,
+        zone_group="right_cluster_2_back",
+        anchor_mode="upper",
+    )
+    add_seat(
+        "LC2-E-005",
+        VisionCoverage.PARTIAL,
+        person_polys=[[[756, 3], [816, 2], [816, 19], [756, 20]]],
+        desk_polys=[],
+        depth_rank=20,
+        zone_group="right_cluster_2_back",
+        anchor_mode="upper",
+    )
+
+    # Cluster 1 front (Top edge visible: 003/004 front PARTIAL; 001/002 above y=0 BLIND)
+    add_seat(
+        "LC2-E-004",
+        VisionCoverage.PARTIAL,
+        person_polys=[[[698, 0], [752, 0], [752, 16], [698, 16]]],
+        desk_polys=[],
+        depth_rank=14,
+        zone_group="right_cluster_1_front",
+        anchor_mode="upper",
+    )
+    add_seat(
+        "LC2-E-003",
+        VisionCoverage.PARTIAL,
+        person_polys=[[[752, 0], [806, 0], [806, 15], [752, 15]]],
+        desk_polys=[],
+        depth_rank=14,
+        zone_group="right_cluster_1_front",
+        anchor_mode="upper",
     )
 
     # =========================================================================
-    # B. Left Column: Double-Sided 6-Seat Long Tables (Tables 7, 6, 5)
+    # B. Left Column: Double-Sided 6-Seat Long Tables (Tables 1..7 = 79 visible seats; 103 NO_CAMERA; 030/031/042/043 pillar BLIND)
     # =========================================================================
 
-    # --- Table 7 (Closest: visible seats 105..108 south FULL, 097..100 north FULL) ---
-    # 101..104 are clipped by the left frame edge -> NO_CAMERA
-    # Parametric divisions across the visible 4-seat span (middle + right boards, left->right):
-    t7_ts = [0.0, 0.24, 0.48, 0.74, 1.0]
-    t7_south_desks = _interp_strip_polys((52, 466), (546, 444), (36, 524), (536, 504), t7_ts)
-    t7_south_seats = _interp_strip_polys((30, 446), (542, 444), (10, 668), (532, 636), t7_ts)
-    for seat_id, d_poly, s_poly in zip(
-        ["LC2-E-105", "LC2-E-106", "LC2-E-107", "LC2-E-108"], t7_south_desks, t7_south_seats
-    ):
-        add_seat(seat_id, VisionCoverage.FULL, s_poly, d_poly, depth_rank=98, zone_group="left_table_7_south")
+    # --- Table 7 (Closest: 104 PARTIAL + 105..108 FULL south; 102 PARTIAL + 101..097 FULL north; 103 NO_CAMERA) ---
+    add_seat(
+        "LC2-E-104",
+        VisionCoverage.PARTIAL,
+        person_polys=[[[0, 458], [48, 456], [44, 674], [0, 676]]],
+        desk_polys=[],
+        depth_rank=98,
+        zone_group="left_table_7_south",
+        anchor_mode="center",
+    )
+    t7_south_specs = [
+        ("LC2-E-105", [[38, 448], [159, 444], [138, 670], [14, 676]], [[45, 466], [156, 461], [144, 522], [33, 526]]),
+        ("LC2-E-106", [[143, 444], [275, 440], [255, 663], [122, 670]], [[150, 461], [271, 456], [260, 517], [138, 522]]),
+        ("LC2-E-107", [[259, 440], [405, 435], [388, 655], [239, 663]], [[265, 456], [401, 451], [390, 512], [254, 517]]),
+        ("LC2-E-108", [[389, 435], [556, 430], [542, 646], [372, 655]], [[395, 451], [551, 444], [541, 506], [384, 512]]),
+    ]
+    for sid, p_poly, d_poly in t7_south_specs:
+        add_seat(sid, VisionCoverage.FULL, [p_poly, d_poly], [d_poly], depth_rank=98, zone_group="left_table_7_south", anchor_mode="lower")
 
-    t7_north_desks = _interp_strip_polys((70, 424), (556, 400), (58, 466), (546, 444), t7_ts)
-    t7_north_seats = _interp_strip_polys((78, 372), (550, 350), (62, 466), (546, 444), t7_ts)
-    for seat_id, d_poly, s_poly in zip(
-        ["LC2-E-100", "LC2-E-099", "LC2-E-098", "LC2-E-097"], t7_north_desks, t7_north_seats
-    ):
-        add_seat(seat_id, VisionCoverage.FULL, s_poly, d_poly, depth_rank=88, zone_group="left_table_7_north")
+    add_seat(
+        "LC2-E-102",
+        VisionCoverage.PARTIAL,
+        person_polys=[[[0, 346], [48, 345], [46, 458], [0, 460]]],
+        desk_polys=[],
+        depth_rank=88,
+        zone_group="left_table_7_north",
+        anchor_mode="upper",
+    )
+    t7_north_specs = [
+        ("LC2-E-101", [[38, 344], [129, 341], [125, 453], [34, 456]], [[49, 424], [133, 420], [125, 463], [41, 466]]),
+        ("LC2-E-100", [[117, 341], [224, 338], [219, 450], [113, 453]], [[127, 420], [227, 416], [218, 459], [119, 463]]),
+        ("LC2-E-099", [[212, 338], [326, 334], [320, 446], [207, 450]], [[221, 416], [328, 411], [319, 454], [212, 459]]),
+        ("LC2-E-098", [[314, 334], [434, 330], [427, 442], [308, 446]], [[322, 411], [435, 406], [425, 450], [313, 454]]),
+        ("LC2-E-097", [[422, 330], [562, 326], [554, 438], [415, 442]], [[429, 406], [561, 400], [551, 444], [419, 450]]),
+    ]
+    for sid, p_poly, d_poly in t7_north_specs:
+        add_seat(sid, VisionCoverage.FULL, [p_poly, d_poly], [d_poly], depth_rank=88, zone_group="left_table_7_north", anchor_mode="upper")
 
-    # --- Table 6 (Mid-near: ALL 12 seats in frame: 091..096 south FULL, 085..090 north FULL) ---
-    # Three desk boards: left post ~x=114, mid-left ~262, mid-right ~424, right ~594
+    # --- Table 6 (Mid-near: ALL 12 seats FULL) ---
     t6_ts = [0.0, 0.155, 0.31, 0.475, 0.645, 0.82, 1.0]
-    t6_south_desks = _interp_strip_polys((104, 292), (594, 240), (96, 328), (588, 274), t6_ts)
-    t6_south_seats = _interp_strip_polys((92, 260), (590, 212), (76, 396), (580, 356), t6_ts)
-    for seat_id, d_poly, s_poly in zip(
+    t6_south_desks = _interp_strip_polys((104, 292), (594, 240), (96, 328), (588, 274), t6_ts, pad_x=3)
+    # South row: top edge stays at shoulder/divider line (y=266..218) so it NEVER steals north-row heads!
+    t6_south_persons = _interp_strip_polys((98, 266), (590, 218), (72, 408), (584, 366), t6_ts, pad_x=8)
+    for sid, d_poly, p_poly in zip(
         ["LC2-E-091", "LC2-E-092", "LC2-E-093", "LC2-E-094", "LC2-E-095", "LC2-E-096"],
         t6_south_desks,
-        t6_south_seats,
+        t6_south_persons,
     ):
-        add_seat(seat_id, VisionCoverage.FULL, s_poly, d_poly, depth_rank=72, zone_group="left_table_6_south")
+        add_seat(sid, VisionCoverage.FULL, [p_poly, d_poly], [d_poly], depth_rank=72, zone_group="left_table_6_south", anchor_mode="lower")
 
-    t6_north_desks = _interp_strip_polys((124, 264), (598, 218), (114, 290), (594, 240), t6_ts)
-    t6_north_seats = _interp_strip_polys((132, 224), (598, 182), (116, 290), (594, 240), t6_ts)
-    for seat_id, d_poly, s_poly in zip(
+    t6_north_desks = _interp_strip_polys((134, 260), (598, 216), (122, 290), (594, 240), t6_ts, pad_x=3)
+    # North row behind glass divider: aligned rightward onto true 090..085 seats + tall head/shoulder zone
+    t6_north_persons = _interp_strip_polys((142, 194), (600, 156), (126, 276), (594, 232), t6_ts, pad_x=8)
+    for sid, d_poly, p_poly in zip(
         ["LC2-E-090", "LC2-E-089", "LC2-E-088", "LC2-E-087", "LC2-E-086", "LC2-E-085"],
         t6_north_desks,
-        t6_north_seats,
+        t6_north_persons,
     ):
-        add_seat(seat_id, VisionCoverage.FULL, s_poly, d_poly, depth_rank=64, zone_group="left_table_6_north")
+        add_seat(sid, VisionCoverage.FULL, [p_poly, d_poly], [d_poly], depth_rank=64, zone_group="left_table_6_north", anchor_mode="upper")
 
-    # --- Table 5 (Mid: 079..084 south FULL, 073..078 north PARTIAL due to distance/divider) ---
+    # --- Table 5 (Mid: 079..084 south FULL, 073..078 north PARTIAL) ---
     t5_ts = [0.0, 0.16, 0.32, 0.49, 0.66, 0.83, 1.0]
-    t5_south_desks = _interp_strip_polys((256, 174), (618, 136), (250, 198), (616, 156), t5_ts)
-    t5_south_seats = _interp_strip_polys((248, 148), (616, 114), (240, 232), (612, 200), t5_ts)
-    for seat_id, d_poly, s_poly in zip(
+    t5_south_desks = _interp_strip_polys((252, 174), (620, 136), (246, 200), (618, 158), t5_ts, pad_x=2)
+    t5_south_persons = _interp_strip_polys((248, 160), (618, 126), (234, 244), (614, 212), t5_ts, pad_x=6)
+    for sid, d_poly, p_poly in zip(
         ["LC2-E-079", "LC2-E-080", "LC2-E-081", "LC2-E-082", "LC2-E-083", "LC2-E-084"],
         t5_south_desks,
-        t5_south_seats,
+        t5_south_persons,
     ):
-        add_seat(seat_id, VisionCoverage.FULL, s_poly, d_poly, depth_rank=50, zone_group="left_table_5_south")
+        add_seat(sid, VisionCoverage.FULL, [p_poly, d_poly], [d_poly], depth_rank=50, zone_group="left_table_5_south", anchor_mode="lower")
 
-    t5_north_seats = _interp_strip_polys((262, 132), (620, 100), (256, 174), (618, 136), t5_ts)
-    for seat_id, s_poly in zip(
+    t5_north_persons = _interp_strip_polys((268, 108), (622, 78), (258, 164), (620, 130), t5_ts, pad_x=6)
+    for sid, p_poly in zip(
         ["LC2-E-078", "LC2-E-077", "LC2-E-076", "LC2-E-075", "LC2-E-074", "LC2-E-073"],
-        t5_north_seats,
+        t5_north_persons,
     ):
-        add_seat(seat_id, VisionCoverage.PARTIAL, s_poly, None, depth_rank=44, zone_group="left_table_5_north")
+        add_seat(sid, VisionCoverage.PARTIAL, [p_poly], [], depth_rank=44, zone_group="left_table_5_north", anchor_mode="upper")
 
-    # Explicit coverage summary for all 108 seats (unlisted far seats = BLIND, clipped edge = NO_CAMERA)
+    # --- Table 4 (Mid-far EXPANDED: 067..072 south FULL, 061..066 north PARTIAL) ---
+    t4_ts = [0.0, 0.16, 0.32, 0.49, 0.66, 0.83, 1.0]
+    t4_south_desks = _interp_strip_polys((330, 108), (632, 78), (324, 126), (630, 96), t4_ts, pad_x=2)
+    t4_south_persons = _interp_strip_polys((326, 94), (630, 68), (318, 148), (628, 122), t4_ts, pad_x=5)
+    for sid, d_poly, p_poly in zip(
+        ["LC2-E-067", "LC2-E-068", "LC2-E-069", "LC2-E-070", "LC2-E-071", "LC2-E-072"],
+        t4_south_desks,
+        t4_south_persons,
+    ):
+        add_seat(sid, VisionCoverage.FULL, [p_poly, d_poly], [d_poly], depth_rank=36, zone_group="left_table_4_south", anchor_mode="lower")
+
+    t4_north_persons = _interp_strip_polys((340, 58), (634, 36), (330, 98), (630, 72), t4_ts, pad_x=5)
+    for sid, p_poly in zip(
+        ["LC2-E-066", "LC2-E-065", "LC2-E-064", "LC2-E-063", "LC2-E-062", "LC2-E-061"],
+        t4_north_persons,
+    ):
+        add_seat(sid, VisionCoverage.PARTIAL, [p_poly], [], depth_rank=30, zone_group="left_table_4_north", anchor_mode="upper")
+
+    # --- Table 3 (Far EXPANDED: 055..060 south PARTIAL + 049..054 north PARTIAL) ---
+    t3_ts = [0.0, 0.16, 0.32, 0.49, 0.66, 0.83, 1.0]
+    t3_south_persons = _interp_strip_polys((374, 48), (642, 28), (366, 82), (638, 60), t3_ts, pad_x=4)
+    for sid, p_poly in zip(
+        ["LC2-E-055", "LC2-E-056", "LC2-E-057", "LC2-E-058", "LC2-E-059", "LC2-E-060"],
+        t3_south_persons,
+    ):
+        add_seat(sid, VisionCoverage.PARTIAL, [p_poly], [], depth_rank=24, zone_group="left_table_3_south", anchor_mode="center")
+
+    t3_north_specs = [
+        ("LC2-E-054", [[374, 40], [422, 37], [418, 57], [370, 60]]),
+        ("LC2-E-053", [[418, 37], [467, 35], [463, 55], [414, 57]]),
+        ("LC2-E-052", [[463, 35], [511, 32], [507, 52], [459, 55]]),
+        ("LC2-E-051", [[507, 32], [555, 29], [551, 49], [503, 52]]),
+        ("LC2-E-050", [[551, 29], [600, 27], [596, 47], [547, 49]]),
+        ("LC2-E-049", [[596, 27], [644, 24], [640, 44], [592, 47]]),
+    ]
+    for sid, p_poly in t3_north_specs:
+        add_seat(sid, VisionCoverage.PARTIAL, [p_poly], [], depth_rank=20, zone_group="left_table_3_north", anchor_mode="upper")
+
+    # --- Table 2 (Far EXPANDED: ALL 12 seats 037..048 visible right of Pillar #2 from x=432..654) ---
+    t2_ts = [0.0, 0.165, 0.33, 0.495, 0.665, 0.835, 1.0]
+    t2_south_polys = _interp_strip_polys((432, 32), (652, 18), (428, 48), (650, 36), t2_ts, pad_x=3)
+    for sid, p_poly in zip(
+        ["LC2-E-043", "LC2-E-044", "LC2-E-045", "LC2-E-046", "LC2-E-047", "LC2-E-048"],
+        t2_south_polys,
+    ):
+        add_seat(sid, VisionCoverage.PARTIAL, [p_poly], [], depth_rank=16, zone_group="left_table_2_south", anchor_mode="upper")
+
+    t2_north_polys = _interp_strip_polys((436, 24), (654, 14), (432, 38), (652, 28), t2_ts, pad_x=3)
+    for sid, p_poly in zip(
+        ["LC2-E-042", "LC2-E-041", "LC2-E-040", "LC2-E-039", "LC2-E-038", "LC2-E-037"],
+        t2_north_polys,
+    ):
+        add_seat(sid, VisionCoverage.PARTIAL, [p_poly], [], depth_rank=14, zone_group="left_table_2_north", anchor_mode="upper")
+
+    # --- Table 1 (Ultra-Far EXPANDED: ALL 12 seats 025..036 visible right of Pillar #2 from x=438..662) ---
+    t1_ts = [0.0, 0.165, 0.33, 0.495, 0.665, 0.835, 1.0]
+    t1_south_polys = _interp_strip_polys((438, 17), (660, 8), (436, 32), (658, 24), t1_ts, pad_x=3)
+    for sid, p_poly in zip(
+        ["LC2-E-031", "LC2-E-032", "LC2-E-033", "LC2-E-034", "LC2-E-035", "LC2-E-036"],
+        t1_south_polys,
+    ):
+        add_seat(sid, VisionCoverage.PARTIAL, [p_poly], [], depth_rank=10, zone_group="left_table_1_south", anchor_mode="upper")
+
+    t1_north_polys = _interp_strip_polys((440, 12), (662, 4), (438, 26), (660, 18), t1_ts, pad_x=3)
+    for sid, p_poly in zip(
+        ["LC2-E-030", "LC2-E-029", "LC2-E-028", "LC2-E-027", "LC2-E-026", "LC2-E-025"],
+        t1_north_polys,
+    ):
+        add_seat(sid, VisionCoverage.PARTIAL, [p_poly], [], depth_rank=8, zone_group="left_table_1_north", anchor_mode="upper")
+
+    # Coverage map for all 108 seats (105 monitored + 2 top-edge BLIND 001/002 + 1 left-clipped NO_CAMERA 103)
     all_coverages: dict[str, str] = {}
-    no_camera_seats = {"LC2-E-101", "LC2-E-102", "LC2-E-103", "LC2-E-104"}
+    no_camera_seats = {"LC2-E-103"}
     for i in range(1, 109):
         sid = f"LC2-E-{i:03d}"
         if sid in seats:
@@ -249,6 +466,7 @@ def build_c200_roi_config() -> dict[str, Any]:
         "zone": "C200-东区（E）",
         "image_width": 1280,
         "image_height": 720,
+        "roi_version": "v4_overlapping_composite_105seats",
         "summary": {
             "total_zone_seats": 108,
             "monitored_seats": len(seats),
@@ -271,35 +489,31 @@ def render_roi_overlay(image_path: Path, roi_config: dict[str, Any], output_path
     for seat_id, spec in roi_config["seats"].items():
         cov = spec["vision_coverage"]
         short_id = seat_id.split("-")[-1]
-        # FULL: cyan desk + green seat outline; PARTIAL: orange person-only polygon
-        if cov == "FULL" and spec["desk_poly"]:
-            d_pts = np.array(spec["desk_poly"], dtype=np.int32)
-            s_pts = np.array(spec["seat_poly"], dtype=np.int32)
-            cv2.fillPoly(overlay, [d_pts], (255, 220, 0))  # bright cyan-ish tint for desk
-            cv2.polylines(img, [s_pts], True, (60, 220, 60), 1)
+        p_polys = spec["person_polys"]
+        d_polys = spec["desk_polys"]
+        if cov == "FULL" and d_polys:
+            for pp in p_polys:
+                cv2.polylines(img, [np.array(pp, dtype=np.int32)], True, (50, 220, 70), 1)
+            d_pts = np.array(d_polys[0], dtype=np.int32)
+            cv2.fillPoly(overlay, [d_pts], (255, 220, 0))
             cv2.polylines(img, [d_pts], True, (255, 255, 0), 2)
-            cx = int(d_pts[:, 0].mean())
-            cy = int(d_pts[:, 1].mean())
-            label = short_id
-            color = (0, 255, 255)
+            cx, cy = int(d_pts[:, 0].mean()), int(d_pts[:, 1].mean())
+            label, color = short_id, (0, 255, 255)
         else:
-            s_pts = np.array(spec["seat_poly"], dtype=np.int32)
-            cv2.fillPoly(overlay, [s_pts], (0, 140, 255))  # orange tint for PARTIAL
-            cv2.polylines(img, [s_pts], True, (0, 165, 255), 2)
-            cx = int(s_pts[:, 0].mean())
-            cy = int(s_pts[:, 1].mean())
-            label = f"{short_id}P"
-            color = (0, 200, 255)
+            p_pts = np.array(p_polys[0], dtype=np.int32)
+            cv2.fillPoly(overlay, [p_pts], (0, 140, 255))
+            cv2.polylines(img, [p_pts], True, (0, 170, 255), 2)
+            cx, cy = int(p_pts[:, 0].mean()), int(p_pts[:, 1].mean())
+            label, color = f"{short_id}P", (0, 210, 255)
 
-        cv2.putText(img, label, (cx - 14, cy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 0, 0), 3)
-        cv2.putText(img, label, (cx - 14, cy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.44, color, 1)
+        cv2.putText(img, label, (cx - 12, cy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 0, 0), 3)
+        cv2.putText(img, label, (cx - 12, cy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, color, 1)
 
-    blended = cv2.addWeighted(overlay, 0.25, img, 0.75, 0)
-    # Legend bar
-    cv2.rectangle(blended, (10, 8), (540, 34), (0, 0, 0), -1)
+    blended = cv2.addWeighted(overlay, 0.24, img, 0.76, 0)
+    cv2.rectangle(blended, (10, 8), (680, 34), (0, 0, 0), -1)
     cv2.putText(
         blended,
-        "Cyan=FULL Desk | Green=Seat | Orange(P)=PARTIAL(person_only)",
+        f"v2 Composite ROI ({roi_config['summary']['monitored_seats']} seats: {roi_config['summary']['full_seats']} FULL + {roi_config['summary']['partial_seats']} PARTIAL)",
         (16, 26),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.48,
@@ -315,16 +529,14 @@ def main() -> None:
     cleaned_dir = root / "data/cleaned"
     roi_cfg = build_c200_roi_config()
 
-    roi_path = cleaned_dir / "c200_roi_config.json"
-    roi_path.write_text(json.dumps(roi_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    profiles_path = cleaned_dir / "c200_seat_profiles.json"
-    save_c200_seat_profiles(profiles_path, roi_coverages=roi_cfg["all_seat_coverages"])
+    (cleaned_dir / "c200_roi_config.json").write_text(
+        json.dumps(roi_cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    save_c200_seat_profiles(cleaned_dir / "c200_seat_profiles.json", roi_coverages=roi_cfg["all_seat_coverages"])
 
     for src, dst in [
-        ("2026-10-29_08-05-43_001.jpg", "roi_overlay_001.jpg"),
-        ("2026-10-29_11-27-52_041.jpg", "roi_overlay_041.jpg"),
-        ("2026-10-29_14-45-27_080.jpg", "roi_overlay_080.jpg"),
+        ("2026-10-29_08-05-43_001.jpg", "roi_overlay_v2_001.jpg"),
+        ("2026-10-29_14-45-27_080.jpg", "roi_overlay_v2_080.jpg"),
     ]:
         render_roi_overlay(root / "data/pic_clean" / src, roi_cfg, cleaned_dir / dst)
 
