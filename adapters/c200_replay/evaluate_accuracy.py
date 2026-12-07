@@ -14,23 +14,34 @@ def _compute_f1(tp: int, fp: int, fn: int) -> float:
 
 
 def evaluate_models_against_ground_truth(cleaned_dir: Path) -> dict[str, Any]:
-    # Merge gt_batch_*.json first, then overlay gt_delta_*.json (for newly added & re-indexed seats)
+    # Prefer full 175-frame audited seat_gt when complete; otherwise fall back to 15-frame batches
     merged_gt: dict[str, dict[str, int]] = {}
-    for batch_path in sorted(cleaned_dir.glob("gt_batch_*.json")):
-        data = json.loads(batch_path.read_text(encoding="utf-8"))
-        for fidx, seat_map in data.items():
-            key = str(int(fidx))
-            merged_gt.setdefault(key, {}).update({sid: int(val) for sid, val in seat_map.items()})
-    for delta_path in sorted(cleaned_dir.glob("gt_delta_*.json")):
-        data = json.loads(delta_path.read_text(encoding="utf-8"))
-        for fidx, seat_map in data.items():
-            key = str(int(fidx))
-            merged_gt.setdefault(key, {}).update({sid: int(val) for sid, val in seat_map.items()})
-    for t12_path in sorted(cleaned_dir.glob("gt_t12_*.json")):
-        data = json.loads(t12_path.read_text(encoding="utf-8"))
-        for fidx, seat_map in data.items():
-            key = str(int(fidx))
-            merged_gt.setdefault(key, {}).update({sid: int(val) for sid, val in seat_map.items()})
+    full_gt_dir = cleaned_dir.parent / "pic_clean_labeled/seat_gt"
+    manifest = json.loads((cleaned_dir / "c200_frames_manifest.json").read_text(encoding="utf-8"))
+    expected_frames = len(manifest["frames"])
+    full_gt_files = sorted(full_gt_dir.glob("frame_*.json")) if full_gt_dir.exists() else []
+
+    if len(full_gt_files) >= expected_frames and expected_frames > 0:
+        for fp in full_gt_files:
+            rec = json.loads(fp.read_text(encoding="utf-8"))
+            key = str(int(rec["frame_index"]))
+            merged_gt[key] = {sid: int(val) for sid, val in rec["seat_states"].items()}
+    else:
+        for batch_path in sorted(cleaned_dir.glob("gt_batch_*.json")):
+            data = json.loads(batch_path.read_text(encoding="utf-8"))
+            for fidx, seat_map in data.items():
+                key = str(int(fidx))
+                merged_gt.setdefault(key, {}).update({sid: int(val) for sid, val in seat_map.items()})
+        for delta_path in sorted(cleaned_dir.glob("gt_delta_*.json")):
+            data = json.loads(delta_path.read_text(encoding="utf-8"))
+            for fidx, seat_map in data.items():
+                key = str(int(fidx))
+                merged_gt.setdefault(key, {}).update({sid: int(val) for sid, val in seat_map.items()})
+        for t12_path in sorted(cleaned_dir.glob("gt_t12_*.json")):
+            data = json.loads(t12_path.read_text(encoding="utf-8"))
+            for fidx, seat_map in data.items():
+                key = str(int(fidx))
+                merged_gt.setdefault(key, {}).update({sid: int(val) for sid, val in seat_map.items()})
 
     gt_path = cleaned_dir / "c200_ground_truth.json"
     if not merged_gt and gt_path.exists():
@@ -41,7 +52,6 @@ def evaluate_models_against_ground_truth(cleaned_dir: Path) -> dict[str, Any]:
 
     roi_cfg = json.loads((cleaned_dir / "c200_roi_config.json").read_text(encoding="utf-8"))
     roi_seats = roi_cfg["seats"]
-    manifest = json.loads((cleaned_dir / "c200_frames_manifest.json").read_text(encoding="utf-8"))
     ts_by_idx = {str(f["frame_index"]): f["timestamp"] for f in manifest["frames"]}
 
     # Sanitize PARTIAL seats in GT (defensive: never allow 2 on person_only)
