@@ -163,7 +163,7 @@ def get_evidence_crop(frame_index: int, seat_id: str) -> Response:
 
 
 @app.get("/api/seats/{seat_id}")
-def get_seat_detail(seat_id: str, window_min: int = Query(default=180, ge=5, le=840)) -> dict[str, Any]:
+def get_seat_detail(seat_id: str, window_min: int = Query(default=180, ge=10, le=840)) -> dict[str, Any]:
     with _lock:
         try:
             return _registry.execute(

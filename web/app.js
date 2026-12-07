@@ -636,6 +636,7 @@
       $("seatModal").classList.remove("hidden");
     } catch (err) {
       console.error("openSeatModal failed:", err);
+      if (reqSeq === state.modalReqSeq) closeSeatModal();
     }
   }
 
@@ -667,7 +668,13 @@
       const res = await fetch(`/api/agent/${role}/chat/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text, history: state.chatHistory[role] }),
+        body: JSON.stringify({
+          message: text,
+          history: state.chatHistory[role].slice(-12).map((m) => ({
+            role: m.role,
+            content: String(m.content || "").slice(0, 2000),
+          })),
+        }),
       });
       if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
 

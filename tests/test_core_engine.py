@@ -286,17 +286,28 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         self.assertEqual(sm.tickets[0].frame_index, 14)
         self.assertEqual(sm.tickets[0].evidence_img_ref, "/api/evidence/14/S1.jpg")
 
-        # Low-conf 0.20 noise flicker must NOT prematurely auto-resolve active absence ticket
+        # Low-conf 0.20 noise flicker must NOT prematurely auto-resolve active absence ticket,
+        # and resumed EMPTY after flicker must keep live-refreshing the same ticket (no freeze/dup)!
         t67 = t0 + timedelta(minutes=67)
         v_noise = db.update(VisionSample("S1", t67, VisionState.OCCUPIED, 0.20), VisionCoverage.FULL)
-        sm.step_seat(seat_id="S1", at=t67, frame_index=15, coverage=VisionCoverage.FULL, booking=b_ci(t67), vision=v_noise)
+        st_noise = sm.step_seat(seat_id="S1", at=t67, frame_index=15, coverage=VisionCoverage.FULL, booking=b_ci(t67), vision=v_noise)
         self.assertEqual(sm.tickets[0].status, TicketStatus.PENDING_VERIFY)
+        self.assertEqual(st_noise.anomaly_code, AnomalyCode.CHECKED_IN_EMPTY)
+
+        t69 = t0 + timedelta(minutes=69)
+        v_resume = db.update(VisionSample("S1", t69, VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+        st_resume = sm.step_seat(seat_id="S1", at=t69, frame_index=16, coverage=VisionCoverage.FULL, booking=b_ci(t69), vision=v_resume)
+        self.assertEqual(len(sm.tickets), 1)
+        self.assertEqual(sm.tickets[0].status, TicketStatus.PENDING_VERIFY)
+        self.assertEqual(sm.tickets[0].frame_index, 16)
+        self.assertEqual(st_resume.anomaly_code, AnomalyCode.CHECKED_IN_EMPTY)
+        self.assertAlmostEqual(sm.tickets[0].duration_min, 64.0, delta=0.5)
 
         # Real reader return (conf 0.92) immediately auto-resolves without waiting for a 2nd frame!
         t70 = t0 + timedelta(minutes=70)
         v_ret = db.update(VisionSample("S1", t70, VisionState.OCCUPIED, 0.92), VisionCoverage.FULL)
         self.assertEqual(v_ret.vision_state, VisionState.OCCUPIED)
-        sm.step_seat(seat_id="S1", at=t70, frame_index=16, coverage=VisionCoverage.FULL, booking=b_ci(t70), vision=v_ret)
+        sm.step_seat(seat_id="S1", at=t70, frame_index=17, coverage=VisionCoverage.FULL, booking=b_ci(t70), vision=v_ret)
         self.assertEqual(sm.tickets[0].status, TicketStatus.AUTO_RESOLVED)
 
         # Reviewing an already AUTO_RESOLVED ticket must raise ValueError (mapped to HTTP 409)
@@ -425,22 +436,29 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         "Real C200 cleaned vision files not present",
     )
     def test_full_day_replay_zero_orphaned_active_tickets_invariant(self) -> None:
-        """Across all 175 frames, every open ticket must match its seat's active_ticket_id."""
+        """Across all 5 models & 175 frames, every open ticket matches active_ticket_id & anomaly_code."""
         engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
-        for pos in range(engine.total_frames):
-            snap = engine.jump_to(pos)
-            seat_active = {s["seat_id"]: s["active_ticket_id"] for s in snap["seats"]}
-            open_by_seat: dict[str, list[str]] = {}
-            for tk in snap["tickets"]:
-                if tk["status"] in ("IN_GRACE", "PENDING_VERIFY", "PENDING_REMINDER"):
-                    open_by_seat.setdefault(tk["seat_id"], []).append(tk["ticket_id"])
-            for sid, tids in open_by_seat.items():
-                self.assertEqual(len(tids), 1, f"pos={pos} {sid} has multiple open tickets: {tids}")
-                self.assertEqual(
-                    seat_active.get(sid),
-                    tids[0],
-                    f"pos={pos} {sid} orphaned open ticket {tids[0]} != active {seat_active.get(sid)}",
-                )
+        for m in engine.available_models:
+            engine.switch_model(m)
+            for pos in range(engine.total_frames):
+                snap = engine.jump_to(pos)
+                seat_by_id = {s["seat_id"]: s for s in snap["seats"]}
+                open_by_seat: dict[str, list[dict]] = {}
+                for tk in snap["tickets"]:
+                    if tk["status"] in ("IN_GRACE", "PENDING_VERIFY", "PENDING_REMINDER"):
+                        open_by_seat.setdefault(tk["seat_id"], []).append(tk)
+                for sid, tks in open_by_seat.items():
+                    self.assertEqual(len(tks), 1, f"{m} pos={pos} {sid} multiple open tickets")
+                    self.assertEqual(
+                        seat_by_id[sid]["active_ticket_id"],
+                        tks[0]["ticket_id"],
+                        f"{m} pos={pos} {sid} orphaned open ticket",
+                    )
+                    self.assertEqual(
+                        seat_by_id[sid]["anomaly_code"],
+                        tks[0]["anomaly_code"],
+                        f"{m} pos={pos} {sid} anomaly_code mismatch with open ticket {tks[0]['ticket_id']}",
+                    )
 
 
 if __name__ == "__main__":
