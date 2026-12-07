@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from adapters.weather_cache import WeatherSunlightCache
+from agent.orchestrator import SeatAgentOrchestrator
+from core.replay_engine import LibraryReplayEngine
+from tools.registry import AgentRole, ToolRegistry
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WEB_DIR = REPO_ROOT / "web"
+
+app = FastAPI(
+    title="SJTU Library Seat Smart Perception & Agent Demo",
+    version="1.0.0",
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+_lock = threading.Lock()
+_engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
+_weather = WeatherSunlightCache()
+_registry = ToolRegistry(_engine, _weather)
+_orchestrator = SeatAgentOrchestrator(_registry, repo_root=REPO_ROOT)
+
+
+def _find_pos_near(hhmm: str) -> int:
+    target = f"2026-10-29T{hhmm}"
+    best_pos = 0
+    for idx, f in enumerate(_engine.frames):
+        if f["timestamp"] >= target:
+            best_pos = idx
+            break
+        best_pos = idx
+    return best_pos
+
+
+HIGHLIGHTS = [
+    {"id": "open", "label": "08:05 清晨开馆", "desc": "低上座率与东向采光推荐", "pos": _find_pos_near("08:05:00")},
+    {"id": "a5_097", "label": "11:27 LC2-E-097 留物", "desc": "前排高清离开未暂离与连环抢座", "pos": _find_pos_near("11:27:00")},
+    {"id": "lunch", "label": "12:13 午间暂离", "desc": "7名读者合法暂离零误报", "pos": _find_pos_near("12:13:00")},
+    {"id": "pm_peak", "label": "14:45 下午高峰", "desc": "70+座在用，多条件找座与异常核验", "pos": _find_pos_near("14:45:00")},
+    {"id": "eve_peak", "label": "20:00 晚间满座", "desc": "87%上座率与馆员空间问答", "pos": _find_pos_near("20:00:00")},
+]
+
+
+class JumpRequest(BaseModel):
+    pos: int = Field(..., ge=0)
+
+
+class StepRequest(BaseModel):
+    delta: int = Field(default=1, ge=-50, le=50)
+
+
+class ModelSwitchRequest(BaseModel):
+    model: Literal["yolo11n", "yolo11s"]
+
+
+class TicketReviewRequest(BaseModel):
+    decision: Literal["CONFIRMED", "IGNORED", "FALSE_POSITIVE"]
+    note: str = ""
+
+
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class AgentChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=1000)
+    history: list[ChatMessage] = Field(default_factory=list)
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "active_model": _engine.active_model,
+        "available_models": _engine.available_models,
+        "total_frames": _engine.total_frames,
+    }
+
+
+@app.get("/api/meta")
+def get_meta() -> dict[str, Any]:
+    return {
+        "zone": "主馆二楼 C200-东区（E）",
+        "date": "2026-10-29",
+        "total_frames": _engine.total_frames,
+        "available_models": _engine.available_models,
+        "roi_config": _engine.roi_config,
+        "highlights": HIGHLIGHTS,
+        "frames_index": [
+            {"pos": idx, "frame_index": f["frame_index"], "timestamp": f["timestamp"]}
+            for idx, f in enumerate(_engine.frames)
+        ],
+    }
+
+
+@app.get("/api/replay/state")
+def get_replay_state() -> dict[str, Any]:
+    with _lock:
+        return _engine.get_snapshot()
+
+
+@app.post("/api/replay/jump")
+def jump_replay(req: JumpRequest) -> dict[str, Any]:
+    with _lock:
+        return _engine.jump_to(req.pos)
+
+
+@app.post("/api/replay/step")
+def step_replay(req: StepRequest) -> dict[str, Any]:
+    with _lock:
+        return _engine.step(req.delta)
+
+
+@app.post("/api/replay/model")
+def switch_vision_model(req: ModelSwitchRequest) -> dict[str, Any]:
+    with _lock:
+        try:
+            return _engine.switch_model(req.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/frames/{frame_index}.jpg")
+def get_clean_frame(frame_index: int) -> FileResponse:
+    if frame_index < 1 or frame_index > _engine.total_frames:
+        raise HTTPException(status_code=404, detail="Frame index out of range")
+    frame = _engine.frames[frame_index - 1]
+    cf = Path(frame["clean_file"])
+    img_path = cf if cf.is_absolute() else (REPO_ROOT / cf)
+    if not img_path.exists():
+        raise HTTPException(status_code=404, detail="Frame image file not found")
+    return FileResponse(str(img_path), media_type="image/jpeg")
+
+
+@app.get("/api/evidence/{frame_index}/{seat_id}.jpg")
+def get_evidence_crop(frame_index: int, seat_id: str) -> Response:
+    try:
+        jpg_bytes = _engine.crop_seat_evidence_jpg(frame_index, seat_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return Response(content=jpg_bytes, media_type="image/jpeg")
+
+
+@app.get("/api/seats/{seat_id}")
+def get_seat_detail(seat_id: str, window_min: int = 180) -> dict[str, Any]:
+    with _lock:
+        return _registry.execute(
+            "librarian",
+            "get_seat_detail_and_history",
+            {"seat_id": seat_id, "window_min": window_min},
+        )
+
+
+@app.post("/api/tickets/{ticket_id}/review")
+def review_ticket(ticket_id: str, req: TicketReviewRequest) -> dict[str, Any]:
+    with _lock:
+        try:
+            tk = _engine.review_ticket(ticket_id, req.decision, req.note)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ticket": tk.to_dict(), "snapshot": _engine.get_snapshot()}
+
+
+@app.post("/api/agent/{role}/chat/stream")
+def stream_agent_chat(role: Literal["reader", "librarian"], req: AgentChatRequest) -> StreamingResponse:
+    agent_role: AgentRole = role
+    with _lock:
+        current_time_iso = _engine.current_time.isoformat()
+
+    history_dicts = [{"role": m.role, "content": m.content} for m in req.history]
+
+    def event_gen():
+        for evt in _orchestrator.stream_chat(
+            role=agent_role,
+            user_message=req.message,
+            current_time_iso=current_time_iso,
+            history=history_dicts,
+        ):
+            payload = json.dumps(evt, ensure_ascii=False)
+            yield f"data: {payload}\n\n"
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+if WEB_DIR.exists():
+    app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")

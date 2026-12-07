@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>交大主馆 C200 东区 · 自习座位智能感知与协同调度智能体</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Top Global Causal Replay Header -->
+  <header class="topbar">
+    <div class="topbar-row topbar-main">
+      <div class="brand">
+        <span class="brand-badge">SJTU · ZAGENT</span>
+        <div class="brand-titles">
+          <h1>主馆 C200 东区座位智能感知与协同调度</h1>
+          <p class="subtitle">通用底座 + C200 全天实景因果回放（2026-10-29 · 108 座）</p>
+        </div>
+      </div>
+
+      <div class="top-controls">
+        <div class="clock-pill" id="clockPill">
+          <span class="clock-dot"></span>
+          <span class="mono" id="clockText">2026-10-29 08:05:43</span>
+          <span class="frame-tag mono" id="frameTag">#001/175</span>
+        </div>
+
+        <div class="segmented" id="modelSwitch" role="group" aria-label="视觉模型选择">
+          <button class="seg-btn" data-model="yolo11n">YOLO11n</button>
+          <button class="seg-btn active" data-model="yolo11s">YOLO11s</button>
+        </div>
+
+        <nav class="desktop-view-switch" id="desktopViewSwitch">
+          <button class="view-btn active" data-view="command">全景监控与馆员工作台</button>
+          <button class="view-btn" data-view="reader">读者找座与信息中心</button>
+        </nav>
+      </div>
+    </div>
+
+    <!-- Causal Timeline Scrubber & Highlight Presets -->
+    <div class="topbar-row timeline-bar">
+      <div class="playback-group">
+        <button class="icon-btn" id="btnPrev" title="上一帧 (-5分钟)">◀</button>
+        <button class="primary-btn compact" id="btnPlay">▶ 播放全天</button>
+        <button class="icon-btn" id="btnNext" title="下一帧 (+5分钟)">▶</button>
+        <select id="speedSelect" class="speed-select" aria-label="播放速度">
+          <option value="1200">1x</option>
+          <option value="600" selected>2x</option>
+          <option value="280">4x</option>
+        </select>
+      </div>
+
+      <div class="scrubber-wrap">
+        <input type="range" id="frameSlider" min="0" max="174" value="0" aria-label="时间轴进度" />
+      </div>
+
+      <div class="highlights-strip" id="highlightsStrip"></div>
+    </div>
+  </header>
+
+  <!-- KPI Summary Ribbon -->
+  <section class="kpi-ribbon" id="kpiRibbon">
+    <div class="kpi-card">
+      <span class="kpi-label">东区上座率 (108座)</span>
+      <strong class="kpi-val mono" id="kpiOccupancy">0.0%</strong>
+      <span class="kpi-sub" id="kpiBookingBreak">在座 0 · 暂离 0 · 空闲 108</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-label">视觉监控覆盖</span>
+      <strong class="kpi-val mono" id="kpiVision">44 座</strong>
+      <span class="kpi-sub" id="kpiVisionBreak">有人 0 · 仅物 0 · 空座 44</span>
+    </div>
+    <div class="kpi-card accent-warn">
+      <span class="kpi-label">待馆员人工核验</span>
+      <strong class="kpi-val mono" id="kpiPending">0</strong>
+      <span class="kpi-sub" id="kpiGrace">宽限观察中 0 · 绝不自动扣分</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-label">信息中心只读提醒</span>
+      <strong class="kpi-val mono" id="kpiReminders">0</strong>
+      <span class="kpi-sub" id="kpiModelSpeed">单次幂等 · YOLO11s</span>
+    </div>
+  </section>
+
+  <!-- Main Workspace -->
+  <main class="workspace" data-active-view="command" data-mobile-tab="reader">
+
+    <!-- VIEW 1: Command Center (Camera + 108 Floorplan + Librarian Workbench) -->
+    <section class="view-pane pane-command">
+      <div class="col-left">
+        <!-- Live Camera + ROI/YOLO Canvas -->
+        <article class="panel panel-camera">
+          <div class="panel-head">
+            <div>
+              <h2>C201 东南角实景感知画面</h2>
+              <span class="panel-meta">无损去 OSD · 实时叠加 ROI 与检测框</span>
+            </div>
+            <div class="toggle-group">
+              <label class="chip-toggle"><input type="checkbox" id="chkRoi" checked /> ROI 区域</label>
+              <label class="chip-toggle"><input type="checkbox" id="chkBbox" checked /> YOLO 检测框</label>
+            </div>
+          </div>
+          <div class="camera-stage" id="cameraStage">
+            <img id="cameraImg" alt="C201 东南角实景画面" />
+            <canvas id="cameraCanvas" width="1280" height="720"></canvas>
+          </div>
+          <div class="legend-row">
+            <span><i class="dot dot-occ"></i> 1 有人</span>
+            <span><i class="dot dot-item"></i> 2 仅物品</span>
+            <span><i class="dot dot-empty"></i> 0 空座</span>
+            <span><i class="dot dot-partial"></i> PARTIAL(仅判人)</span>
+            <span><i class="dot dot-anom"></i> 异常预警</span>
+          </div>
+        </article>
+
+        <!-- 108-Seat Interactive Floorplan -->
+        <article class="panel panel-floorplan">
+          <div class="panel-head">
+            <div>
+              <h2>C200 东区 108 座实时态势平面图</h2>
+              <span class="panel-meta">点击任意座位查看当日排期（booked_slots）与状态轨迹</span>
+            </div>
+            <span class="badge-subtle">摄像头在底部朝北拍摄 ↑</span>
+          </div>
+          <div class="floorplan-wrap">
+            <div class="floorplan-grid" id="floorplanGrid"></div>
+          </div>
+          <div class="legend-row">
+            <span><i class="sw sw-free"></i> 空闲 FREE</span>
+            <span><i class="sw sw-checked"></i> 在座 CHECKED_IN</span>
+            <span><i class="sw sw-temp"></i> 合法暂离 TEMP_LEAVE</span>
+            <span><i class="sw sw-reserved"></i> 已约未签</span>
+            <span><i class="sw sw-alert"></i> 存在异常/工单</span>
+          </div>
+        </article>
+      </div>
+
+      <div class="col-right">
+        <!-- Librarian Workbench: Tickets + Ops Q&A -->
+        <article class="panel panel-librarian">
+          <div class="panel-head">
+            <div>
+              <h2>馆员预警核验与运维工作台</h2>
+              <span class="panel-meta">Human-in-the-Loop · 最终处置权 100% 归馆员</span>
+            </div>
+            <div class="mini-tabs" id="librarianTabs">
+              <button class="mini-tab active" data-ltab="tickets">核验工单 <span class="count-pill" id="ticketCountBadge">0</span></button>
+              <button class="mini-tab" data-ltab="ops">智能运维问答</button>
+            </div>
+          </div>
+
+          <!-- Sub-pane A: Tickets -->
+          <div class="subpane active" id="ltabTickets">
+            <div class="filter-bar" id="ticketFilterBar">
+              <button class="filter-chip active" data-filter="PENDING_VERIFY">待核验</button>
+              <button class="filter-chip" data-filter="IN_GRACE">宽限观察</button>
+              <button class="filter-chip" data-filter="CLOSED">已处置/消警</button>
+              <button class="filter-chip" data-filter="ALL">全部</button>
+            </div>
+            <div class="ticket-list" id="ticketList"></div>
+          </div>
+
+          <!-- Sub-pane B: Librarian Natural Language Q&A -->
+          <div class="subpane" id="ltabOps">
+            <div class="quick-prompts" data-role="librarian">
+              <button class="prompt-chip" data-q="总结现在 C200 东区的整体上座率、空闲位和待核验工单情况">当前态势与待核验汇总</button>
+              <button class="prompt-chip" data-q="今天目前为止哪些座位异常频次最高？异常类型怎么分布？">今日占座热点统计</button>
+              <button class="prompt-chip" data-q="查看 LC2-E-097 的详细状态轨迹和工单情况">查 LC2-E-097 轨迹</button>
+            </div>
+            <div class="chat-feed" id="librarianChatFeed"></div>
+            <form class="chat-form" id="librarianChatForm">
+              <input type="text" id="librarianInput" placeholder="向馆员运维助手提问（如：现在待核验工单有哪些？）" autocomplete="off" />
+              <button type="submit" class="primary-btn">发送</button>
+            </form>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- VIEW 2: Reader Natural Language Seat Finder + Simulated Info Center -->
+    <section class="view-pane pane-reader">
+      <div class="reader-grid">
+        <!-- Reader Seat Finder -->
+        <article class="panel panel-reader-chat">
+          <div class="panel-head">
+            <div>
+              <h2>读者自然语言智能找座（覆盖 C200 东区 108 座）</h2>
+              <span class="panel-meta">deepseek-chat · 只读工具白名单隔离 · 一期仅推荐不代预约</span>
+            </div>
+            <span class="whitelist-badge">🔒 只读安全模式</span>
+          </div>
+
+          <div class="quick-prompts" data-role="reader">
+            <button class="prompt-chip" data-q="帮我找一个从现在开始能连坐3小时、安静、靠窗且避开柱子的单人隔板位">安静靠窗避柱连坐3h</button>
+            <button class="prompt-chip" data-q="今天下午两点到五点，有没有不西晒、靠窗的座位？">下午2-5点靠窗不西晒</button>
+            <button class="prompt-chip" data-q="现在想找一个临近过道、视野开阔、有插座的空位，坐2小时">临过道视野开阔2h</button>
+            <button class="prompt-chip" data-q="晚上7点到10点还有能连坐3小时的靠窗单人卡座吗？">晚7-10点靠窗连坐3h</button>
+          </div>
+
+          <div class="chat-feed reader-feed" id="readerChatFeed">
+            <div class="welcome-bubble">
+              <strong>你好！我是 C200 东区智能找座助手。</strong>
+              <p>直接用自然语言告诉我你的需求（时间段、连坐时长、单人隔板/长桌、靠窗采光、避开柱子等），我将实时查询当前因果时刻（<span class="mono" id="welcomeClock">08:05</span>）全区 108 座排期并展示智能体规划步骤。</p>
+            </div>
+          </div>
+
+          <form class="chat-form" id="readerChatForm">
+            <input type="text" id="readerInput" placeholder="例：下午两点找个安静、靠窗、避开柱子、能连坐3小时的单人位..." autocomplete="off" />
+            <button type="submit" class="primary-btn">智能找座</button>
+          </form>
+        </article>
+
+        <!-- Simulated JWB Info Center Inbox -->
+        <article class="panel panel-inbox">
+          <div class="panel-head">
+            <div>
+              <h2>模拟「交我办·信息中心」单向通知</h2>
+              <span class="panel-meta">只读温和提醒 · 单次幂等不轰炸 · 宽限期回座自动消警</span>
+            </div>
+            <span class="count-pill" id="inboxCountBadge">0</span>
+          </div>
+          <div class="inbox-notice">
+            本渠道仅推送<strong>单向只读提醒</strong>（无远程“确认按钮”，杜绝远程续命漏洞）；读者在宽限期内真实回座或刷闸机暂离/签退，系统自动消警。
+          </div>
+          <div class="inbox-list" id="inboxList"></div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <!-- Mobile Bottom Navigation -->
+  <nav class="mobile-bottom-nav" id="mobileBottomNav">
+    <button class="mnav-btn active" data-mtab="reader">
+      <span class="mnav-ico">✦</span><span>智能找座</span>
+    </button>
+    <button class="mnav-btn" data-mtab="inbox">
+      <span class="mnav-ico">✉</span><span>信息中心</span>
+    </button>
+    <button class="mnav-btn" data-mtab="camera">
+      <span class="mnav-ico">◉</span><span>实景态势</span>
+    </button>
+    <button class="mnav-btn" data-mtab="librarian">
+      <span class="mnav-ico">✓</span><span>馆员工单</span>
+    </button>
+  </nav>
+
+  <!-- Seat Detail Modal -->
+  <div class="modal-backdrop hidden" id="seatModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="modalSeatTitle" class="mono">LC2-E-097</h3>
+          <p id="modalSeatSub" class="panel-meta"></p>
+        </div>
+        <button class="icon-btn" id="btnCloseModal">✕</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
