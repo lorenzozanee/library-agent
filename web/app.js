@@ -375,9 +375,10 @@
       const coreNote = typeof acc.core_accuracy === "number"
         ? `核心区 ${(acc.core_accuracy * 100).toFixed(1)}%`
         : `F1 ${(acc.macro_f1 * 100).toFixed(1)}%`;
-      const frameNote = fAcc
-        ? ` · 本帧 ${fAcc.matched}/${fAcc.total}(${(fAcc.accuracy * 100).toFixed(0)}%)`
-        : "";
+      const frameNote =
+        fAcc && typeof fAcc.accuracy === "number" && Number(fAcc.total) > 0
+          ? ` · 本帧 ${fAcc.matched}/${fAcc.total}(${(fAcc.accuracy * 100).toFixed(0)}%)`
+          : "";
       $("kpiVisionBreak").textContent =
         `监控 ${sum.monitored_seats}座 · ${coreNote}${frameNote}`;
     } else {

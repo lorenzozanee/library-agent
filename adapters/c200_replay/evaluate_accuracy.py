@@ -15,6 +15,54 @@ def _compute_f1(tp: int, fp: int, fn: int) -> float:
     return round((2 * tp / denom), 4) if denom > 0 else 0.0
 
 
+def _sanitize_seat_gt(
+    raw_seats: dict[str, Any],
+    roi_seats: dict[str, Any],
+) -> dict[str, int]:
+    """Filter seat GT to monitored roi_seats and sanitize PARTIAL seats (never 2 on person_only)."""
+    cleaned: dict[str, int] = {}
+    for sid, val in raw_seats.items():
+        if sid not in roi_seats:
+            continue
+        iv = int(val)
+        if roi_seats[sid]["person_only"] and iv == 2:
+            iv = 0
+        cleaned[sid] = iv
+    return cleaned
+
+
+def _build_per_frame_entry(
+    fidx_str: str,
+    gt_seats: dict[str, int],
+    pred_seats: dict[str, Any],
+    roi_seats: dict[str, Any],
+    ts_by_idx: dict[str, Any],
+    gt_source: str,
+) -> dict[str, Any]:
+    f_tot = 0
+    f_ok = 0
+    mismatches: list[dict[str, Any]] = []
+    for sid, gt_val in gt_seats.items():
+        if sid not in roi_seats or sid not in pred_seats:
+            continue
+        pred_val = int(pred_seats[sid]["vision_state"])
+        f_tot += 1
+        if pred_val == gt_val:
+            f_ok += 1
+        else:
+            mismatches.append({"seat_id": sid, "gt": gt_val, "pred": pred_val})
+    return {
+        "frame_index": int(fidx_str),
+        "timestamp": ts_by_idx.get(fidx_str),
+        "matched": f_ok,
+        "total": f_tot,
+        "accuracy": round(f_ok / max(1, f_tot), 4),
+        "mismatch_count": len(mismatches),
+        "mismatches_preview": mismatches[:10],
+        "gt_source": gt_source,
+    }
+
+
 def evaluate_models_against_ground_truth(
     cleaned_dir: Path,
     require_pro_audited: bool = True,
@@ -25,25 +73,29 @@ def evaluate_models_against_ground_truth(
     # Prefer full 175-frame audited seat_gt when all manifest frames are present (and pro_audited);
     # otherwise fall back cleanly to the 15-frame benchmark batches.
     merged_gt: dict[str, dict[str, int]] = {}
+    used_full_seat_gt = False
     labeled_dir = cleaned_dir.parent / "pic_clean_labeled"
     full_gt_dir = labeled_dir / "seat_gt"
     manifest = json.loads((cleaned_dir / "c200_frames_manifest.json").read_text(encoding="utf-8"))
     expected_indices = [int(f["frame_index"]) for f in manifest["frames"]]
 
     full_records: list[dict[str, Any]] = []
+    all_seat_gt_records: dict[str, dict[str, Any]] = {}
     if full_gt_dir.exists() and expected_indices:
         all_present = True
         for idx in expected_indices:
             fp = full_gt_dir / f"frame_{idx:03d}.json"
             if not fp.exists():
                 all_present = False
-                break
+                continue
             rec = json.loads(fp.read_text(encoding="utf-8"))
+            all_seat_gt_records[str(idx)] = rec
             if require_pro_audited and rec.get("pro_audited") is not True:
                 all_present = False
-                break
+                continue
             full_records.append(rec)
         if all_present and len(full_records) == len(expected_indices):
+            used_full_seat_gt = True
             for rec in full_records:
                 key = str(int(rec["frame_index"]))
                 merged_gt[key] = {sid: int(val) for sid, val in rec["seat_states"].items()}
@@ -87,12 +139,24 @@ def evaluate_models_against_ground_truth(
     ts_by_idx = {str(f["frame_index"]): f["timestamp"] for f in manifest["frames"]}
 
     # Filter to monitored roi_seats and sanitize PARTIAL seats in GT (never allow 2 on person_only)
-    for fidx, smap in merged_gt.items():
-        for sid in list(smap.keys()):
-            if sid not in roi_seats:
-                del smap[sid]
-            elif roi_seats[sid]["person_only"] and smap[sid] == 2:
-                smap[sid] = 0
+    for fidx in list(merged_gt.keys()):
+        merged_gt[fidx] = _sanitize_seat_gt(merged_gt[fidx], roi_seats)
+
+    # Supplement per-frame accuracy for manifest frames outside the benchmark split
+    # using per-frame seat_gt annotations (without altering benchmark aggregate KPIs).
+    supplemental_frame_gt: dict[str, tuple[dict[str, int], str]] = {}
+    for idx in expected_indices:
+        key = str(idx)
+        if key in merged_gt:
+            continue
+        rec = all_seat_gt_records.get(key)
+        if not rec or not isinstance(rec.get("seat_states"), dict):
+            continue
+        sanitized = _sanitize_seat_gt(rec["seat_states"], roi_seats)
+        if not sanitized:
+            continue
+        src_tag = "seat_gt_pro" if rec.get("pro_audited") is True else "seat_gt_draft"
+        supplemental_frame_gt[key] = (sanitized, src_tag)
 
     gt_payload = {
         "benchmark_frames": sorted(int(k) for k in merged_gt.keys()),
@@ -192,7 +256,23 @@ def evaluate_models_against_ground_truth(
                 "accuracy": round(f_ok / max(1, f_tot), 4),
                 "mismatch_count": len(mismatches),
                 "mismatches_preview": mismatches[:10],
+                "gt_source": "seat_gt_pro" if used_full_seat_gt else "benchmark",
             }
+
+        for fidx_str, (sup_gt_seats, sup_src) in supplemental_frame_gt.items():
+            pred_seats = pred_by_idx.get(fidx_str)
+            if not pred_seats:
+                continue
+            per_frame[fidx_str] = _build_per_frame_entry(
+                fidx_str,
+                sup_gt_seats,
+                pred_seats,
+                roi_seats,
+                ts_by_idx,
+                sup_src,
+            )
+
+        per_frame = {k: per_frame[k] for k in sorted(per_frame.keys(), key=int)}
 
         # Per-class precision/recall/F1 for classes 0, 1, 2
         class_metrics: dict[str, Any] = {}
@@ -251,10 +331,12 @@ def evaluate_models_against_ground_truth(
             "per_frame": per_frame,
         }
 
+    per_frame_coverage = max((len(v.get("per_frame") or {}) for v in models_report.values()), default=0)
     out = {
         "image_source": image_source,
         "benchmark_frames": gt_payload["benchmark_frames"],
         "total_labeled_frames": gt_payload["total_labeled_frames"],
+        "per_frame_coverage": per_frame_coverage,
         "total_seat_frame_samples": gt_payload["total_seat_frame_samples"],
         "models": models_report,
     }

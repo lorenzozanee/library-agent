@@ -757,10 +757,15 @@ class LibraryReplayEngine:
         pending_verify_count = sum(1 for t in self._sm.tickets if t.status == TicketStatus.PENDING_VERIFY)
         in_grace_count = sum(1 for t in self._sm.tickets if t.status == TicketStatus.IN_GRACE)
 
-        model_acc = (self._accuracy_report.get("models") or {}).get(self._active_model)
+        model_acc_raw = (self._accuracy_report.get("models") or {}).get(self._active_model)
         frame_acc = None
-        if model_acc and str(frame["frame_index"]) in (model_acc.get("per_frame") or {}):
-            frame_acc = model_acc["per_frame"][str(frame["frame_index"])]
+        if model_acc_raw and str(frame["frame_index"]) in (model_acc_raw.get("per_frame") or {}):
+            frame_acc = model_acc_raw["per_frame"][str(frame["frame_index"])]
+        model_acc = (
+            {k: v for k, v in model_acc_raw.items() if k != "per_frame"}
+            if isinstance(model_acc_raw, dict)
+            else model_acc_raw
+        )
 
         total_seats = len(self._seat_ids)
         booked_seats = (

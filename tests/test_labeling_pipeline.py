@@ -316,6 +316,68 @@ class TestLabelingPipelineGuards(unittest.TestCase):
             self.assertEqual(rep["models"]["yolo11x_ft"]["val_samples"], 2)
             self.assertEqual(rep["models"]["yolo11x_ft"]["val_accuracy"], 1.0)
 
+    def test_supplemental_per_frame_accuracy_covers_non_benchmark_frames(self) -> None:
+        """When seat_gt has unaudited frames, aggregate metrics stay on benchmark GT while per_frame covers all frames."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_mini_repo(root)
+            img = np.full((720, 1280, 3), 240, dtype=np.uint8)
+            f2_rel = "data/pic_clean/2026-10-29_08-10-43_002.jpg"
+            cv2.imwrite(str(root / f2_rel), img)
+
+            manifest = json.loads((root / "data/cleaned/c200_frames_manifest.json").read_text(encoding="utf-8"))
+            manifest["frames"].append({"frame_index": 2, "timestamp": "2026-10-29T08:10:43", "clean_file": f2_rel})
+            (root / "data/cleaned/c200_frames_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            vis = json.loads((root / "data/cleaned/c200_vision_yolo11x.json").read_text(encoding="utf-8"))
+            vis["frames"].append(
+                {
+                    "frame_index": 2,
+                    "timestamp": "2026-10-29T08:10:43",
+                    "clean_file": f2_rel,
+                    "detections": [],
+                    "seat_states": {
+                        "LC2-E-013": {"vision_state": 0, "confidence": 1.0},
+                        "LC2-E-108": {"vision_state": 0, "confidence": 1.0},
+                    },
+                }
+            )
+            (root / "data/cleaned/c200_vision_yolo11x.json").write_text(json.dumps(vis), encoding="utf-8")
+
+            # Benchmark batch only labels Frame 1 (100% accuracy: 2/2)
+            (root / "data/cleaned/gt_batch_01.json").write_text(
+                json.dumps({"1": {"LC2-E-013": 0, "LC2-E-108": 1}}),
+                encoding="utf-8",
+            )
+            # seat_gt has Frame 1 (pro_audited) + Frame 2 (unaudited draft, 1/2 matched; LC2-E-013=2 sanitized to 0)
+            seat_gt_dir = root / "data/pic_clean_labeled/seat_gt"
+            seat_gt_dir.mkdir(parents=True)
+            (seat_gt_dir / "frame_001.json").write_text(
+                json.dumps({"frame_index": 1, "pro_audited": True, "seat_states": {"LC2-E-013": 0, "LC2-E-108": 1}}),
+                encoding="utf-8",
+            )
+            (seat_gt_dir / "frame_002.json").write_text(
+                json.dumps({"frame_index": 2, "seat_states": {"LC2-E-013": 2, "LC2-E-108": 1}}),
+                encoding="utf-8",
+            )
+
+            rep = evaluate_models_against_ground_truth(root / "data/cleaned", require_pro_audited=True)
+            self.assertEqual(rep["total_labeled_frames"], 1)
+            self.assertEqual(rep["per_frame_coverage"], 2)
+            m = rep["models"]["yolo11x"]
+            # Aggregate KPI strictly follows benchmark Frame 1 (2/2 = 1.0)
+            self.assertEqual(m["total_samples"], 2)
+            self.assertEqual(m["accuracy"], 1.0)
+            # per_frame covers BOTH Frame 1 (benchmark) and Frame 2 (supplemental seat_gt_draft)
+            self.assertEqual(list(m["per_frame"].keys()), ["1", "2"])
+            self.assertEqual(m["per_frame"]["1"]["gt_source"], "benchmark")
+            self.assertEqual(m["per_frame"]["1"]["matched"], 2)
+            self.assertEqual(m["per_frame"]["2"]["gt_source"], "seat_gt_draft")
+            self.assertEqual(m["per_frame"]["2"]["total"], 2)
+            # LC2-E-013 GT=2 sanitized to 0 (matches pred=0), LC2-E-108 GT=1 != pred=0 -> 1/2
+            self.assertEqual(m["per_frame"]["2"]["matched"], 1)
+            self.assertEqual(m["per_frame"]["2"]["accuracy"], 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

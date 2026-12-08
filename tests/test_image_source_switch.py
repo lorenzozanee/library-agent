@@ -217,8 +217,21 @@ class TestDualImageSourceSwitch(unittest.TestCase):
             r_ev_bare = client.get("/api/evidence/1/LC2-E-097.jpg")
             self.assertEqual(r_ev_bare.status_code, 200)
             self.assertEqual(r_ev_bare.headers.get("cache-control"), "no-store")
+
+            # Every frame (including non-benchmark frames like #2 and #79) exposes current_frame_accuracy
+            # while vision_accuracy omits bulky per_frame map from state payloads.
+            self.assertNotIn("per_frame", snap.get("vision_accuracy") or {})
+            for pos in (0, 1, 78):
+                step_snap = client.post("/api/replay/jump", json={"pos": pos}).json()
+                self.assertNotIn("per_frame", step_snap.get("vision_accuracy") or {})
+                facc = step_snap.get("current_frame_accuracy")
+                self.assertIsNotNone(facc, f"Missing current_frame_accuracy at pos={pos}")
+                self.assertEqual(facc["total"], step_snap["summary"]["monitored_seats"])
+                self.assertGreaterEqual(facc["matched"], 0)
+                self.assertLessEqual(facc["matched"], facc["total"])
         finally:
             client.post("/api/replay/image-source", json={"image_source": orig_src})
+            client.post("/api/replay/jump", json={"pos": 0})
 
 
 if __name__ == "__main__":
