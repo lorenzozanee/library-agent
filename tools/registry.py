@@ -432,6 +432,7 @@ class ToolRegistry:
             "as_of": snap["timestamp"],
             "zone": f"{req.building}{req.floor} C200-东区（E）",
             "active_vision_model": snap["active_model"],
+            "rule_thresholds": snap["rule_thresholds"],
             "summary": summary,
         }
         if req.metric == "pending_tickets":

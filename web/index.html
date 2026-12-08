@@ -161,6 +161,51 @@
 
           <!-- Sub-pane A: Tickets -->
           <div class="subpane active" id="ltabTickets">
+            <div class="threshold-box" id="thresholdBox">
+              <div class="threshold-summary">
+                <div class="threshold-summary-main">
+                  <span class="threshold-label">预警阈值</span>
+                  <span class="threshold-pills mono" id="thresholdSummaryText">人占座 10m · 物品占座 15m · 未用/久离 45m</span>
+                  <span class="threshold-custom-tag hidden" id="thresholdCustomTag">已自定义</span>
+                </div>
+                <button type="button" class="threshold-toggle-btn" id="btnToggleThresholds" aria-expanded="false" aria-controls="thresholdForm">自定义 ▾</button>
+              </div>
+              <form class="threshold-form hidden" id="thresholdForm" novalidate>
+                <div class="threshold-grid">
+                  <label class="th-field" for="inputT1Min">
+                    <span class="th-field-title">人占座</span>
+                    <span class="th-field-sub">无约坐人 · 默认10分</span>
+                    <div class="th-input-wrap">
+                      <input type="number" id="inputT1Min" min="5" max="120" step="1" value="10" inputmode="numeric" />
+                      <span>分钟</span>
+                    </div>
+                  </label>
+                  <label class="th-field" for="inputT2Min">
+                    <span class="th-field-title">物品占座</span>
+                    <span class="th-field-sub">无约留物 · 默认15分</span>
+                    <div class="th-input-wrap">
+                      <input type="number" id="inputT2Min" min="5" max="120" step="1" value="15" inputmode="numeric" />
+                      <span>分钟</span>
+                    </div>
+                  </label>
+                  <label class="th-field" for="inputAbsenceMin">
+                    <span class="th-field-title">未用 / 长时间离座</span>
+                    <span class="th-field-sub">两项同值 · 默认45分</span>
+                    <div class="th-input-wrap">
+                      <input type="number" id="inputAbsenceMin" min="5" max="240" step="1" value="45" inputmode="numeric" />
+                      <span>分钟</span>
+                    </div>
+                  </label>
+                </div>
+                <div class="threshold-actions">
+                  <span class="threshold-feedback" id="thresholdFeedback" aria-live="polite">范围：占座 5~120 分，未用/离座 5~240 分</span>
+                  <div class="threshold-btn-group">
+                    <button type="button" class="act-btn" id="btnResetThresholds">恢复默认</button>
+                    <button type="submit" class="primary-btn compact" id="btnApplyThresholds">应用并重算</button>
+                  </div>
+                </div>
+              </form>
+            </div>
             <div class="filter-bar" id="ticketFilterBar">
               <button class="filter-chip active" data-filter="PENDING_VERIFY">待核验</button>
               <button class="filter-chip" data-filter="IN_GRACE">宽限观察</button>

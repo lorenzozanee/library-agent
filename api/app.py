@@ -13,7 +13,12 @@ from pydantic import BaseModel, Field
 
 from adapters.weather_cache import WeatherSunlightCache
 from agent.orchestrator import SeatAgentOrchestrator
-from core.replay_engine import LibraryReplayEngine
+from core.replay_engine import (
+    ABSENCE_MIN_BOUNDS,
+    LibraryReplayEngine,
+    T1_MIN_BOUNDS,
+    T2_MIN_BOUNDS,
+)
 from tools.registry import AgentRole, ToolRegistry
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -69,9 +74,25 @@ class ModelSwitchRequest(BaseModel):
     model: Literal["yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo11s_ft", "yolo11x_ft"]
 
 
+class RuleThresholdsRequest(BaseModel):
+    t1_min: int = Field(
+        ..., ge=T1_MIN_BOUNDS[0], le=T1_MIN_BOUNDS[1], description="人占座（无约坐人）阈值（分钟）"
+    )
+    t2_min: int = Field(
+        ..., ge=T2_MIN_BOUNDS[0], le=T2_MIN_BOUNDS[1], description="物品占座（无约留物）阈值（分钟）"
+    )
+    absence_min: int = Field(
+        ...,
+        ge=ABSENCE_MIN_BOUNDS[0],
+        le=ABSENCE_MIN_BOUNDS[1],
+        description="预约未使用与长时间离座统一阈值（分钟，同步设置 T3=T4）",
+    )
+
+
 class TicketReviewRequest(BaseModel):
     decision: Literal["CONFIRMED", "IGNORED", "FALSE_POSITIVE"]
     note: str = ""
+    episode_id: str | None = None
 
 
 class ChatMessage(BaseModel):
@@ -104,6 +125,8 @@ def get_meta() -> dict[str, Any]:
             "total_frames": _engine.total_frames,
             "available_models": _engine.available_models,
             "roi_config": _engine.roi_config,
+            "rule_thresholds": _engine.serialize_rule_thresholds(_engine.rule_config),
+            "default_rule_thresholds": _engine.serialize_rule_thresholds(_engine.default_rule_config),
             "highlights": HIGHLIGHTS,
             "frames_index": [
                 {"pos": idx, "frame_index": f["frame_index"], "timestamp": f["timestamp"]}
@@ -135,6 +158,19 @@ def switch_vision_model(req: ModelSwitchRequest) -> dict[str, Any]:
     with _lock:
         try:
             return _engine.switch_model(req.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/replay/rules")
+def update_replay_rules(req: RuleThresholdsRequest) -> dict[str, Any]:
+    with _lock:
+        try:
+            return _engine.update_rule_thresholds(
+                t1_min=req.t1_min,
+                t2_min=req.t2_min,
+                absence_min=req.absence_min,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -179,12 +215,18 @@ def get_seat_detail(seat_id: str, window_min: int = Query(default=180, ge=10, le
 def review_ticket(ticket_id: str, req: TicketReviewRequest) -> dict[str, Any]:
     with _lock:
         try:
-            tk = _engine.review_ticket(ticket_id, req.decision, req.note)
+            tk = _engine.review_ticket(
+                ticket_id,
+                req.decision,
+                req.note,
+                expected_episode_id=req.episode_id,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
-            status_code = 409 if "already closed" in str(exc) else 400
-            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+            msg = str(exc)
+            status_code = 409 if ("already closed" in msg or "episode mismatch" in msg) else 400
+            raise HTTPException(status_code=status_code, detail=msg) from exc
         return {"ticket": tk.to_dict(), "snapshot": _engine.get_snapshot()}
 
 

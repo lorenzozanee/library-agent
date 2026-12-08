@@ -605,6 +605,130 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         hist = engine.get_seat_history("LC2-E-095", window_min=120)
         self.assertTrue(any(h.get("user_hash") == "U_b588761fc3" and h.get("reservation_token") for h in hist))
 
+    @unittest.skipUnless(
+        (REPO_ROOT / "data/cleaned/c200_vision_yolo11x.json").exists(),
+        "Real C200 cleaned vision files not present",
+    )
+    def test_update_rule_thresholds_replays_causally_and_preserves_invariants(self) -> None:
+        engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
+        snap_def = engine.jump_to(174)
+        self.assertEqual(snap_def["rule_thresholds"]["t1_min"], 10)
+        self.assertEqual(snap_def["rule_thresholds"]["t2_min"], 15)
+        self.assertEqual(snap_def["rule_thresholds"]["t3_min"], 45)
+        self.assertEqual(snap_def["rule_thresholds"]["t4_min"], 45)
+        self.assertEqual(snap_def["rule_thresholds"]["absence_min"], 45)
+        def_ep_ids = [t["episode_id"] for t in snap_def["tickets"]]
+
+        # Review an open ticket under default thresholds if any exists
+        open_def = [t for t in snap_def["tickets"] if t["status"] in ("PENDING_VERIFY", "IN_GRACE")]
+        reviewed_ep = None
+        if open_def:
+            reviewed_ep = open_def[0]["episode_id"]
+            engine.review_ticket(open_def[0]["ticket_id"], "CONFIRMED", "默认阈值下核验")
+
+        # Tighten thresholds: t1=5, t2=10, absence=20 (T3=T4=20)
+        snap_tight = engine.update_rule_thresholds(t1_min=5, t2_min=10, absence_min=20)
+        self.assertEqual(snap_tight["pos"], 174)
+        self.assertEqual(snap_tight["rule_thresholds"]["t1_min"], 5)
+        self.assertEqual(snap_tight["rule_thresholds"]["t2_min"], 10)
+        self.assertEqual(snap_tight["rule_thresholds"]["t3_min"], 20)
+        self.assertEqual(snap_tight["rule_thresholds"]["t4_min"], 20)
+        self.assertEqual(snap_tight["rule_thresholds"]["absence_min"], 20)
+        self.assertGreater(len(snap_tight["tickets"]), len(snap_def["tickets"]))
+
+        # Review made under default thresholds must NOT leak into tight thresholds
+        if reviewed_ep is not None:
+            for tk in snap_tight["tickets"]:
+                if tk["episode_id"] == reviewed_ep:
+                    self.assertNotEqual(tk["status"], "CONFIRMED")
+
+        # Verify zero-orphan invariant AND count low-priority Anomaly 1 seat-frames under tight t1=5
+        tight_a1_frames = 0
+        for pos in range(engine.total_frames):
+            s = engine.jump_to(pos)
+            tight_a1_frames += sum(1 for x in s["seats"] if x["anomaly_code"] == 1)
+            seat_by_id = {x["seat_id"]: x for x in s["seats"]}
+            open_by_seat: dict[str, list[dict]] = {}
+            for tk in s["tickets"]:
+                if tk["status"] in ("IN_GRACE", "PENDING_VERIFY", "PENDING_REMINDER"):
+                    open_by_seat.setdefault(tk["seat_id"], []).append(tk)
+            for sid, tks in open_by_seat.items():
+                self.assertEqual(len(tks), 1)
+                self.assertEqual(seat_by_id[sid]["active_ticket_id"], tks[0]["ticket_id"])
+                self.assertEqual(seat_by_id[sid]["anomaly_code"], tks[0]["anomaly_code"])
+
+        # Loosen thresholds: t1=30, t2=40, absence=90 -> fewer tickets AND fewer Anomaly 1 seat-frames
+        snap_loose = engine.update_rule_thresholds(t1_min=30, t2_min=40, absence_min=90)
+        self.assertEqual(snap_loose["rule_thresholds"]["t3_min"], 90)
+        self.assertEqual(snap_loose["rule_thresholds"]["t4_min"], 90)
+        self.assertLess(len(snap_loose["tickets"]), len(snap_tight["tickets"]))
+        loose_a1_frames = sum(
+            sum(1 for x in engine.jump_to(pos)["seats"] if x["anomaly_code"] == 1)
+            for pos in range(engine.total_frames)
+        )
+        self.assertLess(loose_a1_frames, tight_a1_frames)
+
+        # Restore defaults -> exact episode set restored (and default review preserved)
+        snap_restored = engine.update_rule_thresholds(t1_min=10, t2_min=15, absence_min=45)
+        self.assertEqual([t["episode_id"] for t in snap_restored["tickets"]], def_ep_ids)
+        if reviewed_ep is not None:
+            matched = [t for t in snap_restored["tickets"] if t["episode_id"] == reviewed_ep]
+            self.assertEqual(matched[0]["status"], "CONFIRMED")
+
+        # Invalid ranges / bools rejected
+        for bad_kwargs in (
+            {"t1_min": 4, "t2_min": 15, "absence_min": 45},
+            {"t1_min": 10, "t2_min": 121, "absence_min": 45},
+            {"t1_min": 10, "t2_min": 15, "absence_min": 241},
+            {"t1_min": True, "t2_min": 15, "absence_min": 45},
+        ):
+            with self.assertRaises(ValueError):
+                engine.update_rule_thresholds(**bad_kwargs)
+
+    def test_custom_thresholds_exact_synthetic_boundaries_for_t1_t2_and_t3_t4(self) -> None:
+        """Deterministic synthetic check that custom t1_min, t2_min, and unified t3=t4 trigger at exact minutes."""
+        from dataclasses import replace
+
+        cfg = replace(RuleConfig.production_1min(), t1_min=7, t2_min=12, t3_min=25, t4_min=25, debounce_window_frames=1)
+        db = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+        t0 = datetime(2026, 10, 29, 10, 0, 0)
+
+        # 1) t1_min = 7: FREE + OCCUPIED -> normal at +6m, UNRESERVED_PERSON at +7m
+        for m, fidx, exp in ((0, 1, AnomalyCode.NORMAL), (6, 2, AnomalyCode.NORMAL), (7, 3, AnomalyCode.UNRESERVED_PERSON)):
+            tm = t0 + timedelta(minutes=m)
+            v = db.update(VisionSample("S_T1", tm, VisionState.OCCUPIED, 0.9), VisionCoverage.FULL)
+            st = sm.step_seat(
+                seat_id="S_T1", at=tm, frame_index=fidx, coverage=VisionCoverage.FULL,
+                booking=BookingSnapshot("S_T1", tm, BookingStatus.FREE), vision=v,
+            )
+            self.assertEqual(st.anomaly_code, exp)
+
+        # 2) t2_min = 12: FREE + ITEMS_ONLY -> normal at +11m, UNRESERVED_ITEMS at +12m
+        for m, fidx, exp in ((0, 1, AnomalyCode.NORMAL), (11, 2, AnomalyCode.NORMAL), (12, 3, AnomalyCode.UNRESERVED_ITEMS)):
+            tm = t0 + timedelta(minutes=m)
+            v = db.update(VisionSample("S_T2", tm, VisionState.ITEMS_ONLY, 0.9), VisionCoverage.FULL)
+            st = sm.step_seat(
+                seat_id="S_T2", at=tm, frame_index=fidx, coverage=VisionCoverage.FULL,
+                booking=BookingSnapshot("S_T2", tm, BookingStatus.FREE), vision=v,
+            )
+            self.assertEqual(st.anomaly_code, exp)
+
+        # 3) Unified t3=t4=25: both EMPTY (Anomaly 3) and ITEMS_ONLY (Anomaly 4) trigger at exact +25m
+        for sid, vstate, exp_code in (
+            ("S_T3", VisionState.EMPTY, AnomalyCode.CHECKED_IN_EMPTY),
+            ("S_T4", VisionState.ITEMS_ONLY, AnomalyCode.CHECKED_IN_LONG_LEAVE),
+        ):
+            for m, fidx, exp in ((0, 1, AnomalyCode.NORMAL), (24, 2, AnomalyCode.NORMAL), (25, 3, exp_code)):
+                tm = t0 + timedelta(minutes=m)
+                v = db.update(VisionSample(sid, tm, vstate, 0.9), VisionCoverage.FULL)
+                st = sm.step_seat(
+                    seat_id=sid, at=tm, frame_index=fidx, coverage=VisionCoverage.FULL,
+                    booking=BookingSnapshot(sid, tm, BookingStatus.CHECKED_IN, t0, f"R_{sid}", f"U_{sid}"),
+                    vision=v,
+                )
+                self.assertEqual(st.anomaly_code, exp)
+
 
 if __name__ == "__main__":
     unittest.main()

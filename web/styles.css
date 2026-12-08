@@ -869,6 +869,186 @@ html, body {
   flex-wrap: wrap;
 }
 
+/* Custom Rule Threshold Controls */
+.threshold-box {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+}
+
+.threshold-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.threshold-summary-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.threshold-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.threshold-pills {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.threshold-custom-tag {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--sjtu);
+  background: var(--sjtu-soft);
+  border: 1px solid #f5c2cc;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.threshold-custom-tag.hidden,
+.threshold-form.hidden {
+  display: none;
+}
+
+.threshold-toggle-btn {
+  border: 1px solid var(--border-strong);
+  background: #fff;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: all 0.14s ease;
+}
+
+.threshold-toggle-btn:hover {
+  border-color: var(--sjtu);
+  color: var(--sjtu);
+  background: var(--sjtu-soft);
+}
+
+.threshold-form {
+  margin-top: 9px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.threshold-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.th-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.th-field-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.th-field-sub {
+  font-size: 10.5px;
+  color: var(--ink-subtle);
+}
+
+.th-input-wrap {
+  display: flex;
+  align-items: center;
+  background: #fff;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  padding: 0 7px;
+  height: 30px;
+  gap: 4px;
+  margin-top: auto;
+}
+
+.th-input-wrap:focus-within {
+  border-color: var(--sjtu);
+  box-shadow: 0 0 0 2.5px rgba(158, 27, 50, 0.12);
+}
+
+.th-input-wrap input {
+  width: 100%;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.th-input-wrap span {
+  font-size: 11px;
+  color: var(--ink-subtle);
+  white-space: nowrap;
+}
+
+.threshold-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.threshold-feedback {
+  font-size: 11px;
+  color: var(--ink-subtle);
+  min-width: 0;
+  flex: 1 1 140px;
+}
+
+.threshold-feedback.is-error {
+  color: var(--rose);
+  font-weight: 600;
+}
+
+.threshold-feedback.is-ok {
+  color: var(--emerald);
+  font-weight: 600;
+}
+
+.threshold-btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.threshold-btn-group button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
 .filter-chip {
   border: 1px solid var(--border);
   background: var(--surface-alt);
@@ -1398,6 +1578,10 @@ html, body {
 
 @media (max-width: 640px) {
   .detail-kv {
+    grid-template-columns: 1fr;
+  }
+
+  .threshold-grid {
     grid-template-columns: 1fr;
   }
 }

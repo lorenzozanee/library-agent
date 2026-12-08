@@ -214,6 +214,69 @@ class TestToolsAndAgent(unittest.TestCase):
         self.assertEqual(self.weather.query(target_time="25:00", fallback_now=fb)["target_hour"], 9)
         self.assertEqual(self.weather.query(target_time="invalid", fallback_now=fb)["target_hour"], 9)
 
+    def test_api_replay_rules_endpoint_and_analytics_sync(self) -> None:
+        from fastapi.testclient import TestClient
+        import api.app as api_app
+
+        client = TestClient(api_app.app)
+        meta = client.get("/api/meta")
+        self.assertEqual(meta.status_code, 200)
+        meta_json = meta.json()
+        self.assertEqual(meta_json["default_rule_thresholds"]["t1_min"], 10)
+        self.assertEqual(meta_json["default_rule_thresholds"]["t2_min"], 15)
+        self.assertEqual(meta_json["default_rule_thresholds"]["absence_min"], 45)
+
+        try:
+            # Jump to afternoon peak (pos=79, 14:45) so threshold changes measurably affect live tickets/reminders
+            r_jump = client.post("/api/replay/jump", json={"pos": 79})
+            self.assertEqual(r_jump.status_code, 200)
+            snap_def_peak = r_jump.json()
+            def_reminders = snap_def_peak["summary"]["total_reminders_sent"]
+
+            r_ok = client.post(
+                "/api/replay/rules",
+                json={"t1_min": 5, "t2_min": 10, "absence_min": 20},
+            )
+            self.assertEqual(r_ok.status_code, 200)
+            snap = r_ok.json()
+            self.assertEqual(snap["pos"], 79)
+            self.assertEqual(snap["rule_thresholds"]["t1_min"], 5)
+            self.assertEqual(snap["rule_thresholds"]["t2_min"], 10)
+            self.assertEqual(snap["rule_thresholds"]["t3_min"], 20)
+            self.assertEqual(snap["rule_thresholds"]["t4_min"], 20)
+            self.assertEqual(snap["rule_thresholds"]["absence_min"], 20)
+            self.assertGreater(snap["summary"]["total_reminders_sent"], def_reminders)
+
+            an = api_app._registry.execute("librarian", "query_zone_analytics", {"metric": "overview"})
+            self.assertEqual(an["rule_thresholds"]["absence_min"], 20)
+
+            # Stale episode_id on review must return 409 Conflict (blocks cross-threshold mis-review)
+            open_tks = [t for t in snap["tickets"] if t["status"] in ("PENDING_VERIFY", "IN_GRACE")]
+            self.assertTrue(open_tks)
+            r_stale = client.post(
+                f"/api/tickets/{open_tks[0]['ticket_id']}/review",
+                json={"decision": "CONFIRMED", "note": "stale", "episode_id": "EP-STALE-MISMATCH"},
+            )
+            self.assertEqual(r_stale.status_code, 409)
+
+            r_bad_low = client.post(
+                "/api/replay/rules",
+                json={"t1_min": 1, "t2_min": 15, "absence_min": 45},
+            )
+            self.assertEqual(r_bad_low.status_code, 422)
+
+            r_bad_high = client.post(
+                "/api/replay/rules",
+                json={"t1_min": 10, "t2_min": 15, "absence_min": 300},
+            )
+            self.assertEqual(r_bad_high.status_code, 422)
+        finally:
+            r_restore = client.post(
+                "/api/replay/rules",
+                json={"t1_min": 10, "t2_min": 15, "absence_min": 45},
+            )
+            self.assertEqual(r_restore.status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

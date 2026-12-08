@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -22,6 +22,11 @@ from core.models import (
     VisionState,
 )
 from core.state_machine import AnomalyStateMachine
+
+# Shared threshold bounds (minutes) imported by API schema validation
+T1_MIN_BOUNDS = (5, 120)
+T2_MIN_BOUNDS = (5, 120)
+ABSENCE_MIN_BOUNDS = (5, 240)
 
 
 @dataclass
@@ -63,6 +68,7 @@ class LibraryReplayEngine:
         self._roi_config = roi_config
         self._roi_seats = roi_config["seats"]
         self._vision_models = vision_models
+        self._default_rule_config = rule_config
         self._rule_config = rule_config
         self._accuracy_report = accuracy_report or {}
 
@@ -72,8 +78,10 @@ class LibraryReplayEngine:
 
         self._current_pos = -1  # 0-based index into frames list
         self._seat_history: dict[str, list[FrameHistoryEntry]] = {sid: [] for sid in self._seat_ids}
-        # Persist human librarian reviews causally by (model, episode_id) -> (decision, note, frame_index, reviewed_at)
-        self._saved_reviews: dict[tuple[str, str], tuple[str, str, int, datetime]] = {}
+        # Persist human librarian reviews causally by (model, threshold_sig, episode_id) -> (decision, note, frame_index, reviewed_at)
+        self._saved_reviews: dict[
+            tuple[str, tuple[int, int, int, int], str], tuple[str, str, int, datetime]
+        ] = {}
 
         # Bootstrap at frame 0 (first frame of the day)
         self.jump_to(0)
@@ -154,6 +162,26 @@ class LibraryReplayEngine:
         return self._rule_config
 
     @property
+    def default_rule_config(self) -> RuleConfig:
+        return self._default_rule_config
+
+    @staticmethod
+    def serialize_rule_thresholds(cfg: RuleConfig) -> dict[str, int]:
+        return {
+            "t1_min": cfg.t1_min,
+            "t2_min": cfg.t2_min,
+            "t3_min": cfg.t3_min,
+            "t4_min": cfg.t4_min,
+            "absence_min": cfg.t3_min,
+            "grace_period_min": cfg.grace_period_min,
+            "sample_interval_min": cfg.sample_interval_min,
+        }
+
+    def _rule_threshold_sig(self) -> tuple[int, int, int, int]:
+        c = self._rule_config
+        return (c.t1_min, c.t2_min, c.t3_min, c.t4_min)
+
+    @property
     def state_machine(self) -> AnomalyStateMachine:
         return self._sm
 
@@ -209,14 +237,16 @@ class LibraryReplayEngine:
         self._current_pos = pos
 
         # Re-apply saved human reviews causally only once replay reaches reviewed_frame_index
-        for tk in self._sm.tickets:
-            saved = self._saved_reviews.get((self._active_model, tk.episode_id))
-            if (
-                saved
-                and frame_index >= saved[2]
-                and tk.status in (TicketStatus.PENDING_VERIFY, TicketStatus.IN_GRACE)
-            ):
-                self._sm.review_ticket(tk.ticket_id, saved[0], saved[1], reviewed_at=saved[3])
+        if self._saved_reviews:
+            rule_sig = self._rule_threshold_sig()
+            for tk in self._sm.tickets:
+                saved = self._saved_reviews.get((self._active_model, rule_sig, tk.episode_id))
+                if (
+                    saved
+                    and frame_index >= saved[2]
+                    and tk.status in (TicketStatus.PENDING_VERIFY, TicketStatus.IN_GRACE)
+                ):
+                    self._sm.review_ticket(tk.ticket_id, saved[0], saved[1], reviewed_at=saved[3])
 
     def reset(self) -> None:
         self._debouncer.reset()
@@ -248,11 +278,62 @@ class LibraryReplayEngine:
         self.reset()
         return self.jump_to(pos)
 
-    def review_ticket(self, ticket_id: str, decision: str, note: str = "") -> VerifyTicket:
+    def update_rule_thresholds(
+        self,
+        *,
+        t1_min: int,
+        t2_min: int,
+        absence_min: int,
+    ) -> dict[str, Any]:
+        for name, val, (lo, hi) in (
+            ("t1_min", t1_min, T1_MIN_BOUNDS),
+            ("t2_min", t2_min, T2_MIN_BOUNDS),
+            ("absence_min", absence_min, ABSENCE_MIN_BOUNDS),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int) or not (lo <= val <= hi):
+                raise ValueError(f"{name} must be an integer between {lo} and {hi} minutes")
+
+        cur = self._rule_config
+        if (
+            cur.t1_min == t1_min
+            and cur.t2_min == t2_min
+            and cur.t3_min == absence_min
+            and cur.t4_min == absence_min
+        ):
+            return self.get_snapshot()
+
+        pos = max(0, self._current_pos)
+        self._rule_config = replace(
+            cur,
+            t1_min=t1_min,
+            t2_min=t2_min,
+            t3_min=absence_min,
+            t4_min=absence_min,
+        )
+        self._debouncer = SeatVisionDebouncer(self._rule_config)
+        self._sm = AnomalyStateMachine(self._rule_config)
+        self._current_pos = -1
+        return self.jump_to(pos)
+
+    def review_ticket(
+        self,
+        ticket_id: str,
+        decision: str,
+        note: str = "",
+        expected_episode_id: Optional[str] = None,
+    ) -> VerifyTicket:
+        if expected_episode_id is not None:
+            matched = next((t for t in self._sm.tickets if t.ticket_id == ticket_id), None)
+            if matched is None:
+                raise KeyError(f"Unknown ticket_id: {ticket_id}")
+            if matched.episode_id != expected_episode_id:
+                raise ValueError(
+                    f"Ticket {ticket_id} episode mismatch (stale ticket after replay/rule update)"
+                )
         cur_frame_idx = int(self.current_frame["frame_index"])
         cur_time = self.current_time
         tk = self._sm.review_ticket(ticket_id, decision, note, reviewed_at=cur_time)
-        self._saved_reviews[(self._active_model, tk.episode_id)] = (
+        self._saved_reviews[(self._active_model, self._rule_threshold_sig(), tk.episode_id)] = (
             decision,
             note,
             cur_frame_idx,
@@ -391,6 +472,8 @@ class LibraryReplayEngine:
             "frame_index": frame["frame_index"],
             "timestamp": frame["timestamp"],
             "image_url": f"/api/frames/{frame['frame_index']}.jpg",
+            "rule_thresholds": self.serialize_rule_thresholds(self._rule_config),
+            "default_rule_thresholds": self.serialize_rule_thresholds(self._default_rule_config),
             "detections": frame["detections"],
             "summary": {
                 "total_seats": len(self._seat_ids),

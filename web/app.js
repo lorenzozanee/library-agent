@@ -11,16 +11,39 @@
     chatHistory: { reader: [], librarian: [] },
     streaming: { reader: false, librarian: false },
     highlightedSeat: null,
+    updatingRules: false,
+    thresholdDirty: false,
   };
 
   const $ = (id) => document.getElementById(id);
+
+  // Serialize state-mutating replay requests so server `_lock` always observes exact client order
+  let replayMutationChain = Promise.resolve();
+  function enqueueReplayMutation(fn) {
+    const run = replayMutationChain.then(fn, fn);
+    replayMutationChain = run.catch(() => {});
+    return run;
+  }
 
   async function apiJson(url, opts = {}) {
     const res = await fetch(url, {
       headers: { "Content-Type": "application/json" },
       ...opts,
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      let detail = "";
+      try {
+        const body = await res.json();
+        if (typeof body?.detail === "string") {
+          detail = body.detail;
+        } else if (Array.isArray(body?.detail) && body.detail[0]?.msg) {
+          detail = body.detail[0].msg;
+        }
+      } catch {
+        // Ignore non-JSON error body
+      }
+      throw new Error(detail ? `HTTP ${res.status}: ${detail}` : `HTTP ${res.status}`);
+    }
     return res.json();
   }
 
@@ -224,6 +247,8 @@
     $("ticketCountBadge").textContent = String(sum.pending_verify_tickets);
     $("inboxCountBadge").textContent = String(sum.total_reminders_sent);
 
+    renderThresholdControls();
+
     // Render multi-model accuracy comparison strip (5 baselines + fine-tuned models side-by-side)
     const bench = $("modelBenchStrip");
     if (bench && snap.all_models_accuracy) {
@@ -248,6 +273,120 @@
         btn.addEventListener("click", () => switchVisionModel(btn.dataset.switchModel));
       });
     }
+  }
+
+  // ==================== Custom Rule Threshold Controls ====================
+  function getActiveThresholds() {
+    return (
+      state.snap?.rule_thresholds ||
+      state.meta?.rule_thresholds || { t1_min: 10, t2_min: 15, absence_min: 45, t3_min: 45, t4_min: 45 }
+    );
+  }
+
+  function getDefaultThresholds() {
+    return (
+      state.snap?.default_rule_thresholds ||
+      state.meta?.default_rule_thresholds || { t1_min: 10, t2_min: 15, absence_min: 45, t3_min: 45, t4_min: 45 }
+    );
+  }
+
+  function setThresholdFeedback(text, kind = "") {
+    const el = $("thresholdFeedback");
+    if (!el) return;
+    el.textContent = text;
+    el.className = `threshold-feedback${kind ? " is-" + kind : ""}`;
+  }
+
+  function syncThresholdInputs(force = false) {
+    const th = getActiveThresholds();
+    const inp1 = $("inputT1Min");
+    const inp2 = $("inputT2Min");
+    const inpAbs = $("inputAbsenceMin");
+    if (!inp1 || !inp2 || !inpAbs) return;
+    if (!force && state.thresholdDirty) return;
+    inp1.value = String(th.t1_min);
+    inp2.value = String(th.t2_min);
+    inpAbs.value = String(th.absence_min ?? th.t3_min);
+    state.thresholdDirty = false;
+  }
+
+  function renderThresholdControls() {
+    const th = getActiveThresholds();
+    const def = getDefaultThresholds();
+    const absMin = th.absence_min ?? th.t3_min;
+    const defAbs = def.absence_min ?? def.t3_min;
+    const isCustom = th.t1_min !== def.t1_min || th.t2_min !== def.t2_min || absMin !== defAbs;
+
+    const summaryEl = $("thresholdSummaryText");
+    if (summaryEl) {
+      summaryEl.textContent = `人占座 ${th.t1_min}m · 物品占座 ${th.t2_min}m · 未用/久离 ${absMin}m`;
+    }
+    const customTag = $("thresholdCustomTag");
+    if (customTag) {
+      customTag.classList.toggle("hidden", !isCustom);
+    }
+    syncThresholdInputs(false);
+  }
+
+  function parseThresholdInt(raw, label, lo, hi) {
+    const s = String(raw ?? "").trim();
+    if (!/^\d+$/.test(s)) {
+      throw new Error(`${label}需填写 ${lo}~${hi} 的整数（分钟）`);
+    }
+    const n = Number(s);
+    if (!Number.isInteger(n) || n < lo || n > hi) {
+      throw new Error(`${label}须在 ${lo}~${hi} 分钟之间`);
+    }
+    return n;
+  }
+
+  function setThresholdControlsDisabled(disabled) {
+    ["btnApplyThresholds", "btnResetThresholds", "inputT1Min", "inputT2Min", "inputAbsenceMin"].forEach((id) => {
+      const el = $(id);
+      if (el) el.disabled = disabled;
+    });
+  }
+
+  function applyRuleThresholds(t1Min, t2Min, absenceMin, isReset = false) {
+    if (state.updatingRules) return;
+    state.updatingRules = true;
+    setThresholdControlsDisabled(true);
+    stopPlay();
+    const seq = ++state.reqSeq;
+    enqueueReplayMutation(async () => {
+      try {
+        const snap = await apiJson("/api/replay/rules", {
+          method: "POST",
+          body: JSON.stringify({
+            t1_min: t1Min,
+            t2_min: t2Min,
+            absence_min: absenceMin,
+          }),
+        });
+        if (seq !== state.reqSeq) return;
+        state.snap = snap;
+        state.thresholdDirty = false;
+        renderAll();
+        syncThresholdInputs(true);
+        if (state.modalOpen && state.highlightedSeat) {
+          openSeatModal(state.highlightedSeat);
+        }
+        setThresholdFeedback(
+          isReset
+            ? `已恢复默认阈值（${t1Min}/${t2Min}/${absenceMin}分）`
+            : `已应用新阈值（${t1Min}/${t2Min}/${absenceMin}分）并重算`,
+          "ok"
+        );
+      } catch (err) {
+        console.error("Rule thresholds update failed:", err);
+        if (seq === state.reqSeq) {
+          setThresholdFeedback(`更新失败：${err.message}`, "error");
+        }
+      } finally {
+        state.updatingRules = false;
+        setThresholdControlsDisabled(false);
+      }
+    });
   }
 
   // ==================== Render Camera + Canvas Overlay ====================
@@ -541,6 +680,7 @@
             : "";
         const safeSeat = escapeHtml(tk.seat_id);
         const safeTid = escapeHtml(tk.ticket_id);
+        const safeEp = escapeHtml(tk.episode_id);
         const safeStatus = escapeHtml(tk.status);
         const safePrio = escapeHtml(tk.priority);
         const evidenceHtml = safeRef
@@ -549,9 +689,9 @@
         const actionsHtml = canReview
           ? `
             <div class="ticket-actions">
-              <button class="act-btn confirm" data-tid="${safeTid}" data-dec="CONFIRMED">确认异常并处置</button>
-              <button class="act-btn ignore" data-tid="${safeTid}" data-dec="IGNORED">忽略</button>
-              <button class="act-btn fp" data-tid="${safeTid}" data-dec="FALSE_POSITIVE">误报驳回</button>
+              <button class="act-btn confirm" data-tid="${safeTid}" data-ep="${safeEp}" data-dec="CONFIRMED">确认异常并处置</button>
+              <button class="act-btn ignore" data-tid="${safeTid}" data-ep="${safeEp}" data-dec="IGNORED">忽略</button>
+              <button class="act-btn fp" data-tid="${safeTid}" data-ep="${safeEp}" data-dec="FALSE_POSITIVE">误报驳回</button>
               <button class="act-btn" data-inspect="${safeSeat}">看轨迹</button>
             </div>`
           : `
@@ -594,9 +734,10 @@
     });
 
     list.querySelectorAll("button[data-tid]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        if (btn.disabled) return;
+      btn.addEventListener("click", () => {
+        if (btn.disabled || state.updatingRules) return;
         const tid = btn.dataset.tid;
+        const ep = btn.dataset.ep;
         const dec = btn.dataset.dec;
         const noteMap = {
           CONFIRMED: "馆员人工核验确认异常并跟进现场处置",
@@ -606,19 +747,21 @@
         const siblingBtns = btn.closest(".ticket-actions")?.querySelectorAll("button") || [btn];
         siblingBtns.forEach((b) => (b.disabled = true));
         const seq = ++state.reqSeq;
-        try {
-          const resp = await apiJson(`/api/tickets/${encodeURIComponent(tid)}/review`, {
-            method: "POST",
-            body: JSON.stringify({ decision: dec, note: noteMap[dec] }),
-          });
-          if (seq === state.reqSeq) {
-            state.snap = resp.snapshot;
-            renderAll();
+        enqueueReplayMutation(async () => {
+          try {
+            const resp = await apiJson(`/api/tickets/${encodeURIComponent(tid)}/review`, {
+              method: "POST",
+              body: JSON.stringify({ decision: dec, note: noteMap[dec], episode_id: ep }),
+            });
+            if (seq === state.reqSeq) {
+              state.snap = resp.snapshot;
+              renderAll();
+            }
+          } catch (err) {
+            console.error("Ticket review failed:", err);
+            siblingBtns.forEach((b) => (b.disabled = false));
           }
-        } catch (err) {
-          console.error("Ticket review failed:", err);
-          siblingBtns.forEach((b) => (b.disabled = false));
-        }
+        });
       });
     });
 
@@ -952,59 +1095,74 @@
     $("btnPlay").textContent = "▶ 播放全天";
   }
 
-  async function scheduleNextTick() {
+  function scheduleNextTick() {
     if (!state.playing || !state.snap) return;
     if (state.snap.pos >= state.snap.total_frames - 1) {
       stopPlay();
       return;
     }
     const seq = ++state.reqSeq;
-    try {
-      const snap = await apiJson("/api/replay/step", {
-        method: "POST",
-        body: JSON.stringify({ delta: 1 }),
-      });
+    enqueueReplayMutation(async () => {
       if (!state.playing || seq !== state.reqSeq) return;
-      state.snap = snap;
-      renderAll();
-      const ms = Number($("speedSelect").value) || 600;
-      state.playTimer = setTimeout(scheduleNextTick, ms);
-    } catch (err) {
-      console.error("Playback step failed:", err);
-      stopPlay();
-    }
+      try {
+        const snap = await apiJson("/api/replay/step", {
+          method: "POST",
+          body: JSON.stringify({ delta: 1 }),
+        });
+        if (!state.playing || seq !== state.reqSeq) return;
+        state.snap = snap;
+        renderAll();
+        const ms = Number($("speedSelect").value) || 600;
+        state.playTimer = setTimeout(scheduleNextTick, ms);
+      } catch (err) {
+        console.error("Playback step failed:", err);
+        stopPlay();
+      }
+    });
   }
 
-  async function jumpTo(pos) {
+  function jumpTo(pos) {
     stopPlay();
     const seq = ++state.reqSeq;
-    try {
-      const snap = await apiJson("/api/replay/jump", {
-        method: "POST",
-        body: JSON.stringify({ pos }),
-      });
+    enqueueReplayMutation(async () => {
       if (seq !== state.reqSeq) return;
-      state.snap = snap;
-      renderAll();
-    } catch (err) {
-      console.error("Jump failed:", err);
-    }
+      try {
+        const snap = await apiJson("/api/replay/jump", {
+          method: "POST",
+          body: JSON.stringify({ pos }),
+        });
+        if (seq !== state.reqSeq) return;
+        state.snap = snap;
+        renderAll();
+        if (state.modalOpen && state.highlightedSeat) {
+          openSeatModal(state.highlightedSeat);
+        }
+      } catch (err) {
+        console.error("Jump failed:", err);
+      }
+    });
   }
 
-  async function switchVisionModel(modelName) {
+  function switchVisionModel(modelName) {
     stopPlay();
     const seq = ++state.reqSeq;
-    try {
-      const snap = await apiJson("/api/replay/model", {
-        method: "POST",
-        body: JSON.stringify({ model: modelName }),
-      });
+    enqueueReplayMutation(async () => {
       if (seq !== state.reqSeq) return;
-      state.snap = snap;
-      renderAll();
-    } catch (err) {
-      console.error("Model switch failed:", err);
-    }
+      try {
+        const snap = await apiJson("/api/replay/model", {
+          method: "POST",
+          body: JSON.stringify({ model: modelName }),
+        });
+        if (seq !== state.reqSeq) return;
+        state.snap = snap;
+        renderAll();
+        if (state.modalOpen && state.highlightedSeat) {
+          openSeatModal(state.highlightedSeat);
+        }
+      } catch (err) {
+        console.error("Model switch failed:", err);
+      }
+    });
   }
 
   // ==================== Bootstrap & Event Wiring ====================
@@ -1088,6 +1246,46 @@
         renderTickets();
       });
     });
+
+    // Custom rule thresholds panel
+    const btnToggleTh = $("btnToggleThresholds");
+    const thForm = $("thresholdForm");
+    if (btnToggleTh && thForm) {
+      btnToggleTh.addEventListener("click", () => {
+        const willOpen = thForm.classList.contains("hidden");
+        thForm.classList.toggle("hidden", !willOpen);
+        btnToggleTh.setAttribute("aria-expanded", String(willOpen));
+        btnToggleTh.textContent = willOpen ? "收起 ▴" : "自定义 ▾";
+        if (willOpen) {
+          syncThresholdInputs(false);
+        }
+      });
+
+      ["inputT1Min", "inputT2Min", "inputAbsenceMin"].forEach((id) => {
+        $(id)?.addEventListener("input", () => {
+          state.thresholdDirty = true;
+          setThresholdFeedback("已修改，点击「应用并重算」生效");
+        });
+      });
+
+      thForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        try {
+          const t1 = parseThresholdInt($("inputT1Min")?.value, "人占座", 5, 120);
+          const t2 = parseThresholdInt($("inputT2Min")?.value, "物品占座", 5, 120);
+          const absMin = parseThresholdInt($("inputAbsenceMin")?.value, "预约未使用/长时间离座", 5, 240);
+          applyRuleThresholds(t1, t2, absMin, false);
+        } catch (err) {
+          setThresholdFeedback(err.message, "error");
+        }
+      });
+
+      $("btnResetThresholds")?.addEventListener("click", () => {
+        const def = getDefaultThresholds();
+        const defAbs = def.absence_min ?? def.t3_min;
+        applyRuleThresholds(def.t1_min, def.t2_min, defAbs, true);
+      });
+    }
 
     // Chat forms & quick prompts
     $("readerChatForm").addEventListener("submit", (e) => {
