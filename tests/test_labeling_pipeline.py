@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from adapters.c200_replay.labeling._io import validate_and_clamp_bbox
+from adapters.c200_replay.labeling.apply_audit_patch import apply_audit_patch
+from adapters.c200_replay.labeling.commit_frame_label import _dedup_boxes, commit_frame_label
+from adapters.c200_replay.labeling.merge_and_eval_all_gt import _is_val_frame, merge_and_finalize
+from adapters.c200_replay.labeling.prepare_audit_kit import prepare_audit_kit
+from adapters.c200_replay.labeling.prepare_frame_kit import ZOOM_REGIONS, _poly_in_rect, prepare_frame_kit
+
+
+class TestLabelingPipelineGuards(unittest.TestCase):
+    def _make_mini_repo(self, root: Path) -> None:
+        (root / "data/cleaned").mkdir(parents=True)
+        (root / "data/pic_clean").mkdir(parents=True)
+        img = np.full((720, 1280, 3), 240, dtype=np.uint8)
+        f1 = root / "data/pic_clean/2026-10-29_08-05-43_001.jpg"
+        cv2.imwrite(str(f1), img)
+
+        roi_cfg = {
+            "seats": {
+                "LC2-E-013": {
+                    "seat_id": "LC2-E-013",
+                    "vision_coverage": "PARTIAL",
+                    "person_only": True,
+                    "depth_rank": 44,
+                    "person_polys": [[[834, 48], [890, 48], [890, 84], [834, 84]]],
+                    "desk_polys": [],
+                    "head_poly": [[854, 65], [888, 64], [888, 81], [854, 82]],
+                },
+                "LC2-E-108": {
+                    "seat_id": "LC2-E-108",
+                    "vision_coverage": "FULL",
+                    "person_only": False,
+                    "depth_rank": 98,
+                    "person_polys": [[[400, 435], [550, 435], [550, 645], [400, 645]]],
+                    "desk_polys": [[[405, 450], [545, 450], [545, 510], [405, 510]]],
+                },
+            }
+        }
+        (root / "data/cleaned/c200_roi_config.json").write_text(json.dumps(roi_cfg), encoding="utf-8")
+        manifest = {
+            "frames": [
+                {
+                    "frame_index": 1,
+                    "timestamp": "2026-10-29T08:05:43",
+                    "clean_file": "data/pic_clean/2026-10-29_08-05-43_001.jpg",
+                }
+            ]
+        }
+        (root / "data/cleaned/c200_frames_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        vis = {
+            "model_name": "yolo11x",
+            "frames": [
+                {
+                    "frame_index": 1,
+                    "timestamp": "2026-10-29T08:05:43",
+                    "clean_file": "data/pic_clean/2026-10-29_08-05-43_001.jpg",
+                    "detections": [
+                        {"category": "person", "label": "person", "conf": 0.9, "bbox": [410.0, 440.0, 530.0, 620.0]},
+                    ],
+                    "seat_states": {
+                        "LC2-E-013": {"vision_state": 0, "confidence": 1.0},
+                        "LC2-E-108": {"vision_state": 1, "confidence": 0.9},
+                    },
+                }
+            ],
+        }
+        (root / "data/cleaned/c200_vision_yolo11x.json").write_text(json.dumps(vis), encoding="utf-8")
+
+    def test_bbox_validation_and_priority_dedup(self) -> None:
+        with self.assertRaises(ValueError):
+            validate_and_clamp_bbox([float("nan"), 10, 50, 50], 1280, 720, "test")
+        with self.assertRaises(ValueError):
+            validate_and_clamp_bbox([100, 10, 50, 50], 1280, 720, "test")
+        with self.assertRaises(ValueError):
+            validate_and_clamp_bbox([10, 10, 12, 50], 1280, 720, "test")
+
+        # Priority boxes placed first must win over overlapping untouched proposals
+        kept, dropped = _dedup_boxes(
+            [
+                {"cls": 0, "bbox": [100.0, 100.0, 200.0, 200.0], "src": "new"},
+                {"cls": 0, "bbox": [102.0, 102.0, 202.0, 202.0], "src": "old"},
+            ]
+        )
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(dropped, 1)
+        self.assertEqual(kept[0]["src"], "new")
+
+    def test_crop5_includes_013_and_poly_boundary(self) -> None:
+        crop5 = [r for r in ZOOM_REGIONS if r[0] == "crop_5_right_far"][0]
+        self.assertGreaterEqual(crop5[3], 915)  # covers LC2-E-013 head_poly (888) & ref (910)
+        # Touching boundary (min_y == y2) must NOT be counted as inside
+        self.assertFalse(_poly_in_rect([[400, 95], [450, 95], [450, 120], [400, 120]], 365, 0, 668, 95))
+
+    def test_val_split_contiguous_blocks(self) -> None:
+        val_frames = [i for i in range(1, 176) if _is_val_frame(i)]
+        self.assertEqual(len(val_frames), 36)  # 3 x 12-frame contiguous blocks (~20.6%)
+
+    def test_commit_audit_stale_and_pro_overwrite_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_mini_repo(root)
+            prepare_frame_kit(1, repo_root=root)
+
+            dec_p = root / "dec.json"
+            dec_p.write_text(
+                json.dumps(
+                    {
+                        "frame_index": 1,
+                        "seat_states": {"LC2-E-013": 0, "LC2-E-108": 1},
+                        "drop_proposal_ids": [],
+                        "add_boxes": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = commit_frame_label(1, dec_p, repo_root=root)
+            self.assertEqual(res["status"], "OK")
+
+            # Unknown proposal ID must raise ValueError
+            bad_dec = root / "bad_dec.json"
+            bad_dec.write_text(
+                json.dumps({"seat_states": {"LC2-E-013": 0, "LC2-E-108": 1}, "drop_proposal_ids": [999]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                commit_frame_label(1, bad_dec, repo_root=root)
+
+            # Merge must refuse unaudited frame by default
+            with self.assertRaises(RuntimeError):
+                merge_and_finalize(repo_root=root)
+
+            # Pro audit pass 1 + retry pass 2 on same kit must succeed
+            prepare_audit_kit(1, repo_root=root)
+            patch_p = root / "patch.json"
+            patch_p.write_text(
+                json.dumps(
+                    {
+                        "frame_index": 1,
+                        "seat_overrides": {"LC2-E-013": 1},
+                        "add_boxes": [{"cls": 0, "bbox": [850, 62, 888, 82]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ares = apply_audit_patch(1, patch_p, repo_root=root)
+            self.assertTrue(ares["pro_audited"])
+            self.assertEqual(ares["warnings"]["person_seat_without_box"], [])
+
+            # Same worker retrying patch after fixing a note must still succeed
+            ares2 = apply_audit_patch(1, patch_p, repo_root=root)
+            self.assertEqual(ares2["status"], "OK")
+
+            # Draft commit must now REFUSE overwriting a pro_audited frame!
+            with self.assertRaises(RuntimeError):
+                commit_frame_label(1, dec_p, repo_root=root)
+
+            # External modification to seat_gt must trigger stale audit_kit rejection!
+            gt_f = root / "data/pic_clean_labeled/seat_gt/frame_001.json"
+            gt_f.write_text(gt_f.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                apply_audit_patch(1, patch_p, repo_root=root)
+
+            # Merge now succeeds & produces portable data.yaml without absolute path
+            msum = merge_and_finalize(repo_root=root)
+            self.assertEqual(msum["completed_frames"], 1)
+            self.assertEqual(msum["unaudited_frames"], 0)
+            yaml_txt = (root / "data/pic_clean_labeled/data.yaml").read_text(encoding="utf-8")
+            self.assertNotIn("path:", yaml_txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,10 +8,12 @@ from typing import Any
 import cv2
 import numpy as np
 
+from adapters.c200_replay.labeling._io import atomic_imwrite, atomic_write_text
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 # 5 zoomed high-res regions covering all 105 monitored seats.
-# Far/mid regions (025-084 & 003-012) render a 3-row stacked comparison:
+# Far/mid regions (025-084 & 003-013) render a 3-row stacked comparison:
 #   [Row 1] Empty-room reference (F175) clean (zero lines)
 #   [Row 2] Current frame clean (zero lines blocking tiny 15px heads)
 #   [Row 3] Current frame with thin 1px ROI outlines, seat IDs & pixel coordinate grid
@@ -24,7 +26,7 @@ ZOOM_REGIONS = (
     ("crop_2_left_mid", 215, 30, 655, 255, 2.5, 40, True),
     ("crop_3_left_far", 365, 0, 668, 95, 4.0, 20, True),
     ("crop_4_right_near", 690, 42, 1265, 680, 1.8, 50, False),
-    ("crop_5_right_far", 685, 0, 880, 95, 4.0, 20, True),
+    ("crop_5_right_far", 685, 0, 920, 95, 4.0, 20, True),
 )
 
 
@@ -52,7 +54,7 @@ def _draw_pixel_grid(
 def _poly_in_rect(poly: list[list[int]], x1: int, y1: int, x2: int, y2: int) -> bool:
     xs = [p[0] for p in poly]
     ys = [p[1] for p in poly]
-    return not (max(xs) < x1 or min(xs) > x2 or max(ys) < y1 or min(ys) > y2)
+    return not (max(xs) <= x1 or min(xs) >= x2 or max(ys) <= y1 or min(ys) >= y2)
 
 
 def _add_banner(tile: np.ndarray, text: str, bg_bgr: tuple[int, int, int]) -> np.ndarray:
@@ -122,7 +124,7 @@ def _render_roi_crop(
     panels.append(_add_banner(annotated, "CURRENT FRAME + THIN ROI & PIXEL GRID (read seat IDs & [x1,y1,x2,y2] here)", (80, 55, 20)))
 
     stacked = np.vstack(panels)
-    cv2.imwrite(str(out_path), stacked, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    atomic_imwrite(out_path, stacked, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
     return covered_seats
 
 
@@ -160,7 +162,7 @@ def _render_proposals_overlay(
         cv2.putText(canvas, tag, (lx1, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 0, 0), 3)
         cv2.putText(canvas, tag, (lx1, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.44, col, 1)
 
-    cv2.imwrite(str(out_path), canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    atomic_imwrite(out_path, canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
 
 
 def _compute_empty_change_cues(
@@ -236,8 +238,8 @@ def prepare_frame_kit(frame_index: int, repo_root: Path = REPO_ROOT) -> dict[str
         region_meta[name] = covered
 
     _render_proposals_overlay(img, proposals, work_dir / "proposals_full.jpg")
-    _render_proposals_overlay(img, proposals, work_dir / "proposals_left.jpg", (0, 0, 670, 710), 1.6)
-    _render_proposals_overlay(img, proposals, work_dir / "proposals_right.jpg", (680, 0, 1275, 690), 1.6)
+    _render_proposals_overlay(img, proposals, work_dir / "proposals_left.jpg", (0, 0, 685, 710), 1.6)
+    _render_proposals_overlay(img, proposals, work_dir / "proposals_right.jpg", (665, 0, 1275, 690), 1.6)
 
     changed_cues = _compute_empty_change_cues(img, empty_ref_img, roi_seats) if empty_ref_img is not None else []
     seat_meta = {
@@ -260,7 +262,7 @@ def prepare_frame_kit(frame_index: int, repo_root: Path = REPO_ROOT) -> dict[str
         "proposals": proposals,
         "work_dir": str(work_dir),
     }
-    (work_dir / "kit.json").write_text(json.dumps(kit, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(work_dir / "kit.json", json.dumps(kit, ensure_ascii=False, indent=2))
     return kit
 
 

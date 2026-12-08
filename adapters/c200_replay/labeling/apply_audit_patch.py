@@ -8,6 +8,12 @@ from typing import Any
 import cv2
 import numpy as np
 
+from adapters.c200_replay.labeling._io import (
+    atomic_imwrite,
+    atomic_write_text,
+    sha256_file,
+    validate_and_clamp_bbox,
+)
 from adapters.c200_replay.labeling.commit_frame_label import _dedup_boxes
 from adapters.c200_replay.run_yolo_baseline import _bbox_polys_overlap_ratio
 
@@ -15,7 +21,10 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def apply_audit_patch(
-    frame_index: int, patch_path: Path, repo_root: Path = REPO_ROOT
+    frame_index: int,
+    patch_path: Path,
+    repo_root: Path = REPO_ROOT,
+    ignore_stale: bool = False,
 ) -> dict[str, Any]:
     cleaned_dir = repo_root / "data/cleaned"
     labeled_dir = repo_root / "data/pic_clean_labeled"
@@ -27,6 +36,23 @@ def apply_audit_patch(
     roi_cfg = json.loads((cleaned_dir / "c200_roi_config.json").read_text(encoding="utf-8"))
     roi_seats = roi_cfg["seats"]
     patch = json.loads(patch_path.read_text(encoding="utf-8"))
+    if "frame_index" in patch and int(patch["frame_index"]) != frame_index:
+        raise ValueError(f"patch frame_index={patch['frame_index']} != --frame {frame_index}")
+
+    label_path = labeled_dir / "labels" / f"{kit['stem']}.txt"
+    if not ignore_stale:
+        valid_gt_shas = {s for s in (kit.get("source_gt_sha256"), kit.get("last_applied_gt_sha256")) if s}
+        valid_lbl_shas = {s for s in (kit.get("source_label_sha256"), kit.get("last_applied_label_sha256")) if s}
+        cur_gt_sha = sha256_file(gt_file)
+        cur_lbl_sha = sha256_file(label_path) if label_path.exists() else ""
+        if valid_gt_shas and cur_gt_sha not in valid_gt_shas:
+            raise RuntimeError(
+                f"Stale audit_kit for F{frame_index:03d}: seat_gt changed externally since prepare_audit_kit; re-run prepare_audit_kit first."
+            )
+        if valid_lbl_shas and cur_lbl_sha not in valid_lbl_shas:
+            raise RuntimeError(
+                f"Stale audit_kit for F{frame_index:03d}: labels changed externally since prepare_audit_kit; re-run prepare_audit_kit first."
+            )
 
     img_w = int(kit["image_width"])
     img_h = int(kit["image_height"])
@@ -51,11 +77,24 @@ def apply_audit_patch(
             seat_gt[sid] = new_val
 
     # 2) Apply YOLO11 box edits onto draft_boxes
+    valid_ids = {int(b["id"]) for b in kit["draft_boxes"]}
     drop_ids = {int(x) for x in patch.get("drop_box_ids", [])}
     reclass = {int(k): int(v) for k, v in (patch.get("reclass_boxes") or {}).items()}
     adjust = {int(k): v for k, v in (patch.get("adjust_boxes") or {}).items()}
+    unknown_ids = sorted((drop_ids | set(reclass) | set(adjust)) - valid_ids)
+    if unknown_ids:
+        raise ValueError(f"Unknown draft box IDs in patch: {unknown_ids[:15]}")
 
-    final_boxes: list[dict[str, Any]] = []
+    priority_boxes: list[dict[str, Any]] = []
+    kept_boxes: list[dict[str, Any]] = []
+
+    for idx, add in enumerate(patch.get("add_boxes", [])):
+        cls_id = int(add["cls"])
+        if cls_id not in (0, 1):
+            raise ValueError(f"Invalid add_boxes[{idx}].cls={cls_id}")
+        clamped = validate_and_clamp_bbox(add["bbox"], img_w, img_h, f"add_boxes[{idx}]")
+        priority_boxes.append({"cls": cls_id, "bbox": clamped})
+
     for b in kit["draft_boxes"]:
         bid = int(b["id"])
         if bid in drop_ids:
@@ -63,28 +102,16 @@ def apply_audit_patch(
         cls_id = reclass.get(bid, int(b["cls"]))
         if cls_id not in (0, 1):
             raise ValueError(f"Invalid reclass {cls_id} for box {bid}")
-        bbox = adjust.get(bid, b["bbox"])
-        x1, y1, x2, y2 = [float(v) for v in bbox]
-        x1, x2 = max(0.0, min(float(img_w), x1)), max(0.0, min(float(img_w), x2))
-        y1, y2 = max(0.0, min(float(img_h), y1)), max(0.0, min(float(img_h), y2))
-        if x2 - x1 < 4.0 or y2 - y1 < 4.0:
-            continue
-        final_boxes.append({"cls": cls_id, "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)]})
+        if bid in adjust:
+            clamped = validate_and_clamp_bbox(adjust[bid], img_w, img_h, f"adjust_boxes[{bid}]")
+            priority_boxes.append({"cls": cls_id, "bbox": clamped})
+        else:
+            clamped = validate_and_clamp_bbox(b["bbox"], img_w, img_h, f"draft_box[{bid}]")
+            kept_boxes.append({"cls": cls_id, "bbox": clamped})
 
-    for idx, add in enumerate(patch.get("add_boxes", [])):
-        cls_id = int(add["cls"])
-        if cls_id not in (0, 1):
-            raise ValueError(f"Invalid add_boxes[{idx}].cls={cls_id}")
-        x1, y1, x2, y2 = [float(v) for v in add["bbox"]]
-        x1, x2 = max(0.0, min(float(img_w), x1)), max(0.0, min(float(img_w), x2))
-        y1, y2 = max(0.0, min(float(img_h), y1)), max(0.0, min(float(img_h), y2))
-        if x2 - x1 < 4.0 or y2 - y1 < 4.0:
-            raise ValueError(f"Degenerate add_boxes[{idx}] bbox={add['bbox']}")
-        final_boxes.append({"cls": cls_id, "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)]})
+    final_boxes, dedup_dropped = _dedup_boxes(priority_boxes + kept_boxes, iou_thr=0.65)
 
-    final_boxes = _dedup_boxes(final_boxes, iou_thr=0.65)
-
-    # 3) Write updated YOLO11 .txt labels
+    # 3) Write updated YOLO11 .txt labels atomically
     stem = kit["stem"]
     yolo_lines = []
     for b in final_boxes:
@@ -95,8 +122,7 @@ def apply_audit_patch(
         bh = (y2 - y1) / img_h
         yolo_lines.append(f"{b['cls']} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}")
 
-    label_path = labeled_dir / "labels" / f"{stem}.txt"
-    label_path.write_text("\n".join(yolo_lines) + ("\n" if yolo_lines else ""), encoding="utf-8")
+    atomic_write_text(label_path, "\n".join(yolo_lines) + ("\n" if yolo_lines else ""))
 
     # 4) Consistency check: every seat==1 needs a person box, every FULL seat==2 needs an item box
     person_boxes = [b["bbox"] for b in final_boxes if b["cls"] == 0]
@@ -117,6 +143,8 @@ def apply_audit_patch(
     # 5) Re-render visualized/<stem>.jpg
     src_img = repo_root / kit["clean_file"]
     img = cv2.imread(str(src_img))
+    if img is None:
+        raise FileNotFoundError(f"Cannot read source image: {src_img}")
     overlay = img.copy()
     st_colors = {0: (160, 160, 160), 1: (60, 210, 60), 2: (0, 165, 255)}
     for sid, val in seat_gt.items():
@@ -141,11 +169,12 @@ def apply_audit_patch(
         1,
     )
     vis_path = labeled_dir / "visualized" / f"{stem}.jpg"
-    cv2.imwrite(str(vis_path), blended, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    atomic_imwrite(vis_path, blended, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
 
-    # 6) Save updated seat_gt record marked pro_audited=True
+    # 6) Save updated seat_gt record atomically and refresh kit snapshot digests
     rec["seat_states"] = seat_gt
     rec["box_counts"] = {"person": n_p, "personal_item": n_i, "total": len(final_boxes)}
+    rec["dedup_dropped"] = dedup_dropped
     rec["warnings"] = {
         "person_seat_without_box": person_seat_without_box,
         "item_seat_without_box": item_seat_without_box,
@@ -154,13 +183,17 @@ def apply_audit_patch(
     rec["pro_audit_pass"] = int(rec.get("pro_audit_pass", 0)) + 1
     rec["pro_audit_changes"] = changed_seats
     rec["pro_audit_notes"] = patch.get("notes", "")
-    gt_file.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(gt_file, json.dumps(rec, ensure_ascii=False, indent=2))
+    kit["last_applied_gt_sha256"] = sha256_file(gt_file)
+    kit["last_applied_label_sha256"] = sha256_file(label_path)
+    atomic_write_text(audit_dir / "audit_kit.json", json.dumps(kit, ensure_ascii=False, indent=2))
 
     return {
         "status": "OK",
         "frame_index": frame_index,
         "pro_audited": True,
         "changes_count": len(changed_seats),
+        "dedup_dropped": dedup_dropped,
         "seat_counts": {
             "0": sum(v == 0 for v in seat_gt.values()),
             "1": sum(v == 1 for v in seat_gt.values()),
@@ -177,8 +210,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Apply Pro re-audit patch to one labeled frame.")
     parser.add_argument("--frame", type=int, required=True)
     parser.add_argument("--patch", type=Path, required=True)
+    parser.add_argument("--ignore-stale", action="store_true", help="Bypass source SHA-256 staleness check.")
     args = parser.parse_args()
-    res = apply_audit_patch(args.frame, args.patch)
+    res = apply_audit_patch(args.frame, args.patch, ignore_stale=args.ignore_stale)
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 

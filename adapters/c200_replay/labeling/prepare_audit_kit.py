@@ -8,6 +8,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from adapters.c200_replay.labeling._io import atomic_imwrite, atomic_write_text, sha256_file
 from adapters.c200_replay.labeling.prepare_frame_kit import (
     ZOOM_REGIONS,
     _add_banner,
@@ -103,11 +104,11 @@ def _render_audit_crop(
         empty_clean = cv2.resize(empty_ref_img[y1:y2, x1:x2], (tw, th), interpolation=cv2.INTER_CUBIC)
         panels.append(_add_banner(empty_clean, "ROW 1: EMPTY ROOM REF (F175 - 0 PEOPLE, 0 ITEMS)", (45, 45, 90)))
     if three_row:
-        panels.append(_add_banner(cur_clean, "ROW 2: CURRENT FRAME CLEAN (NO LINES - spot EVERY real head/shoulder vs ROW 1!)", (30, 85, 30)))
-    panels.append(_add_banner(annotated, "ROW 3: DRAFT LABELS (gray=:0, green=:1, orange=:2) -- CATCH EVERY MISSED :0!", (80, 55, 20)))
+        panels.append(_add_banner(cur_clean, f"ROW {len(panels) + 1}: CURRENT FRAME CLEAN (NO LINES - spot EVERY real head/shoulder vs ROW 1!)", (30, 85, 30)))
+    panels.append(_add_banner(annotated, f"ROW {len(panels) + 1}: DRAFT LABELS (gray=:0, green=:1, orange=:2) -- CATCH EVERY MISSED :0!", (80, 55, 20)))
 
     stacked = np.vstack(panels)
-    cv2.imwrite(str(out_path), stacked, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    atomic_imwrite(out_path, stacked, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
     return covered_seats
 
 
@@ -135,6 +136,8 @@ def prepare_audit_kit(frame_index: int, repo_root: Path = REPO_ROOT) -> dict[str
     empty_ref_img = cv2.imread(str(ref_cf if ref_cf.is_absolute() else (repo_root / ref_cf)))
 
     label_path = repo_root / rec["label_file"]
+    source_gt_sha256 = sha256_file(gt_file)
+    source_label_sha256 = sha256_file(label_path) if label_path.exists() else ""
     draft_boxes = _load_yolo_boxes(label_path, img_w, img_h)
     draft_seats = {sid: int(val) for sid, val in rec["seat_states"].items()}
 
@@ -143,11 +146,14 @@ def prepare_audit_kit(frame_index: int, repo_root: Path = REPO_ROOT) -> dict[str
     prev_p = seat_gt_dir / f"frame_{frame_index - 1:03d}.json"
     next_p = seat_gt_dir / f"frame_{frame_index + 1:03d}.json"
     if prev_p.exists() and next_p.exists():
-        prev_s = json.loads(prev_p.read_text(encoding="utf-8"))["seat_states"]
-        next_s = json.loads(next_p.read_text(encoding="utf-8"))["seat_states"]
-        for sid, val in sorted(draft_seats.items()):
-            if val == 0 and int(prev_s.get(sid, 0)) == 1 and int(next_s.get(sid, 0)) == 1:
-                temporal_suspect_zeros.append(sid)
+        try:
+            prev_s = json.loads(prev_p.read_text(encoding="utf-8"))["seat_states"]
+            next_s = json.loads(next_p.read_text(encoding="utf-8"))["seat_states"]
+            for sid, val in sorted(draft_seats.items()):
+                if val == 0 and int(prev_s.get(sid, 0)) == 1 and int(next_s.get(sid, 0)) == 1:
+                    temporal_suspect_zeros.append(sid)
+        except (OSError, json.JSONDecodeError, KeyError):
+            pass
 
     audit_dir = labeled_dir / "_audit" / f"F{frame_index:03d}"
     audit_dir.mkdir(parents=True, exist_ok=True)
@@ -170,14 +176,16 @@ def prepare_audit_kit(frame_index: int, repo_root: Path = REPO_ROOT) -> dict[str
         )
         region_meta[name] = covered
 
-    _render_proposals_overlay(img, draft_boxes, audit_dir / "draft_boxes_left.jpg", (0, 0, 670, 710), 1.6)
-    _render_proposals_overlay(img, draft_boxes, audit_dir / "draft_boxes_right.jpg", (680, 0, 1275, 690), 1.6)
+    _render_proposals_overlay(img, draft_boxes, audit_dir / "draft_boxes_left.jpg", (0, 0, 685, 710), 1.6)
+    _render_proposals_overlay(img, draft_boxes, audit_dir / "draft_boxes_right.jpg", (665, 0, 1275, 690), 1.6)
 
     audit_kit = {
         "frame_index": frame_index,
         "timestamp": rec["timestamp"],
         "stem": rec["stem"],
         "clean_file": rec["clean_file"],
+        "source_gt_sha256": source_gt_sha256,
+        "source_label_sha256": source_label_sha256,
         "image_width": img_w,
         "image_height": img_h,
         "full_seats": sorted(sid for sid, s in roi_seats.items() if not s["person_only"]),
@@ -189,9 +197,7 @@ def prepare_audit_kit(frame_index: int, repo_root: Path = REPO_ROOT) -> dict[str
         "regions": region_meta,
         "audit_dir": str(audit_dir),
     }
-    (audit_dir / "audit_kit.json").write_text(
-        json.dumps(audit_kit, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    atomic_write_text(audit_dir / "audit_kit.json", json.dumps(audit_kit, ensure_ascii=False, indent=2))
     return audit_kit
 
 

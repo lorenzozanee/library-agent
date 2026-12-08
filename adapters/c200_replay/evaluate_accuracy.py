@@ -13,20 +13,36 @@ def _compute_f1(tp: int, fp: int, fn: int) -> float:
     return round((2 * tp / denom), 4) if denom > 0 else 0.0
 
 
-def evaluate_models_against_ground_truth(cleaned_dir: Path) -> dict[str, Any]:
-    # Prefer full 175-frame audited seat_gt when complete; otherwise fall back to 15-frame batches
+def evaluate_models_against_ground_truth(
+    cleaned_dir: Path, require_pro_audited: bool = True
+) -> dict[str, Any]:
+    # Prefer full 175-frame audited seat_gt when all manifest frames are present (and pro_audited);
+    # otherwise fall back cleanly to the 15-frame benchmark batches.
     merged_gt: dict[str, dict[str, int]] = {}
-    full_gt_dir = cleaned_dir.parent / "pic_clean_labeled/seat_gt"
+    labeled_dir = cleaned_dir.parent / "pic_clean_labeled"
+    full_gt_dir = labeled_dir / "seat_gt"
     manifest = json.loads((cleaned_dir / "c200_frames_manifest.json").read_text(encoding="utf-8"))
-    expected_frames = len(manifest["frames"])
-    full_gt_files = sorted(full_gt_dir.glob("frame_*.json")) if full_gt_dir.exists() else []
+    expected_indices = [int(f["frame_index"]) for f in manifest["frames"]]
 
-    if len(full_gt_files) >= expected_frames and expected_frames > 0:
-        for fp in full_gt_files:
+    full_records: list[dict[str, Any]] = []
+    if full_gt_dir.exists() and expected_indices:
+        all_present = True
+        for idx in expected_indices:
+            fp = full_gt_dir / f"frame_{idx:03d}.json"
+            if not fp.exists():
+                all_present = False
+                break
             rec = json.loads(fp.read_text(encoding="utf-8"))
-            key = str(int(rec["frame_index"]))
-            merged_gt[key] = {sid: int(val) for sid, val in rec["seat_states"].items()}
-    else:
+            if require_pro_audited and rec.get("pro_audited") is not True:
+                all_present = False
+                break
+            full_records.append(rec)
+        if all_present and len(full_records) == len(expected_indices):
+            for rec in full_records:
+                key = str(int(rec["frame_index"]))
+                merged_gt[key] = {sid: int(val) for sid, val in rec["seat_states"].items()}
+
+    if not merged_gt:
         for batch_path in sorted(cleaned_dir.glob("gt_batch_*.json")):
             data = json.loads(batch_path.read_text(encoding="utf-8"))
             for fidx, seat_map in data.items():
@@ -42,6 +58,16 @@ def evaluate_models_against_ground_truth(cleaned_dir: Path) -> dict[str, Any]:
             for fidx, seat_map in data.items():
                 key = str(int(fidx))
                 merged_gt.setdefault(key, {}).update({sid: int(val) for sid, val in seat_map.items()})
+
+    # Load held-out val frame indices from pic_clean_labeled/val.txt if present
+    val_frame_set: set[str] = set()
+    val_txt = labeled_dir / "val.txt"
+    if val_txt.exists():
+        stem_to_idx = {Path(f["clean_file"]).stem: str(f["frame_index"]) for f in manifest["frames"]}
+        for line in val_txt.read_text(encoding="utf-8").splitlines():
+            stem = Path(line.strip()).stem
+            if stem in stem_to_idx:
+                val_frame_set.add(stem_to_idx[stem])
 
     gt_path = cleaned_dir / "c200_ground_truth.json"
     if not merged_gt and gt_path.exists():
@@ -82,6 +108,9 @@ def evaluate_models_against_ground_truth(cleaned_dir: Path) -> dict[str, Any]:
         missing_samples = 0
         excl_ref_total = excl_ref_correct = 0
         excl_ref_core_total = excl_ref_core_correct = 0
+        val_total = val_correct = 0
+        val_core_total = val_core_correct = 0
+        val_conf_mat: Counter[tuple[int, int]] = Counter()
         full_total = full_correct = 0
         partial_total = partial_correct = 0
         core_total = core_correct = 0
@@ -95,6 +124,7 @@ def evaluate_models_against_ground_truth(cleaned_dir: Path) -> dict[str, Any]:
             f_tot = f_ok = 0
             mismatches = []
             is_ref_frame = fidx_str in ref_frames
+            is_val_frame = fidx_str in val_frame_set
             for sid, gt_val in gt_seats.items():
                 if sid not in pred_seats or sid not in roi_seats:
                     missing_samples += 1
@@ -115,6 +145,12 @@ def evaluate_models_against_ground_truth(cleaned_dir: Path) -> dict[str, Any]:
                     if is_ok:
                         excl_ref_correct += 1
 
+                if is_val_frame:
+                    val_total += 1
+                    val_conf_mat[(gt_val, pred_val)] += 1
+                    if is_ok:
+                        val_correct += 1
+
                 if int(roi_seats[sid].get("depth_rank", 0)) >= 44:
                     core_total += 1
                     if is_ok:
@@ -123,6 +159,10 @@ def evaluate_models_against_ground_truth(cleaned_dir: Path) -> dict[str, Any]:
                         excl_ref_core_total += 1
                         if is_ok:
                             excl_ref_core_correct += 1
+                    if is_val_frame:
+                        val_core_total += 1
+                        if is_ok:
+                            val_core_correct += 1
 
                 if roi_seats[sid]["person_only"]:
                     partial_total += 1
@@ -166,6 +206,15 @@ def evaluate_models_against_ground_truth(cleaned_dir: Path) -> dict[str, Any]:
             if support > 0:
                 f1_vals.append(f1)
 
+        val_f1_vals = []
+        if val_total > 0:
+            for cls_id in (0, 1, 2):
+                vtp = val_conf_mat[(cls_id, cls_id)]
+                vfp = sum(v for (g, p), v in val_conf_mat.items() if p == cls_id and g != cls_id)
+                vfn = sum(v for (g, p), v in val_conf_mat.items() if g == cls_id and p != cls_id)
+                if vtp + vfn > 0:
+                    val_f1_vals.append(_compute_f1(vtp, vfp, vfn))
+
         models_report[m] = {
             "model_name": m,
             "avg_ms_per_frame": vis.get("avg_ms_per_frame"),
@@ -174,6 +223,10 @@ def evaluate_models_against_ground_truth(cleaned_dir: Path) -> dict[str, Any]:
             "correct_samples": correct,
             "accuracy": round(correct / max(1, total), 4),
             "excl_ref_accuracy": round(excl_ref_correct / max(1, excl_ref_total), 4),
+            "val_samples": val_total,
+            "val_accuracy": round(val_correct / val_total, 4) if val_total > 0 else None,
+            "val_core_accuracy": round(val_core_correct / val_core_total, 4) if val_core_total > 0 else None,
+            "val_macro_f1": round(sum(val_f1_vals) / len(val_f1_vals), 4) if val_f1_vals else None,
             "core_accuracy": round(core_correct / max(1, core_total), 4),
             "excl_ref_core_accuracy": round(excl_ref_core_correct / max(1, excl_ref_core_total), 4),
             "full_accuracy": round(full_correct / max(1, full_total), 4),

@@ -2,38 +2,58 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 
+from adapters.c200_replay.labeling._io import (
+    atomic_copy_file,
+    atomic_imwrite,
+    atomic_write_text,
+    validate_and_clamp_bbox,
+)
 from adapters.c200_replay.run_yolo_baseline import _bbox_polys_overlap_ratio, _box_iou
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-def _dedup_boxes(boxes: list[dict[str, Any]], iou_thr: float = 0.65) -> list[dict[str, Any]]:
+def _dedup_boxes(boxes: list[dict[str, Any]], iou_thr: float = 0.65) -> tuple[list[dict[str, Any]], int]:
     kept: list[dict[str, Any]] = []
+    dropped = 0
     for b in boxes:
         if any(k["cls"] == b["cls"] and _box_iou(k["bbox"], b["bbox"]) >= iou_thr for k in kept):
+            dropped += 1
             continue
         kept.append(b)
-    return kept
+    return kept, dropped
 
 
 def commit_frame_label(
-    frame_index: int, decision_path: Path, repo_root: Path = REPO_ROOT
+    frame_index: int,
+    decision_path: Path,
+    repo_root: Path = REPO_ROOT,
+    force: bool = False,
 ) -> dict[str, Any]:
     cleaned_dir = repo_root / "data/cleaned"
     labeled_dir = repo_root / "data/pic_clean_labeled"
     work_dir = labeled_dir / "_work" / f"F{frame_index:03d}"
+    gt_out = labeled_dir / "seat_gt" / f"frame_{frame_index:03d}.json"
+
+    if gt_out.exists() and not force:
+        existing_rec = json.loads(gt_out.read_text(encoding="utf-8"))
+        if existing_rec.get("pro_audited") is True:
+            raise RuntimeError(
+                f"Frame {frame_index:03d} is already pro_audited=True; refusing draft overwrite (pass --force to override)."
+            )
 
     kit = json.loads((work_dir / "kit.json").read_text(encoding="utf-8"))
     roi_cfg = json.loads((cleaned_dir / "c200_roi_config.json").read_text(encoding="utf-8"))
     roi_seats = roi_cfg["seats"]
     dec = json.loads(decision_path.read_text(encoding="utf-8"))
+    if "frame_index" in dec and int(dec["frame_index"]) != frame_index:
+        raise ValueError(f"decision frame_index={dec['frame_index']} != --frame {frame_index}")
 
     # 1) Validate 105-seat ground truth strictly
     raw_seats = dec.get("seat_states")
@@ -63,11 +83,24 @@ def commit_frame_label(
     # 2) Build final audited 2-class YOLO11 boxes (0=person, 1=personal_item)
     img_w = int(kit["image_width"])
     img_h = int(kit["image_height"])
+    valid_ids = {int(p["id"]) for p in kit["proposals"]}
     drop_ids = {int(x) for x in dec.get("drop_proposal_ids", [])}
     reclass = {int(k): int(v) for k, v in (dec.get("reclass_proposals") or {}).items()}
     adjust = {int(k): v for k, v in (dec.get("adjust_proposals") or {}).items()}
+    unknown_ids = sorted((drop_ids | set(reclass) | set(adjust)) - valid_ids)
+    if unknown_ids:
+        raise ValueError(f"Unknown proposal IDs in decision: {unknown_ids[:15]}")
 
-    final_boxes: list[dict[str, Any]] = []
+    priority_boxes: list[dict[str, Any]] = []
+    kept_boxes: list[dict[str, Any]] = []
+
+    for idx, add in enumerate(dec.get("add_boxes", [])):
+        cls_id = int(add["cls"])
+        if cls_id not in (0, 1):
+            raise ValueError(f"Invalid add_boxes[{idx}].cls={cls_id}; must be 0 or 1")
+        clamped = validate_and_clamp_bbox(add["bbox"], img_w, img_h, f"add_boxes[{idx}]")
+        priority_boxes.append({"cls": cls_id, "bbox": clamped, "source": f"add#{idx}"})
+
     for p in kit["proposals"]:
         pid = int(p["id"])
         if pid in drop_ids:
@@ -75,28 +108,17 @@ def commit_frame_label(
         cls_id = reclass.get(pid, int(p["cls"]))
         if cls_id not in (0, 1):
             raise ValueError(f"Invalid reclass {cls_id} for proposal {pid}")
-        bbox = adjust.get(pid, p["bbox"])
-        x1, y1, x2, y2 = [float(v) for v in bbox]
-        x1, x2 = max(0.0, min(float(img_w), x1)), max(0.0, min(float(img_w), x2))
-        y1, y2 = max(0.0, min(float(img_h), y1)), max(0.0, min(float(img_h), y2))
-        if x2 - x1 < 4.0 or y2 - y1 < 4.0:
-            continue
-        final_boxes.append({"cls": cls_id, "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)], "source": f"prop#{pid}"})
+        if pid in adjust:
+            clamped = validate_and_clamp_bbox(adjust[pid], img_w, img_h, f"adjust_proposals[{pid}]")
+            priority_boxes.append({"cls": cls_id, "bbox": clamped, "source": f"adj#{pid}"})
+        else:
+            clamped = validate_and_clamp_bbox(p["bbox"], img_w, img_h, f"proposal[{pid}]")
+            kept_boxes.append({"cls": cls_id, "bbox": clamped, "source": f"prop#{pid}"})
 
-    for idx, add in enumerate(dec.get("add_boxes", [])):
-        cls_id = int(add["cls"])
-        if cls_id not in (0, 1):
-            raise ValueError(f"Invalid add_boxes[{idx}].cls={cls_id}; must be 0 or 1")
-        x1, y1, x2, y2 = [float(v) for v in add["bbox"]]
-        x1, x2 = max(0.0, min(float(img_w), x1)), max(0.0, min(float(img_w), x2))
-        y1, y2 = max(0.0, min(float(img_h), y1)), max(0.0, min(float(img_h), y2))
-        if x2 - x1 < 4.0 or y2 - y1 < 4.0:
-            raise ValueError(f"Degenerate add_boxes[{idx}] bbox={add['bbox']}")
-        final_boxes.append({"cls": cls_id, "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)], "source": f"add#{idx}"})
+    # Prioritize explicit additions & adjustments ahead of untouched proposals during NMS dedup
+    final_boxes, dedup_dropped = _dedup_boxes(priority_boxes + kept_boxes, iou_thr=0.65)
 
-    final_boxes = _dedup_boxes(final_boxes, iou_thr=0.65)
-
-    # 3) Write standard YOLO11 images/ + labels/ + visualized/ + seat_gt/
+    # 3) Write standard YOLO11 images/ + labels/ + visualized/ + seat_gt/ atomically
     images_dir = labeled_dir / "images"
     labels_dir = labeled_dir / "labels"
     vis_dir = labeled_dir / "visualized"
@@ -107,8 +129,8 @@ def commit_frame_label(
     stem = kit["stem"]
     src_img = repo_root / kit["clean_file"]
     dst_img = images_dir / f"{stem}.jpg"
-    if not dst_img.exists():
-        shutil.copy2(src_img, dst_img)
+    if not dst_img.exists() or dst_img.stat().st_size != src_img.stat().st_size:
+        atomic_copy_file(src_img, dst_img)
 
     yolo_lines: list[str] = []
     for b in final_boxes:
@@ -120,7 +142,7 @@ def commit_frame_label(
         yolo_lines.append(f"{b['cls']} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}")
 
     label_path = labels_dir / f"{stem}.txt"
-    label_path.write_text("\n".join(yolo_lines) + ("\n" if yolo_lines else ""), encoding="utf-8")
+    atomic_write_text(label_path, "\n".join(yolo_lines) + ("\n" if yolo_lines else ""))
 
     # 4) Consistency cross-check: seats labeled 1 (person) without any overlapping person box
     person_boxes = [b["bbox"] for b in final_boxes if b["cls"] == 0]
@@ -140,6 +162,8 @@ def commit_frame_label(
 
     # 5) Render final verified visualization for audit & user review
     img = cv2.imread(str(src_img))
+    if img is None:
+        raise FileNotFoundError(f"Cannot read source image: {src_img}")
     overlay = img.copy()
     st_colors = {0: (160, 160, 160), 1: (60, 210, 60), 2: (0, 165, 255)}
     for sid, val in seat_gt.items():
@@ -165,9 +189,9 @@ def commit_frame_label(
         1,
     )
     vis_path = vis_dir / f"{stem}.jpg"
-    cv2.imwrite(str(vis_path), blended, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    atomic_imwrite(vis_path, blended, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
 
-    # 6) Save per-frame ground truth artifact
+    # 6) Save per-frame ground truth artifact atomically
     gt_record = {
         "frame_index": frame_index,
         "timestamp": kit["timestamp"],
@@ -177,6 +201,7 @@ def commit_frame_label(
         "visualized_file": f"data/pic_clean_labeled/visualized/{stem}.jpg",
         "seat_states": seat_gt,
         "box_counts": {"person": n_p, "personal_item": n_i, "total": len(final_boxes)},
+        "dedup_dropped": dedup_dropped,
         "audit_notes": dec.get("notes", ""),
         "partial_sanitized": partial_sanitized,
         "warnings": {
@@ -184,8 +209,7 @@ def commit_frame_label(
             "item_seat_without_box": item_seat_without_box,
         },
     }
-    gt_out = seat_gt_dir / f"frame_{frame_index:03d}.json"
-    gt_out.write_text(json.dumps(gt_record, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(gt_out, json.dumps(gt_record, ensure_ascii=False, indent=2))
 
     return {
         "status": "OK",
@@ -197,6 +221,7 @@ def commit_frame_label(
             "2": sum(v == 2 for v in seat_gt.values()),
         },
         "box_counts": gt_record["box_counts"],
+        "dedup_dropped": dedup_dropped,
         "visualized_file": str(vis_path),
         "warnings": gt_record["warnings"],
     }
@@ -206,8 +231,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Validate & commit audited YOLO11 labels + 105-seat GT for one frame.")
     parser.add_argument("--frame", type=int, required=True)
     parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--force", action="store_true", help="Allow overwriting a pro_audited frame.")
     args = parser.parse_args()
-    res = commit_frame_label(args.frame, args.input)
+    res = commit_frame_label(args.frame, args.input, force=args.force)
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
