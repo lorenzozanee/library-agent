@@ -28,6 +28,8 @@ VALID_TRUST_LEVELS: tuple[str, ...] = ("INTERNAL", "EXTERNAL")
 MAX_IMAGE_ATTACHMENTS = 4
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MiB decoded per image
 MAX_DATA_URL_LEN = 7_500_000  # Pre-decode string length guard
+MAX_GUIDANCE_LEN = 2000
+GUIDANCE_EDITABLE_STATUSES: tuple[str, ...] = ("PENDING", "NEEDS_HUMAN")
 
 
 @dataclass(frozen=True)
@@ -223,10 +225,20 @@ class _BaseEvolutionStore:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
+                if not isinstance(data.get("internal_guidance"), str):
+                    data["internal_guidance"] = ""
+                if not isinstance(data.get("internal_guidance_updated_at"), str):
+                    data["internal_guidance_updated_at"] = None
                 return data
         except (OSError, json.JSONDecodeError):
             return None
         return None
+
+    @staticmethod
+    def _has_active_guidance(data: dict[str, Any]) -> bool:
+        st = data.get("evolution_status")
+        guid = data.get("internal_guidance")
+        return st in GUIDANCE_EDITABLE_STATUSES and isinstance(guid, str) and bool(guid.strip())
 
     def _write_bundle_locked(
         self,
@@ -287,35 +299,84 @@ class _BaseEvolutionStore:
         status: EvolutionStatus,
         resolution: str = "",
         report_file: Optional[str] = None,
+        internal_guidance: Optional[str] = None,
     ) -> dict[str, Any]:
         if status not in VALID_EVOLUTION_STATUSES:
             raise ValueError(f"Invalid status '{status}'; expected one of {VALID_EVOLUTION_STATUSES}")
+        clean_guidance: Optional[str] = None
+        if internal_guidance is not None:
+            if not isinstance(internal_guidance, str):
+                raise ValueError("内部处理建议必须为文本字符串")
+            if status not in GUIDANCE_EDITABLE_STATUSES:
+                raise ValueError(
+                    "仅待处理（PENDING）或待人工决策（NEEDS_HUMAN）的条目可同步编辑内部处理建议"
+                )
+            clean_guidance = internal_guidance.strip()
+            if len(clean_guidance) > MAX_GUIDANCE_LEN:
+                raise ValueError(f"内部处理建议不能超过 {MAX_GUIDANCE_LEN} 字")
         with self._lock:
             found = self._find_by_id_locked(record_id)
             if found is None:
                 raise KeyError(f"Unknown {self._entity_label}: {record_id}")
             path, data = found
+            now_iso = datetime.now().astimezone().isoformat()
             data["evolution_status"] = status
             data["evolution_resolution"] = resolution.strip()
-            data["evolution_updated_at"] = datetime.now().astimezone().isoformat()
+            data["evolution_updated_at"] = now_iso
             if report_file is not None:
                 data["evolution_report_file"] = report_file
+            if clean_guidance is not None:
+                data["internal_guidance"] = clean_guidance
+                data["internal_guidance_updated_at"] = now_iso if clean_guidance else None
             _atomic_write_json(path, data)
             return data
 
-    def count_summary(self) -> dict[str, int]:
-        """Count total and PENDING records in a single directory pass."""
+    def update_internal_guidance(self, record_id: str, guidance: str) -> dict[str, Any]:
+        """Save or clear team-authored handling guidance on an unresolved evolution record."""
+        if not isinstance(guidance, str):
+            raise ValueError("内部处理建议必须为文本字符串")
+        clean = guidance.strip()
+        if len(clean) > MAX_GUIDANCE_LEN:
+            raise ValueError(f"内部处理建议不能超过 {MAX_GUIDANCE_LEN} 字")
+        with self._lock:
+            found = self._find_by_id_locked(record_id)
+            if found is None:
+                raise KeyError(f"Unknown {self._entity_label}: {record_id}")
+            path, data = found
+            cur_status = data.get("evolution_status")
+            if cur_status not in GUIDANCE_EDITABLE_STATUSES:
+                raise ValueError(
+                    "仅待处理（PENDING）或待人工决策（NEEDS_HUMAN）的条目可编辑内部处理建议"
+                )
+            data["internal_guidance"] = clean
+            data["internal_guidance_updated_at"] = (
+                datetime.now().astimezone().isoformat() if clean else None
+            )
+            _atomic_write_json(path, data)
+            return data
+
+    def count_summary(self) -> dict[str, Any]:
+        """Count total, status breakdown, and active guidance counts in a single directory pass."""
         with self._lock:
             total = 0
-            pending = 0
+            by_status = {s: 0 for s in VALID_EVOLUTION_STATUSES}
+            with_guidance = 0
             for path in self._iter_files():
                 data = self._read_file(path)
                 if data is None:
                     continue
                 total += 1
-                if data.get("evolution_status") == "PENDING":
-                    pending += 1
-        return {"pending": pending, "total": total}
+                st = data.get("evolution_status")
+                if st in by_status:
+                    by_status[st] += 1
+                if self._has_active_guidance(data):
+                    with_guidance += 1
+        return {
+            "pending": by_status["PENDING"],
+            "total": total,
+            "by_status": by_status,
+            "with_guidance": with_guidance,
+        }
 
 
 class FalsePositiveFeedbackStore(_BaseEvolutionStore):
@@ -381,6 +442,8 @@ class FalsePositiveFeedbackStore(_BaseEvolutionStore):
             "evolution_resolution": "",
             "evolution_updated_at": None,
             "evolution_report_file": None,
+            "internal_guidance": "",
+            "internal_guidance_updated_at": None,
             "evidence_image_file": img_filename,
             "attachments": att_metas,
             "reject_reason": reason,
@@ -592,6 +655,8 @@ class UserFeedbackStore(_BaseEvolutionStore):
             "evolution_resolution": "",
             "evolution_updated_at": None,
             "evolution_report_file": None,
+            "internal_guidance": "",
+            "internal_guidance_updated_at": None,
             "category": category,
             "title": clean_title,
             "description": clean_desc,
@@ -659,3 +724,47 @@ class UserFeedbackStore(_BaseEvolutionStore):
                 if isinstance(att, dict):
                     _unlink_safe(self._dir, att.get("file"))
             return True
+
+    def count_summary(self) -> dict[str, Any]:
+        """Count total, status breakdown, guidance counts, and per-category stats in one pass."""
+        with self._lock:
+            total = 0
+            by_status = {s: 0 for s in VALID_EVOLUTION_STATUSES}
+            with_guidance = 0
+            by_category: dict[str, dict[str, Any]] = {
+                cat: {
+                    "pending": 0,
+                    "total": 0,
+                    "with_guidance": 0,
+                    "by_status": {s: 0 for s in VALID_EVOLUTION_STATUSES},
+                }
+                for cat in VALID_FEEDBACK_CATEGORIES
+            }
+            for path in self._iter_files():
+                data = self._read_file(path)
+                if data is None:
+                    continue
+                total += 1
+                st = data.get("evolution_status")
+                cat = data.get("category")
+                has_guid = self._has_active_guidance(data)
+                if st in by_status:
+                    by_status[st] += 1
+                if has_guid:
+                    with_guidance += 1
+                if cat in by_category:
+                    bucket = by_category[cat]
+                    bucket["total"] += 1
+                    if st in bucket["by_status"]:
+                        bucket["by_status"][st] += 1
+                        if st == "PENDING":
+                            bucket["pending"] += 1
+                    if has_guid:
+                        bucket["with_guidance"] += 1
+        return {
+            "pending": by_status["PENDING"],
+            "total": total,
+            "by_status": by_status,
+            "with_guidance": with_guidance,
+            "by_category": by_category,
+        }

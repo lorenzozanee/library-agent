@@ -56,6 +56,7 @@ class EvolutionReportItem:
     after_caption: str = "优化后复验图"
     extra_images: list[tuple[bytes, str]] = field(default_factory=list)
     trust_level: str = "EXTERNAL"
+    internal_guidance: str = ""
 
 
 @dataclass
@@ -74,6 +75,7 @@ class FeedbackEvolutionReportItem:
     attachments: list[tuple[bytes, str]] = field(default_factory=list)
     after_images: list[tuple[bytes, str]] = field(default_factory=list)
     trust_level: str = "EXTERNAL"
+    internal_guidance: str = ""
 
 
 def _to_image_data_uri(raw: Optional[bytes]) -> Optional[str]:
@@ -135,6 +137,18 @@ def _render_feedback_photo_cell(item: FeedbackEvolutionReportItem) -> str:
     for idx, (raw, cap) in enumerate(item.after_images, start=1):
         imgs.append((raw, (cap or "").strip() or f"实现效果 #{idx}", alt_prefix))
     return _render_photo_cards(imgs, empty_label="无附带截图")
+
+
+def _render_guidance_block(guidance: str) -> str:
+    text = (guidance or "").strip()
+    if not text:
+        return ""
+    return (
+        '<div class="guidance-box">'
+        '<div class="guidance-title">内部处理建议</div>'
+        f'<div class="pre-text">{html.escape(text)}</div>'
+        "</div>"
+    )
 
 
 def render_evolution_report_html(
@@ -201,12 +215,13 @@ def render_evolution_report_html(
                 if it.trust_level == "INTERNAL"
                 else '<span class="trust-badge trust-external">外部访客</span>'
             )
+            guidance_html = _render_guidance_block(it.internal_guidance)
             rows_html.append(
                 f"""    <tr>
       <td><code>{html.escape(it.ticket_id)}</code> {trust_html}<br><small>{html.escape(it.report_id)}</small>{anom_html}</td>
       <td><b>{html.escape(it.seat_id)}</b><br><small>Frame #{it.frame_index:03d}<br>({html.escape(it.replay_timestamp)})</small></td>
       <td>{_render_fp_photo_cell(it)}</td>
-      <td class="pre-text">{html.escape(it.reject_reason)}</td>
+      <td><div class="pre-text">{html.escape(it.reject_reason)}</div>{guidance_html}</td>
       <td><span class="badge {badge_cls}">{html.escape(it.status)}</span></td>
       <td class="pre-text">{html.escape(it.root_cause_and_fix)}</td>
       <td>{ver_html}</td>
@@ -253,12 +268,13 @@ def render_evolution_report_html(
                 if fb.trust_level == "INTERNAL"
                 else '<span class="trust-badge trust-external">外部访客</span>'
             )
+            guidance_html = _render_guidance_block(fb.internal_guidance)
             fb_rows_html.append(
                 f"""    <tr>
       <td><span class="cat-badge {cat_cls}">{html.escape(cat_label)}</span> {trust_html}<br><small>{html.escape(fb.feedback_id)}</small><br><small>{html.escape(fb.submitted_at)}</small></td>
       <td><b>{html.escape(role_label)}</b>{contact_part}{ctx_html}</td>
       <td>{_render_feedback_photo_cell(fb)}</td>
-      <td><b>{html.escape(fb.title)}</b><div class="pre-text" style="margin-top:4px">{html.escape(fb.description)}</div></td>
+      <td><b>{html.escape(fb.title)}</b><div class="pre-text" style="margin-top:4px">{html.escape(fb.description)}</div>{guidance_html}</td>
       <td><span class="badge {badge_cls}">{html.escape(fb.status)}</span></td>
       <td class="pre-text">{html.escape(fb.analysis_and_action)}</td>
       <td>{ver_html}</td>
@@ -328,6 +344,8 @@ def render_evolution_report_html(
   .trust-badge {{ display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 700; white-space: nowrap; vertical-align: middle; }}
   .trust-internal {{ background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }}
   .trust-external {{ background: #f1f5f9; color: #475569; }}
+  .guidance-box {{ margin-top: 8px; padding: 8px 10px; border-radius: 6px; background: #eff6ff; border: 1px solid #bfdbfe; border-left: 3px solid #2563eb; color: #1e3a8a; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }}
+  .guidance-title {{ font-weight: 700; margin-bottom: 3px; color: #1d4ed8; font-size: 11.5px; }}
   .anom-tag {{ margin-top: 6px; font-size: 11px; color: #64748b; }}
   .photo-pair {{ display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-start; }}
   .photo-card {{ margin: 0; text-align: center; }}

@@ -1427,6 +1427,219 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         )
         self.assertEqual(res.status, TicketStatus.AUTO_RESOLVED)
 
+    def test_evolution_internal_guidance_summary_and_report(self) -> None:
+        """Internal handling guidance persists, guards closed items, aggregates summary, and renders in HTML."""
+        import json as _json
+        import tempfile
+        from core.evolution_report import (
+            EvolutionReportItem,
+            FeedbackEvolutionReportItem,
+            render_evolution_report_html,
+        )
+        from core.feedback_store import (
+            FalsePositiveFeedbackStore,
+            MAX_GUIDANCE_LEN,
+            UserFeedbackStore,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            fp_dir = Path(td) / "fp"
+            fb_dir = Path(td) / "fb"
+            fp_store = FalsePositiveFeedbackStore(fp_dir)
+            fb_store = UserFeedbackStore(fb_dir)
+
+            # 1) Legacy record without internal_guidance (or null/non-string) loads cleanly
+            fp_dir.mkdir(parents=True, exist_ok=True)
+            legacy_path = fp_dir / "20261029_090000_000001_TK-OLD_11111111.json"
+            legacy_path.write_text(
+                _json.dumps(
+                    {
+                        "report_id": "FP-LEGACY-1",
+                        "reported_at": "2026-10-29T09:00:00+08:00",
+                        "trust_level": "EXTERNAL",
+                        "evolution_status": "PENDING",
+                        "evolution_resolution": "",
+                        "internal_guidance": None,
+                        "internal_guidance_updated_at": 12345,
+                        "reject_reason": "旧记录兼容测试",
+                        "ticket": {"ticket_id": "TK-OLD", "seat_id": "LC2-E-010"},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            loaded_legacy = fp_store.get_report("FP-LEGACY-1")
+            self.assertIsNotNone(loaded_legacy)
+            self.assertEqual(loaded_legacy["internal_guidance"], "")
+            self.assertIsNone(loaded_legacy["internal_guidance_updated_at"])
+
+            # 2) Edit & clear guidance on PENDING / NEEDS_HUMAN, reject on RESOLVED / REJECTED
+            exact_2000 = "A" * MAX_GUIDANCE_LEN
+            self.assertEqual(
+                len(fp_store.update_internal_guidance("FP-LEGACY-1", exact_2000)["internal_guidance"]),
+                MAX_GUIDANCE_LEN,
+            )
+            upd_fp = fp_store.update_internal_guidance("FP-LEGACY-1", "  优先检查局部 ROI，不调全局阈值  ")
+            self.assertEqual(upd_fp["internal_guidance"], "优先检查局部 ROI，不调全局阈值")
+            self.assertIsNotNone(upd_fp["internal_guidance_updated_at"])
+
+            with self.assertRaises(ValueError):
+                fp_store.update_internal_guidance("FP-LEGACY-1", "x" * (MAX_GUIDANCE_LEN + 1))
+            with self.assertRaises(ValueError):
+                fp_store.update_internal_guidance("FP-LEGACY-1", 123)  # type: ignore[arg-type]
+
+            with self.assertRaises(KeyError):
+                fp_store.update_internal_guidance("FP-NONEXISTENT", "test")
+
+            fb_bug = fb_store.record_feedback(category="BUG", description="按钮对齐错位")
+            fb_feat = fb_store.record_feedback(category="FEATURE", description="希望支持导出 CSV")
+            fb_ux = fb_store.record_feedback(category="UX", description="移动端字号太小")
+
+            fb_store.update_evolution_status(
+                fb_feat["feedback_id"],
+                "NEEDS_HUMAN",
+                resolution="需确认导出字段范围",
+            )
+            upd_feat = fb_store.update_internal_guidance(
+                fb_feat["feedback_id"],
+                "仅导出工单号、座位号、异常类型与状态四列",
+            )
+            self.assertEqual(upd_feat["internal_guidance"], "仅导出工单号、座位号、异常类型与状态四列")
+
+            # Verify NEEDS_HUMAN with guidance counts in with_guidance (and NOT in pending)
+            mid_sum = fb_store.count_summary()
+            self.assertEqual(mid_sum["pending"], 2)
+            self.assertEqual(mid_sum["by_status"]["NEEDS_HUMAN"], 1)
+            self.assertEqual(mid_sum["with_guidance"], 1)
+            self.assertEqual(mid_sum["by_category"]["FEATURE"]["pending"], 0)
+            self.assertEqual(mid_sum["by_category"]["FEATURE"]["with_guidance"], 1)
+
+            # Status update with internal_guidance=None preserves existing guidance
+            kept = fb_store.update_evolution_status(
+                fb_feat["feedback_id"], "NEEDS_HUMAN", resolution="等待补充说明"
+            )
+            self.assertEqual(kept["internal_guidance"], "仅导出工单号、座位号、异常类型与状态四列")
+
+            # Status update clearing guidance via whitespace resets timestamp
+            cleared_st = fb_store.update_evolution_status(
+                fb_feat["feedback_id"], "NEEDS_HUMAN", resolution="清空建议", internal_guidance="   "
+            )
+            self.assertEqual(cleared_st["internal_guidance"], "")
+            self.assertIsNone(cleared_st["internal_guidance_updated_at"])
+
+            # Over-length or closed-target internal_guidance via update_evolution_status is rejected
+            with self.assertRaises(ValueError):
+                fb_store.update_evolution_status(
+                    fb_feat["feedback_id"], "PENDING", internal_guidance="z" * (MAX_GUIDANCE_LEN + 1)
+                )
+            with self.assertRaises(ValueError):
+                fb_store.update_evolution_status(
+                    fb_feat["feedback_id"], "RESOLVED", internal_guidance="不应允许在关闭时覆写"
+                )
+            with self.assertRaises(ValueError):
+                fb_store.update_evolution_status(
+                    fb_feat["feedback_id"], "REJECTED", internal_guidance="不应允许在驳回时覆写"
+                )
+
+            # Re-open NEEDS_HUMAN -> PENDING while updating guidance atomically
+            reopened = fb_store.update_evolution_status(
+                fb_feat["feedback_id"],
+                "PENDING",
+                resolution="已人工拍板，退回待处理队列",
+                internal_guidance="拍板方案：导出 4 列 CSV",
+            )
+            self.assertEqual(reopened["evolution_status"], "PENDING")
+            self.assertEqual(reopened["internal_guidance"], "拍板方案：导出 4 列 CSV")
+
+            # Mark UX item RESOLVED (after attaching guidance) -> guidance kept historically, excluded from active count, & editing blocked
+            fb_store.update_internal_guidance(fb_ux["feedback_id"], "优先放大至 14px")
+            fb_store.update_evolution_status(fb_ux["feedback_id"], "RESOLVED", resolution="已调大字号")
+            ux_after = fb_store.get_feedback(fb_ux["feedback_id"])
+            self.assertIsNotNone(ux_after)
+            self.assertEqual(ux_after["internal_guidance"], "优先放大至 14px")
+            with self.assertRaises(ValueError):
+                fb_store.update_internal_guidance(fb_ux["feedback_id"], "已关闭不应再编辑")
+
+            # Mark BUG item REJECTED -> editing guidance must also be blocked
+            fb_store.update_evolution_status(fb_bug["feedback_id"], "REJECTED", resolution="误操作")
+            with self.assertRaises(ValueError):
+                fb_store.update_internal_guidance(fb_bug["feedback_id"], "已驳回不应编辑")
+
+            # Summary breakdown (UX RESOLVED excluded from with_guidance; FEATURE PENDING included)
+            fp_sum = fp_store.count_summary()
+            self.assertEqual(fp_sum["pending"], 1)
+            self.assertEqual(fp_sum["total"], 1)
+            self.assertEqual(fp_sum["with_guidance"], 1)
+            self.assertEqual(fp_sum["by_status"]["PENDING"], 1)
+
+            fb_sum = fb_store.count_summary()
+            self.assertEqual(fb_sum["total"], 3)
+            self.assertEqual(fb_sum["pending"], 1)
+            self.assertEqual(fb_sum["with_guidance"], 1)
+            self.assertEqual(fb_sum["by_status"]["RESOLVED"], 1)
+            self.assertEqual(fb_sum["by_status"]["REJECTED"], 1)
+            self.assertEqual(fb_sum["by_category"]["BUG"]["by_status"]["REJECTED"], 1)
+            self.assertEqual(fb_sum["by_category"]["FEATURE"]["with_guidance"], 1)
+            self.assertEqual(fb_sum["by_category"]["UX"]["with_guidance"], 0)
+            self.assertEqual(fb_sum["by_category"]["UX"]["by_status"]["RESOLVED"], 1)
+
+            # Clearing guidance clears timestamp and decrements with_guidance
+            cleared = fp_store.update_internal_guidance("FP-LEGACY-1", "   ")
+            self.assertEqual(cleared["internal_guidance"], "")
+            self.assertIsNone(cleared["internal_guidance_updated_at"])
+            self.assertEqual(fp_store.count_summary()["with_guidance"], 0)
+
+            # 3) HTML report renders internal_guidance with XSS escaping and omits block when blank
+            report_html = render_evolution_report_html(
+                title="内部处理建议报告测试",
+                items=[
+                    EvolutionReportItem(
+                        ticket_id="TK-OLD",
+                        report_id="FP-LEGACY-1",
+                        seat_id="LC2-E-010",
+                        frame_index=12,
+                        replay_timestamp="2026-10-29T09:00:00",
+                        reject_reason="桌灯反光",
+                        status="RESOLVED",
+                        root_cause_and_fix="已按内部建议仅收窄局部掩膜",
+                        internal_guidance="只调局部掩膜 <img src=x onerror=alert(1)>",
+                    )
+                ],
+                feedback_items=[
+                    FeedbackEvolutionReportItem(
+                        feedback_id=fb_feat["feedback_id"],
+                        category="FEATURE",
+                        title="导出 CSV",
+                        description="希望支持导出 CSV",
+                        submitted_at="2026-10-29T10:00:00+08:00",
+                        status="RESOLVED",
+                        analysis_and_action="已按团队拍板导出 4 列 CSV",
+                        internal_guidance="拍板方案：导出 4 列 CSV",
+                    )
+                ],
+            )
+            self.assertIn("内部处理建议", report_html)
+            self.assertIn("拍板方案：导出 4 列 CSV", report_html)
+            self.assertNotIn("<img src=x onerror=alert(1)>", report_html)
+            self.assertIn("&lt;img src=x onerror=alert(1)&gt;", report_html)
+
+            blank_guid_html = render_evolution_report_html(
+                title="无内部建议测试",
+                feedback_items=[
+                    FeedbackEvolutionReportItem(
+                        feedback_id=fb_bug["feedback_id"],
+                        category="BUG",
+                        title="空白建议测试",
+                        description="测试不渲染 guidance-box",
+                        submitted_at="2026-10-29T10:05:00+08:00",
+                        status="REJECTED",
+                        analysis_and_action="无效反馈",
+                        internal_guidance="   ",
+                    )
+                ],
+            )
+            self.assertNotIn('<div class="guidance-box">', blank_guid_html)
+
 
 if __name__ == "__main__":
     unittest.main()
