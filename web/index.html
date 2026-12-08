@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>交大主馆 C200 东区 · 自习座位智能感知与协同调度智能体</title>
-  <link rel="stylesheet" href="/styles.css?v=10" />
+  <link rel="stylesheet" href="/styles.css?v=11" />
 </head>
 <body>
   <!-- Top Global Causal Replay Header -->
@@ -496,8 +496,9 @@
         </details>
         <div class="fp-form-error hidden" id="fbFormError" role="alert"></div>
 
-        <div class="fp-modal-actions">
-          <button type="button" class="act-btn" id="btnCancelFeedbackModal">取消</button>
+        <div class="fp-modal-actions fb-modal-actions">
+          <button type="button" class="act-btn fb-clear-draft-btn hidden" id="btnClearFeedbackDraft">清空草稿</button>
+          <button type="button" class="act-btn" id="btnCancelFeedbackModal" title="关闭弹窗并暂存已填内容与截图，稍后可继续编辑">暂存收起</button>
           <button type="submit" class="primary-btn" id="btnSubmitFeedbackModal">提交至自进化队列</button>
         </div>
       </form>
@@ -507,6 +508,6 @@
   <!-- Transient Toast Feedback -->
   <div class="toast-banner hidden" id="toastBanner" role="status" aria-live="polite"></div>
 
-  <script src="/app.js?v=10"></script>
+  <script src="/app.js?v=11"></script>
 </body>
 </html>

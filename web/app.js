@@ -27,6 +27,8 @@
     fpAttachments: [], // [{ filename, data_url }]
     fbCategory: "BUG",
     fbAttachments: [], // [{ filename, data_url }]
+    fbDraft: null, // cached in-memory draft { category, reporter_role, roleTouched, contact, title, description, attachments }
+    fbRoleTouched: false,
     bookingMapCtx: null, // { targetSeatId, selectedSeatId, suggestedSlot, availableWindow, rec }
     toastTimer: null,
   };
@@ -39,6 +41,9 @@
   const ALLOWED_IMAGE_MIME = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
   const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(jpeg|png|webp|gif);base64,/i;
   const INTERNAL_TOKEN_STORAGE_KEY = "zagent_evo_internal_token";
+  const FEEDBACK_DRAFT_STORAGE_KEY = "zagent_feedback_draft_v1";
+  const VALID_FB_CATEGORIES = new Set(["BUG", "FEATURE", "UX"]);
+  const VALID_FB_ROLES = new Set(["librarian", "reader", "visitor"]);
 
   function loadSavedInternalToken() {
     try {
@@ -1106,7 +1111,7 @@
     return { filename: fname.slice(0, 120), data_url: dataUrl };
   }
 
-  function createAttachmentUploader({ listKey, dropzoneId, inputId, previewId, countId, errorId, isBusy }) {
+  function createAttachmentUploader({ listKey, dropzoneId, inputId, previewId, countId, errorId, isBusy, onChange }) {
     let sessionGen = 0;
     let processingCount = 0;
 
@@ -1165,6 +1170,7 @@
           state[listKey].splice(idx, 1);
           showErr("");
           render();
+          if (typeof onChange === "function") onChange();
         });
         card.appendChild(rmBtn);
         grid.appendChild(card);
@@ -1180,6 +1186,7 @@
       showErr("");
       render();
       const errors = [];
+      let addedCount = 0;
       try {
         for (const f of files) {
           if (gen !== sessionGen) return;
@@ -1195,6 +1202,7 @@
               break;
             }
             state[listKey].push(normalized);
+            addedCount += 1;
           } catch (err) {
             if (gen !== sessionGen) return;
             errors.push(err.message || "图片处理失败");
@@ -1204,6 +1212,7 @@
         processingCount = Math.max(0, processingCount - 1);
         if (gen === sessionGen) {
           render();
+          if (addedCount > 0 && typeof onChange === "function") onChange();
           if (errors.length) {
             showErr(errors[0]);
           }
@@ -1285,6 +1294,7 @@
     countId: "fbAttachCount",
     errorId: "fbFormError",
     isBusy: () => state.submittingFeedback,
+    onChange: () => saveFeedbackDraft(),
   });
 
   function closeFpRejectModal(force = false) {
@@ -1355,10 +1365,164 @@
   }
 
   // ==================== User Suggestion / Bug Feedback Modal ====================
-  function setFeedbackCategory(cat) {
-    state.fbCategory = cat;
+  function defaultFeedbackRoleForView() {
+    const ws = document.querySelector(".workspace");
+    const isReaderView =
+      state.pageMode === "reader" ||
+      ws?.dataset.activeView === "reader" ||
+      (window.innerWidth < 1024 && ["reader", "inbox"].includes(ws?.dataset.mobileTab || ""));
+    return isReaderView ? "reader" : "librarian";
+  }
+
+  function sanitizeDraftAttachments(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    const safe = [];
+    for (const item of rawList) {
+      if (safe.length >= MAX_IMAGE_ATTACHMENTS) break;
+      if (!item || typeof item !== "object") continue;
+      const dataUrl = typeof item.data_url === "string" ? item.data_url.trim() : "";
+      if (!SAFE_IMAGE_DATA_URL_RE.test(dataUrl)) continue;
+      if (estimateDataUrlBytes(dataUrl) > MAX_IMAGE_BYTES) continue;
+      const fname = typeof item.filename === "string" ? item.filename.slice(0, 120) : "screenshot.png";
+      safe.push({ filename: fname, data_url: dataUrl });
+    }
+    return safe;
+  }
+
+  function isMeaningfulFeedbackDraft(draft) {
+    if (!draft || typeof draft !== "object") return false;
+    return Boolean(
+      (draft.contact || "").trim() ||
+        (draft.title || "").trim() ||
+        (draft.description || "").trim() ||
+        (Array.isArray(draft.attachments) && draft.attachments.length > 0) ||
+        (draft.category && draft.category !== "BUG") ||
+        draft.roleTouched
+    );
+  }
+
+  function loadFeedbackDraft() {
+    if (state.fbDraft) return state.fbDraft;
+    try {
+      const raw = window.sessionStorage?.getItem(FEEDBACK_DRAFT_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return null;
+      const draft = {
+        category: VALID_FB_CATEGORIES.has(parsed.category) ? parsed.category : "BUG",
+        reporter_role: VALID_FB_ROLES.has(parsed.reporter_role) ? parsed.reporter_role : "",
+        roleTouched: Boolean(parsed.roleTouched),
+        contact: typeof parsed.contact === "string" ? parsed.contact.slice(0, 120) : "",
+        title: typeof parsed.title === "string" ? parsed.title.slice(0, 120) : "",
+        description: typeof parsed.description === "string" ? parsed.description.slice(0, 2000) : "",
+        attachments: sanitizeDraftAttachments(parsed.attachments),
+      };
+      if (!isMeaningfulFeedbackDraft(draft)) {
+        window.sessionStorage?.removeItem(FEEDBACK_DRAFT_STORAGE_KEY);
+        return null;
+      }
+      state.fbDraft = draft;
+      return draft;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function syncFeedbackDraftUi() {
+    const hasDraft = isMeaningfulFeedbackDraft(state.fbDraft);
+    const ctaBtn = $("btnOpenFeedback");
+    if (ctaBtn) {
+      ctaBtn.classList.toggle("has-draft", hasDraft);
+      ctaBtn.title = hasDraft
+        ? "有未提交的建议 / Bug 草稿，点击继续编辑"
+        : "提交功能建议或反馈系统 Bug（支持附带截图，纳入系统自进化闭环）";
+    }
+    const clearBtn = $("btnClearFeedbackDraft");
+    if (clearBtn) {
+      clearBtn.classList.toggle("hidden", !hasDraft);
+    }
+  }
+
+  function saveFeedbackDraft() {
+    const category = VALID_FB_CATEGORIES.has(state.fbCategory) ? state.fbCategory : "BUG";
+    const roleVal = $("fbRoleSelect")?.value || "";
+    const reporterRole = VALID_FB_ROLES.has(roleVal) ? roleVal : defaultFeedbackRoleForView();
+    const contact = ($("fbContactInput")?.value || "").slice(0, 120);
+    const title = ($("fbTitleInput")?.value || "").slice(0, 120);
+    const description = ($("fbDescInput")?.value || "").slice(0, 2000);
+    const attachments = (state.fbAttachments || []).map((a) => ({
+      filename: a.filename || "screenshot.png",
+      data_url: a.data_url,
+    }));
+    const draft = {
+      category,
+      reporter_role: reporterRole,
+      roleTouched: Boolean(state.fbRoleTouched),
+      contact,
+      title,
+      description,
+      attachments,
+    };
+    if (!isMeaningfulFeedbackDraft(draft)) {
+      state.fbDraft = null;
+      try {
+        window.sessionStorage?.removeItem(FEEDBACK_DRAFT_STORAGE_KEY);
+      } catch (_) {
+        // Ignore storage restrictions
+      }
+      syncFeedbackDraftUi();
+      return;
+    }
+    state.fbDraft = draft;
+    try {
+      window.sessionStorage?.setItem(FEEDBACK_DRAFT_STORAGE_KEY, JSON.stringify(draft));
+    } catch (_) {
+      // Fallback when large base64 attachments exceed sessionStorage quota:
+      // keep full attachments in memory and persist text/selection fields to sessionStorage.
+      try {
+        window.sessionStorage?.setItem(
+          FEEDBACK_DRAFT_STORAGE_KEY,
+          JSON.stringify({ ...draft, attachments: [] })
+        );
+      } catch (_) {
+        // Ignore storage restrictions
+      }
+    }
+    syncFeedbackDraftUi();
+  }
+
+  function clearFeedbackDraft() {
+    state.fbDraft = null;
+    state.fbRoleTouched = false;
+    try {
+      window.sessionStorage?.removeItem(FEEDBACK_DRAFT_STORAGE_KEY);
+    } catch (_) {
+      // Ignore storage restrictions
+    }
+    fbUploader.clear();
+    setFeedbackCategory("BUG", { persist: false });
+    const roleEl = $("fbRoleSelect");
+    if (roleEl) roleEl.value = defaultFeedbackRoleForView();
+    const contactEl = $("fbContactInput");
+    const titleEl = $("fbTitleInput");
+    const descEl = $("fbDescInput");
+    if (contactEl) contactEl.value = "";
+    if (titleEl) titleEl.value = "";
+    if (descEl) descEl.value = "";
+    if ($("fbDescCount")) $("fbDescCount").textContent = "0 / 2000";
+    const errEl = $("fbFormError");
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+    syncFeedbackDraftUi();
+  }
+
+  function setFeedbackCategory(cat, { persist = true } = {}) {
+    const safeCat = VALID_FB_CATEGORIES.has(cat) ? cat : "BUG";
+    state.fbCategory = safeCat;
     document.querySelectorAll("#fbCategoryGroup .fb-cat-btn").forEach((btn) => {
-      const active = btn.dataset.cat === cat;
+      const active = btn.dataset.cat === safeCat;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-checked", String(active));
     });
@@ -1369,8 +1533,9 @@
         FEATURE: "请描述希望新增的功能与使用场景（系统将在下次部署前由智能体评估实现或交由人工决策）...",
         UX: "请描述交互布局、文案或响应体验上可以改进的地方（支持附带截图说明）...",
       };
-      descEl.placeholder = phMap[cat] || phMap.BUG;
+      descEl.placeholder = phMap[safeCat] || phMap.BUG;
     }
+    if (persist) saveFeedbackDraft();
   }
 
   function getActiveFeedbackContext() {
@@ -1389,25 +1554,37 @@
 
   function openUserFeedbackModal() {
     if (state.submittingFeedback) return;
-    fbUploader.clear();
-    setFeedbackCategory("BUG");
+    const draft = loadFeedbackDraft();
     const roleEl = $("fbRoleSelect");
-    if (roleEl) {
-      const ws = document.querySelector(".workspace");
-      const isReaderView =
-        state.pageMode === "reader" ||
-        ws?.dataset.activeView === "reader" ||
-        (window.innerWidth < 1024 && ["reader", "inbox"].includes(ws?.dataset.mobileTab || ""));
-      roleEl.value = isReaderView ? "reader" : "librarian";
-    }
     const contactEl = $("fbContactInput");
     const titleEl = $("fbTitleInput");
     const descEl = $("fbDescInput");
     const errEl = $("fbFormError");
-    if (contactEl) contactEl.value = "";
-    if (titleEl) titleEl.value = "";
-    if (descEl) descEl.value = "";
-    if ($("fbDescCount")) $("fbDescCount").textContent = "0 / 2000";
+
+    if (draft) {
+      state.fbRoleTouched = Boolean(draft.roleTouched);
+      setFeedbackCategory(draft.category || "BUG", { persist: false });
+      if (roleEl) {
+        roleEl.value = draft.roleTouched && draft.reporter_role ? draft.reporter_role : defaultFeedbackRoleForView();
+      }
+      if (contactEl) contactEl.value = draft.contact || "";
+      if (titleEl) titleEl.value = draft.title || "";
+      if (descEl) descEl.value = draft.description || "";
+      if ($("fbDescCount")) $("fbDescCount").textContent = `${(draft.description || "").length} / 2000`;
+      if (!state.fbAttachments.length && Array.isArray(draft.attachments) && draft.attachments.length) {
+        state.fbAttachments = draft.attachments.map((a) => ({ ...a }));
+      }
+      fbUploader.render();
+    } else {
+      state.fbRoleTouched = false;
+      fbUploader.clear();
+      setFeedbackCategory("BUG", { persist: false });
+      if (roleEl) roleEl.value = defaultFeedbackRoleForView();
+      if (contactEl) contactEl.value = "";
+      if (titleEl) titleEl.value = "";
+      if (descEl) descEl.value = "";
+      if ($("fbDescCount")) $("fbDescCount").textContent = "0 / 2000";
+    }
     hydrateInternalTokenBox("fbInternalTokenInput", "fbRememberToken", "fbTokenSavedTag", "fbInternalTokenBox");
     if (errEl) {
       errEl.textContent = "";
@@ -1418,13 +1595,27 @@
     if (strip) {
       strip.textContent = `自动附带上下文：路由 ${ctx.pageRoute} · 视图 ${ctx.activeView} · ${ctx.model} · 帧 ${ctx.frameTag} · 视口 ${ctx.viewport}`;
     }
+    syncFeedbackDraftUi();
     $("userFeedbackModal")?.classList.remove("hidden");
-    setTimeout(() => descEl?.focus(), 40);
+    setTimeout(() => {
+      if (!descEl) return;
+      descEl.focus();
+      const end = descEl.value.length;
+      try {
+        descEl.setSelectionRange(end, end);
+      } catch (_) {
+        // Ignore on unsupported inputs
+      }
+    }, 40);
   }
 
-  function closeUserFeedbackModal(force = false) {
+  function closeUserFeedbackModal(force = false, { clearDraft = false } = {}) {
     if (!force && state.submittingFeedback) return;
-    fbUploader.clear();
+    if (clearDraft) {
+      clearFeedbackDraft();
+    } else {
+      saveFeedbackDraft();
+    }
     clearInternalTokenDom("fbInternalTokenInput", "fbInternalTokenBox");
     $("userFeedbackModal")?.classList.add("hidden");
     const errEl = $("fbFormError");
@@ -1457,16 +1648,31 @@
     $("btnOpenFeedback")?.addEventListener("click", openUserFeedbackModal);
     $("btnCloseFeedbackModal")?.addEventListener("click", () => closeUserFeedbackModal());
     $("btnCancelFeedbackModal")?.addEventListener("click", () => closeUserFeedbackModal());
+    $("btnClearFeedbackDraft")?.addEventListener("click", () => {
+      if (state.submittingFeedback) return;
+      clearFeedbackDraft();
+      $("fbDescInput")?.focus();
+      showToast("已清空当前反馈草稿", 2000);
+    });
     bindBackdropClose("userFeedbackModal", () => closeUserFeedbackModal());
 
     document.querySelectorAll("#fbCategoryGroup .fb-cat-btn").forEach((btn) => {
       btn.addEventListener("click", () => setFeedbackCategory(btn.dataset.cat || "BUG"));
     });
+    $("fbRoleSelect")?.addEventListener("change", () => {
+      state.fbRoleTouched = true;
+      saveFeedbackDraft();
+    });
+    $("fbContactInput")?.addEventListener("input", () => saveFeedbackDraft());
+    $("fbTitleInput")?.addEventListener("input", () => saveFeedbackDraft());
     $("fbDescInput")?.addEventListener("input", (e) => {
       const len = (e.target.value || "").length;
       if ($("fbDescCount")) $("fbDescCount").textContent = `${len} / 2000`;
       $("fbFormError")?.classList.add("hidden");
+      saveFeedbackDraft();
     });
+    loadFeedbackDraft();
+    syncFeedbackDraftUi();
     $("fbRememberToken")?.addEventListener("change", (e) => {
       if (!e.target.checked) {
         persistInternalToken("", false);
@@ -1539,7 +1745,7 @@
         persistInternalToken(internalToken, rememberToken && isInternal);
         syncSavedTokenTags();
         const chTag = isInternal ? "（内部可信通道）" : "";
-        closeUserFeedbackModal(true);
+        closeUserFeedbackModal(true, { clearDraft: true });
         showToast(
           attCnt > 0
             ? `已提交至服务器自进化队列${chTag}（附 ${attCnt} 张图片${fid ? ` · ${fid.slice(0, 18)}` : ""}）`

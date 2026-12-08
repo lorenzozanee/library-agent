@@ -1183,6 +1183,22 @@ class TestToolsAndAgent(unittest.TestCase):
                 api_app._our_login_rate_limiter.reset()
                 api_app._engine.jump_to(orig_pos)
 
+    def test_feedback_draft_ui_assets_served(self) -> None:
+        from fastapi.testclient import TestClient
+        from api import app as api_app
+
+        client = TestClient(api_app.app)
+        for route in ("/staff", "/reader"):
+            r = client.get(route)
+            self.assertEqual(r.status_code, 200)
+            self.assertIn("id=\"btnClearFeedbackDraft\"", r.text)
+            self.assertIn("/app.js?v=11", r.text)
+            self.assertIn("/styles.css?v=11", r.text)
+        js_resp = client.get("/app.js")
+        self.assertEqual(js_resp.status_code, 200)
+        self.assertIn("zagent_feedback_draft_v1", js_resp.text)
+        self.assertIn("clearFeedbackDraft", js_resp.text)
+
 
 if __name__ == "__main__":
     unittest.main()
