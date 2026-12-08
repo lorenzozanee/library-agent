@@ -409,6 +409,47 @@
     }
   }
 
+  const BOOKING_LABEL = {
+    FREE: "空闲",
+    RESERVED_UNCHECKED: "已约未签",
+    CHECKED_IN: "已签到",
+    TEMP_LEAVE: "合法暂离",
+  };
+  const VISION_LABEL = {
+    "-1": "不确定",
+    "0": "无人",
+    "1": "有人",
+    "2": "仅物品",
+  };
+  const ANOMALY_LABEL = {
+    0: "正常",
+    1: "人占座",
+    2: "物品占座",
+    3: "预约未使用",
+    4: "长时间离座",
+    5: "物品遗留",
+  };
+
+  function fmtBooking(status) {
+    return BOOKING_LABEL[status] || String(status ?? "-");
+  }
+
+  function fmtVision(v) {
+    if (v === null || v === undefined) return "未入镜";
+    return VISION_LABEL[String(v)] || String(v);
+  }
+
+  function fmtAnomaly(code) {
+    return ANOMALY_LABEL[Number(code)] || String(code ?? "-");
+  }
+
+  const COVERAGE_DESC = {
+    FULL: "FULL 全可见（人+桌面物品）",
+    PARTIAL: "PARTIAL 仅判人（高隔板/远景遮挡桌面）",
+    BLIND: "BLIND 视角盲区（立柱/墙体遮挡，仅走预约态）",
+    NO_CAMERA: "NO_CAMERA 无监控覆盖（未入镜头，仅走预约态）",
+  };
+
   // ==================== Render 108-Seat Floorplan ====================
   function renderFloorplan() {
     const snap = state.snap;
@@ -421,18 +462,20 @@
     aisle.textContent = "中央主过道";
     grid.appendChild(aisle);
 
+    const covCounts = { FULL: 0, PARTIAL: 0, BLIND: 0, NO_CAMERA: 0 };
     for (const s of snap.seats) {
       const pos = s.profile.layout_pos;
       const cell = document.createElement("button");
       const col = pos.x + 1; // 1..6 left, 8..9 right
       const row = pos.y + 1;
-      const monitored = s.vision_coverage === "FULL" || s.vision_coverage === "PARTIAL";
+      const cov = s.vision_coverage || "NO_CAMERA";
+      if (cov in covCounts) covCounts[cov]++;
       const hasAnom = s.anomaly_code !== 0;
 
       cell.className = [
         "seat-cell",
         `st-${s.booking_status}`,
-        monitored ? "monitored" : "",
+        `cov-${cov}`,
         hasAnom ? "has-anomaly" : "",
         state.highlightedSeat === s.seat_id ? "highlight-pulse" : "",
       ]
@@ -441,9 +484,20 @@
       cell.style.gridColumn = String(col);
       cell.style.gridRow = String(row);
       cell.textContent = s.seat_id.split("-").pop();
-      cell.title = `${s.seat_id} | ${s.booking_status} | 视觉:${s.vision_state ?? "无"} (${s.vision_coverage})`;
+      const userTag = s.user_hash ? ` | 预约者:${s.user_hash}` : "";
+      cell.title = `${s.seat_id} | ${fmtBooking(s.booking_status)}${userTag} | 视觉:${fmtVision(s.vision_state)} | 异常:${fmtAnomaly(s.anomaly_code)} | ${COVERAGE_DESC[cov] || cov}`;
       cell.addEventListener("click", () => openSeatModal(s.seat_id));
       grid.appendChild(cell);
+    }
+
+    const covLegend = $("coverageLegend");
+    if (covLegend) {
+      covLegend.innerHTML = `
+        <span><i class="cov-ico cov-ico-full"></i> FULL 全可见(${covCounts.FULL})</span>
+        <span><i class="cov-ico cov-ico-partial"></i> PARTIAL 仅判人(${covCounts.PARTIAL})</span>
+        <span><i class="cov-ico cov-ico-blind">×</i> BLIND 盲区(${covCounts.BLIND})</span>
+        <span><i class="cov-ico cov-ico-nocam">⊘</i> NO_CAMERA 无监控(${covCounts.NO_CAMERA})</span>
+      `;
     }
   }
 
@@ -505,6 +559,14 @@
               终审/结案说明：${escapeHtml(tk.reviewer_note || tk.reviewer_decision || "已闭环")}（${escapeHtml(fmtTime(tk.closed_at))}）
             </div>`;
 
+        const startedStr = fmtTime(tk.anomaly_started_at || tk.created_at);
+        const createdStr = fmtTime(tk.created_at);
+        const timeRangeMeta =
+          startedStr !== createdStr
+            ? `始于 ${escapeHtml(startedStr)}（触发 ${escapeHtml(createdStr)}）`
+            : `触发 ${escapeHtml(createdStr)}`;
+        const userMeta = tk.user_hash ? ` | 预约者 ${escapeHtml(tk.user_hash)}` : "";
+
         return `
           <div class="ticket-card prio-${safePrio}">
             <div class="ticket-head">
@@ -516,7 +578,7 @@
               <div>
                 <div class="ticket-summary">${escapeHtml(tk.summary)}</div>
                 <div class="ticket-meta mono">
-                  ${safeTid} | 触发 ${escapeHtml(fmtTime(tk.created_at))} | 持续 ${escapeHtml(tk.duration_min)}min | 置信 ${(Number(tk.confidence || 0) * 100).toFixed(0)}%
+                  ${safeTid} | ${timeRangeMeta} | 持续 ${escapeHtml(tk.duration_min)}min | 置信 ${(Number(tk.confidence || 0) * 100).toFixed(0)}%${userMeta}
                 </div>
               </div>
             </div>
@@ -639,35 +701,101 @@
       const p = detail.profile;
       const rt = detail.realtime_state;
       $("modalSeatTitle").textContent = seatId;
-      $("modalSeatSub").textContent = `${p.sub_zone} · ${p.desk_type} · 视觉覆盖 ${p.vision_coverage}`;
+      $("modalSeatSub").textContent = `${p.sub_zone} · ${p.desk_type} · ${COVERAGE_DESC[p.vision_coverage] || p.vision_coverage}`;
 
       const slotsHtml = rt.booked_slots.length
         ? rt.booked_slots
-            .map(
-              (sl) =>
-                `<div class="kv-item"><span class="mono">${escapeHtml(sl.reservation_token)}</span><strong class="mono">${escapeHtml(fmtTime(sl.start))} ~ ${escapeHtml(fmtTime(sl.end))}</strong></div>`
-            )
+            .map((sl) => {
+              const uTag = sl.user_hash ? ` · ${escapeHtml(sl.user_hash)}` : "";
+              return `<div class="kv-item"><span class="mono">${escapeHtml(sl.reservation_token)}${uTag}</span><strong class="mono">${escapeHtml(fmtTime(sl.start))} ~ ${escapeHtml(fmtTime(sl.end))}</strong></div>`;
+            })
             .join("")
         : `<div class="panel-meta">当前因果时刻下，今日后续暂无已约时段</div>`;
 
-      const histHtml = (detail.recent_history || [])
-        .slice(-8)
-        .reverse()
-        .map(
-          (h) =>
-            `<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;border-bottom:1px dashed #e2e8f0" class="mono">
-              <span>#${String(h.frame_index).padStart(3, "0")} ${escapeHtml(fmtTime(h.timestamp))}</span>
-              <span>${escapeHtml(h.booking_status)} / 视觉:${escapeHtml(h.vision_state ?? "-")} / 异常:${escapeHtml(h.anomaly_code)}</span>
-            </div>`
-        )
-        .join("");
+      const allHist = detail.recent_history || [];
+      const startIdx = Math.max(0, allHist.length - 8);
+      const histRows = [];
+      for (let i = allHist.length - 1; i >= startIdx; i--) {
+        const h = allHist[i];
+        const prev = i > 0 ? allHist[i - 1] : null;
+        const currUser = h.user_hash || null;
+        const prevUser = prev ? (prev.user_hash || null) : null;
+
+        const userChanged = Boolean(prev && currUser !== prevUser);
+        const bookingChanged = Boolean(prev && h.booking_status !== prev.booking_status);
+        const currVis = h.vision_state ?? null;
+        const prevVis = prev ? (prev.vision_state ?? null) : null;
+        const visionChanged = Boolean(prev && currVis !== prevVis);
+        const anomCode = Number(h.anomaly_code ?? 0);
+        const prevAnom = prev ? Number(prev.anomaly_code ?? 0) : 0;
+        const anomalyChanged = Boolean(prev && anomCode !== prevAnom);
+        const anyChanged = userChanged || bookingChanged || visionChanged || anomalyChanged;
+
+        let userHtml = "";
+        if (userChanged) {
+          const fromU = prevUser || "无预约";
+          const toU = currUser || "无预约";
+          const tokHint = h.reservation_token ? ` (${h.reservation_token})` : "";
+          const label = !prevUser
+            ? `新约 ${currUser}`
+            : !currUser
+            ? `释放 ${prevUser}→无`
+            : `换人 ${prevUser}→${currUser}`;
+          userHtml = `<span class="hist-user is-changed" title="预约者变更：${escapeHtml(fromU)} → ${escapeHtml(toU)}${escapeHtml(tokHint)}">${escapeHtml(label)}</span>`;
+        } else if (!prev && currUser) {
+          userHtml = `<span class="hist-user" title="初始帧预约者">${escapeHtml(currUser)}</span>`;
+        }
+
+        const bkText = bookingChanged
+          ? `${fmtBooking(prev.booking_status)}→${fmtBooking(h.booking_status)}`
+          : fmtBooking(h.booking_status);
+        const bkCls = bookingChanged ? "hist-tag is-changed-booking" : "hist-tag";
+
+        const visText = visionChanged
+          ? `视觉:${fmtVision(prev.vision_state)}→${fmtVision(h.vision_state)}`
+          : `视觉:${fmtVision(h.vision_state)}`;
+        const visCls = visionChanged ? "hist-tag is-changed-vision" : "hist-tag";
+
+        const anomText = anomalyChanged
+          ? `${fmtAnomaly(prevAnom)}→${fmtAnomaly(anomCode)}`
+          : fmtAnomaly(anomCode);
+        const anomCls = anomalyChanged
+          ? anomCode === 0
+            ? "hist-tag is-changed-anomaly-clear"
+            : "hist-tag is-changed-anomaly"
+          : anomCode !== 0
+          ? "hist-tag is-active-anomaly"
+          : "hist-tag";
+
+        histRows.push(
+          `<div class="hist-row${anyChanged ? " has-change" : ""} mono">
+            <span class="hist-time">#${escapeHtml(String(h.frame_index).padStart(3, "0"))} ${escapeHtml(fmtTime(h.timestamp))}</span>
+            ${userHtml}
+            <span class="hist-tags">
+              <span class="${bkCls}">${escapeHtml(bkText)}</span>
+              <span class="${visCls}">${escapeHtml(visText)}</span>
+              <span class="${anomCls}">${escapeHtml(anomText)}</span>
+            </span>
+          </div>`
+        );
+      }
+      const histHtml = histRows.join("");
+
+      const curUserText = rt.user_hash
+        ? `${escapeHtml(rt.user_hash)}（${escapeHtml(rt.reservation_token || "-")}）`
+        : "当前无预约";
+      const sinceText = rt.booking_status_since ? ` · 自 ${escapeHtml(fmtTime(rt.booking_status_since))}` : "";
+      const visionText =
+        rt.vision_state !== null && rt.vision_state !== undefined
+          ? `${escapeHtml(fmtVision(rt.vision_state))} (conf ${(Number(rt.vision_confidence || 0) * 100).toFixed(0)}%)`
+          : `未入镜（${escapeHtml(p.vision_coverage)}）`;
 
       $("modalBody").innerHTML = `
         <div class="detail-kv">
-          <div class="kv-item"><span>当前预约态</span><strong class="mono">${escapeHtml(rt.booking_status)}</strong></div>
-          <div class="kv-item"><span>防抖后视觉态</span><strong class="mono">${escapeHtml(rt.vision_state ?? "未入镜")} (conf ${(Number(rt.vision_confidence || 0) * 100).toFixed(0)}%)</strong></div>
-          <div class="kv-item"><span>靠窗与立柱</span><strong>${escapeHtml(p.window_proximity)} · ${p.near_pillar ? "紧邻立柱" : "无柱遮挡"}</strong></div>
-          <div class="kv-item"><span>过道与插座</span><strong>${p.is_aisle ? "临主过道" : "内侧位"} · ${p.has_power ? "有插座" : "无插座"}</strong></div>
+          <div class="kv-item"><span>当前预约态</span><strong class="mono">${escapeHtml(fmtBooking(rt.booking_status))} (${escapeHtml(rt.booking_status)})${sinceText}</strong></div>
+          <div class="kv-item"><span>当前预约者（不可逆脱敏）</span><strong class="mono">${curUserText}</strong></div>
+          <div class="kv-item"><span>防抖后视觉态 / 异常态</span><strong class="mono">${visionText} · ${escapeHtml(fmtAnomaly(rt.anomaly_code))}</strong></div>
+          <div class="kv-item"><span>环境与供电</span><strong>${escapeHtml(p.window_proximity)} · ${p.near_pillar ? "紧邻立柱" : "无柱"} · ${p.is_aisle ? "临过道" : "内侧"} · ${p.has_power ? "有插座" : "无插座"}</strong></div>
         </div>
         <div>
           <strong style="font-size:13px">当日可见预约排期（booked_slots · 严格无未来泄露）</strong>

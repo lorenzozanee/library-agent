@@ -196,6 +196,7 @@ html, body {
   color: var(--ink);
   width: 30px;
   height: 30px;
+  flex-shrink: 0;
   border-radius: 8px;
   cursor: pointer;
   display: inline-flex;
@@ -546,6 +547,53 @@ html, body {
 .sw-reserved { background: #f59e0b; }
 .sw-alert { background: #ef4444; }
 
+.legend-coverage {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+
+.cov-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 11px;
+  height: 11px;
+  font-style: normal;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.cov-ico-full {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #0ea5e9;
+}
+
+.cov-ico-partial {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 2px solid #ea580c;
+  background: #fff;
+}
+
+.cov-ico-blind {
+  color: #475569;
+  border: 1px dotted #64748b;
+  border-radius: 3px;
+  background: #f1f5f9;
+}
+
+.cov-ico-nocam {
+  color: #7c3aed;
+  border: 1px dashed #8b5cf6;
+  border-radius: 3px;
+  background: #f5f3ff;
+}
+
 /* ==================== 108-Seat Interactive Floorplan ==================== */
 .floorplan-wrap {
   overflow-x: auto;
@@ -606,7 +654,7 @@ html, body {
   box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.2);
 }
 
-.seat-cell.monitored::after {
+.seat-cell.cov-FULL::after {
   content: "";
   position: absolute;
   top: 2px;
@@ -615,6 +663,141 @@ html, body {
   height: 5px;
   border-radius: 50%;
   background: #0ea5e9;
+}
+
+.seat-cell.cov-PARTIAL::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1.5px solid #ea580c;
+  background: #fff;
+}
+
+.seat-cell.cov-BLIND {
+  border-style: dotted;
+}
+
+.seat-cell.cov-BLIND::after {
+  content: "×";
+  position: absolute;
+  top: 0;
+  right: 2px;
+  font-size: 9px;
+  line-height: 1;
+  font-weight: 800;
+  color: #475569;
+}
+
+.seat-cell.cov-NO_CAMERA {
+  border-style: dashed;
+}
+
+.seat-cell.cov-NO_CAMERA::after {
+  content: "⊘";
+  position: absolute;
+  top: 0;
+  right: 1px;
+  font-size: 9px;
+  line-height: 1;
+  font-weight: 800;
+  color: #7c3aed;
+}
+
+.hist-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 11.5px;
+  padding: 5px 6px;
+  border-bottom: 1px dashed #e2e8f0;
+  border-left: 3px solid transparent;
+  border-radius: 5px;
+}
+
+.hist-row.has-change {
+  background: #fffbeb;
+  border-left-color: #f59e0b;
+}
+
+.hist-time {
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.hist-user {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #eef2ff;
+  color: #3730a3;
+  font-size: 11px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.hist-user.is-changed {
+  background: #ede9fe;
+  color: #5b21b6;
+  border: 1px solid #c4b5fd;
+  font-weight: 700;
+}
+
+.hist-tags {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.hist-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: var(--ink-muted);
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 11px;
+}
+
+.hist-tag.is-changed-booking {
+  background: #dbeafe;
+  color: #1d4ed8;
+  border-color: #93c5fd;
+  font-weight: 700;
+}
+
+.hist-tag.is-changed-vision {
+  background: #fef3c7;
+  color: #b45309;
+  border-color: #fcd34d;
+  font-weight: 700;
+}
+
+.hist-tag.is-changed-anomaly {
+  background: #fee2e2;
+  color: #b91c1c;
+  border-color: #fca5a5;
+  font-weight: 700;
+}
+
+.hist-tag.is-changed-anomaly-clear {
+  background: #dcfce7;
+  color: #15803d;
+  border-color: #86efac;
+  font-weight: 700;
+}
+
+.hist-tag.is-active-anomaly {
+  background: #fff1f2;
+  color: #be123c;
+  border-color: #fecdd3;
+  font-weight: 600;
 }
 
 .seat-cell.highlight-pulse {
@@ -1182,6 +1365,11 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
+}
+
+.modal-head > div {
+  min-width: 0;
 }
 
 .modal-body {
@@ -1200,10 +1388,18 @@ html, body {
 }
 
 .kv-item {
+  min-width: 0;
+  overflow-wrap: anywhere;
   background: var(--surface-alt);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 8px 10px;
+}
+
+@media (max-width: 640px) {
+  .detail-kv {
+    grid-template-columns: 1fr;
+  }
 }
 
 .kv-item span {
