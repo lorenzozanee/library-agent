@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
+import time
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -34,6 +37,109 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 WEB_DIR = REPO_ROOT / "web"
 
 MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB hard guard (4 × 5MB base64 + JSON overhead)
+FEEDBACK_RATE_WINDOW_SEC = 600  # 10 minutes
+FEEDBACK_MAX_PER_WINDOW = 5
+FEEDBACK_DAY_WINDOW_SEC = 86400  # 24 hours
+FEEDBACK_MAX_PER_DAY = 20
+FEEDBACK_MAX_PENDING_QUEUE = 200
+_RATE_LIMITER_MAX_KEYS = 4096
+
+
+class _FeedbackRateLimiter:
+    """Thread-safe, O(1)-eviction, memory-bounded per-IP sliding-window limiter."""
+
+    def __init__(
+        self,
+        *,
+        window_sec: int = FEEDBACK_RATE_WINDOW_SEC,
+        max_per_window: int = FEEDBACK_MAX_PER_WINDOW,
+        day_sec: int = FEEDBACK_DAY_WINDOW_SEC,
+        max_per_day: int = FEEDBACK_MAX_PER_DAY,
+        max_keys: int = _RATE_LIMITER_MAX_KEYS,
+    ) -> None:
+        self._window_sec = window_sec
+        self._max_per_window = max_per_window
+        self._day_sec = day_sec
+        self._max_per_day = max_per_day
+        self._max_keys = max(1, max_keys)
+        self._lock = threading.Lock()
+        self._hits: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+    def unrecord(self, client_key: str, ts: float) -> None:
+        with self._lock:
+            q = self._hits.get(client_key)
+            if not q:
+                return
+            if q[-1] == ts:
+                q.pop()
+            else:
+                try:
+                    q.remove(ts)
+                except ValueError:
+                    pass
+            if not q:
+                self._hits.pop(client_key, None)
+
+    def check_and_record(self, client_key: str, now_ts: float | None = None) -> float:
+        now = time.monotonic() if now_ts is None else now_ts
+        day_cutoff = now - self._day_sec
+        win_cutoff = now - self._window_sec
+        with self._lock:
+            q = self._hits.get(client_key)
+            if q is not None:
+                while q and q[0] <= day_cutoff:
+                    q.popleft()
+                if not q:
+                    self._hits.pop(client_key, None)
+                    q = None
+
+            if q is not None:
+                recent = [ts for ts in q if ts > win_cutoff]
+                if len(recent) >= self._max_per_window:
+                    retry_after = max(1, math.ceil((recent[0] + self._window_sec) - now))
+                    win_min = max(1, round(self._window_sec / 60))
+                    raise HTTPException(
+                        status_code=429,
+                        detail=f"提交过于频繁：{win_min} 分钟内最多提交 {self._max_per_window} 条反馈，请稍后再试",
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                if len(q) >= self._max_per_day:
+                    retry_after = max(1, math.ceil((q[0] + self._day_sec) - now))
+                    raise HTTPException(
+                        status_code=429,
+                        detail=f"今日反馈提交已达上限（{self._max_per_day} 条/24小时），请明日再试",
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                q.append(now)
+                self._hits.move_to_end(client_key)
+                return now
+
+            # Evict least-recently-active IP buckets in O(1)
+            while len(self._hits) >= self._max_keys:
+                self._hits.popitem(last=False)
+            self._hits[client_key] = deque([now])
+            return now
+
+
+_TRUSTED_LOCAL_PROXIES = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+
+
+def _extract_client_ip(request: Request) -> str:
+    host = request.client.host if request.client and request.client.host else "unknown"
+    if host in _TRUSTED_LOCAL_PROXIES:
+        real_ip = (request.headers.get("x-real-ip") or "").strip()
+        if real_ip:
+            return real_ip[:64]
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                return parts[-1][:64]
+    return host[:64]
 
 
 class _BodyTooLargeError(Exception):
@@ -110,6 +216,7 @@ app.add_middleware(
 _lock = threading.RLock()
 _engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
 _user_feedback_store = UserFeedbackStore(REPO_ROOT / "data/evolution/user_feedback")
+_feedback_rate_limiter = _FeedbackRateLimiter()
 _weather = WeatherSunlightCache()
 _registry = ToolRegistry(_engine, _weather, lock=_lock)
 _orchestrator = SeatAgentOrchestrator(_registry, repo_root=REPO_ROOT)
@@ -482,7 +589,15 @@ def resolve_false_positive_report(report_id: str, req: EvolutionResolveRequest) 
 
 
 @app.post("/api/evolution/feedback")
-def create_user_feedback(req: UserFeedbackCreateRequest) -> dict[str, Any]:
+def create_user_feedback(req: UserFeedbackCreateRequest, request: Request) -> dict[str, Any]:
+    client_ip = _extract_client_ip(request)
+    hit_ts = _feedback_rate_limiter.check_and_record(client_ip)
+    if _user_feedback_store.count_summary()["pending"] >= FEEDBACK_MAX_PENDING_QUEUE:
+        _feedback_rate_limiter.unrecord(client_ip, hit_ts)
+        raise HTTPException(
+            status_code=429,
+            detail="当前待排查反馈队列已满，请等待管理员完成本轮处理后再提交",
+        )
     decoded_attachments = _decode_attachment_payloads(req.attachments) if req.attachments else None
     with _lock:
         context = {
@@ -505,7 +620,11 @@ def create_user_feedback(req: UserFeedbackCreateRequest) -> dict[str, Any]:
             contact=req.contact,
             context=context,
             attachments=decoded_attachments,
+            max_pending=FEEDBACK_MAX_PENDING_QUEUE,
         )
+    except OverflowError as exc:
+        _feedback_rate_limiter.unrecord(client_ip, hit_ts)
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"feedback": record}

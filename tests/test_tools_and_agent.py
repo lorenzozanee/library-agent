@@ -417,6 +417,7 @@ class TestToolsAndAgent(unittest.TestCase):
             fb_dir = Path(td) / "fb"
             api_app._engine._feedback_store = FalsePositiveFeedbackStore(fp_dir)
             api_app._user_feedback_store = UserFeedbackStore(fb_dir)
+            api_app._feedback_rate_limiter.reset()
             try:
                 # 1) User feedback API: reject SVG with 400
                 r_bad = client.post(
@@ -528,6 +529,80 @@ class TestToolsAndAgent(unittest.TestCase):
                 )
                 self.assertEqual(r_413.status_code, 413)
 
+                # Anti-abuse: per-IP sliding-window rate limit (429) & pending queue cap (429)
+                api_app._feedback_rate_limiter.reset()
+                for i in range(api_app.FEEDBACK_MAX_PER_WINDOW):
+                    r_ok = client.post(
+                        "/api/evolution/feedback",
+                        json={"category": "UX", "description": f"限流测试第 {i + 1} 条"},
+                    )
+                    self.assertEqual(r_ok.status_code, 200)
+                r_429 = client.post(
+                    "/api/evolution/feedback",
+                    json={"category": "UX", "description": "触发限流"},
+                )
+                self.assertEqual(r_429.status_code, 429)
+                self.assertIn("提交过于频繁", r_429.json()["detail"])
+                self.assertTrue(int(r_429.headers.get("retry-after", "0")) >= 1)
+
+                # Pending queue cap check (does NOT consume user's personal rate quota)
+                api_app._feedback_rate_limiter.reset()
+                orig_cap = api_app.FEEDBACK_MAX_PENDING_QUEUE
+                try:
+                    api_app.FEEDBACK_MAX_PENDING_QUEUE = 5
+                    r_cap = client.post(
+                        "/api/evolution/feedback",
+                        json={"category": "UX", "description": "触发队列上限"},
+                    )
+                    self.assertEqual(r_cap.status_code, 429)
+                    self.assertIn("待排查反馈队列已满", r_cap.json()["detail"])
+                finally:
+                    api_app.FEEDBACK_MAX_PENDING_QUEUE = orig_cap
+
+                # Unit checks for _extract_client_ip (spoofed XFF ignored on direct, rightmost used on local proxy)
+                from types import SimpleNamespace
+
+                def _mock_req(host: str, headers: dict[str, str]):
+                    return SimpleNamespace(
+                        client=SimpleNamespace(host=host),
+                        headers={k.lower(): v for k, v in headers.items()},
+                    )
+
+                self.assertEqual(
+                    api_app._extract_client_ip(_mock_req("202.120.1.9", {"x-forwarded-for": "1.2.3.4", "x-real-ip": "5.6.7.8"})),
+                    "202.120.1.9",
+                )
+                self.assertEqual(
+                    api_app._extract_client_ip(_mock_req("127.0.0.1", {"x-forwarded-for": "9.9.9.9, 10.1.2.3"})),
+                    "10.1.2.3",
+                )
+                self.assertEqual(
+                    api_app._extract_client_ip(_mock_req("::ffff:127.0.0.1", {"x-real-ip": "10.1.2.4"})),
+                    "10.1.2.4",
+                )
+
+                # Unit checks for _FeedbackRateLimiter (10m recovery, 24h cap, IP isolation, bounded max_keys)
+                from fastapi import HTTPException
+
+                lim = api_app._FeedbackRateLimiter(window_sec=60, max_per_window=2, day_sec=3600, max_per_day=3, max_keys=2)
+                lim.check_and_record("ip1", now_ts=100.0)
+                lim.check_and_record("ip1", now_ts=110.0)
+                with self.assertRaises(HTTPException) as cm_win:
+                    lim.check_and_record("ip1", now_ts=120.0)
+                self.assertEqual(cm_win.exception.status_code, 429)
+                self.assertIn("Retry-After", cm_win.exception.headers)
+                # Different IP unaffected
+                lim.check_and_record("ip2", now_ts=120.0)
+                # Window slides past 100.0 + 60 -> 3rd hit allowed, 4th hits 24h cap
+                lim.check_and_record("ip1", now_ts=161.0)
+                with self.assertRaises(HTTPException) as cm_day:
+                    lim.check_and_record("ip1", now_ts=250.0)
+                self.assertEqual(cm_day.exception.status_code, 429)
+                self.assertIn("今日反馈提交已达上限", cm_day.exception.detail)
+                # Bounded max_keys eviction
+                lim.check_and_record("ip3", now_ts=260.0)
+                self.assertLessEqual(len(lim._hits), 2)
+
                 # Revoking ticket removes supplementary screenshot too
                 r_rev = client.post(
                     f"/api/tickets/{target['ticket_id']}/revoke",
@@ -539,6 +614,7 @@ class TestToolsAndAgent(unittest.TestCase):
             finally:
                 api_app._engine._feedback_store = orig_fp
                 api_app._user_feedback_store = orig_fb
+                api_app._feedback_rate_limiter.reset()
                 api_app._engine.jump_to(orig_pos)
 
 

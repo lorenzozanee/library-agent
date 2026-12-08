@@ -342,6 +342,7 @@ class FalsePositiveFeedbackStore(_BaseEvolutionStore):
         rule_thresholds: dict[str, Any],
         replay_timestamp: str,
         frame_index: int,
+        image_source: str = "clean",
         seat_snapshot: Optional[dict[str, Any]] = None,
         evidence_image_bytes: Optional[bytes] = None,
         attachments: Optional[Sequence[ImageAttachmentInput]] = None,
@@ -357,7 +358,7 @@ class FalsePositiveFeedbackStore(_BaseEvolutionStore):
         episode_id = str(ticket.get("episode_id") or "")
         nonce = secrets.token_hex(4)
         digest = hashlib.sha1(
-            f"{active_model}:{episode_id}:{ts_compact}:{nonce}".encode("utf-8")
+            f"{image_source}:{active_model}:{episode_id}:{ts_compact}:{nonce}".encode("utf-8")
         ).hexdigest()[:8]
         stem = f"{ts_compact}_{_safe_slug(ticket_id)}_{digest}"
         report_id = f"FP-{stem}"
@@ -377,6 +378,7 @@ class FalsePositiveFeedbackStore(_BaseEvolutionStore):
             "attachments": att_metas,
             "reject_reason": reason,
             "context": {
+                "image_source": image_source,
                 "active_model": active_model,
                 "rule_thresholds": dict(rule_thresholds),
                 "replay_timestamp": replay_timestamp,
@@ -396,11 +398,12 @@ class FalsePositiveFeedbackStore(_BaseEvolutionStore):
         with self._lock:
             # Write new bundle atomically FIRST so write failures never destroy prior records
             self._write_bundle_locked(stem=stem, json_bytes=json_bytes, extra_files=extra_files)
-            # Remove any stale duplicate for the exact same (model, rule_thresholds, episode_id)
+            # Remove any stale duplicate for the exact same (image_source, model, rule_thresholds, episode_id)
             if episode_id:
                 self._delete_matching_locked(
                     episode_id=episode_id,
                     active_model=active_model,
+                    image_source=image_source,
                     rule_thresholds=rule_thresholds,
                     exclude_report_id=report_id,
                 )
@@ -412,6 +415,7 @@ class FalsePositiveFeedbackStore(_BaseEvolutionStore):
         ticket_id: Optional[str] = None,
         episode_id: Optional[str] = None,
         active_model: Optional[str] = None,
+        image_source: Optional[str] = None,
         rule_thresholds: Optional[dict[str, Any]] = None,
         exclude_report_id: Optional[str] = None,
     ) -> int:
@@ -429,6 +433,8 @@ class FalsePositiveFeedbackStore(_BaseEvolutionStore):
             if ticket_id is not None and episode_id is None and tk.get("ticket_id") != ticket_id:
                 continue
             if active_model is not None and ctx.get("active_model") != active_model:
+                continue
+            if image_source is not None and (ctx.get("image_source") or "clean") != image_source:
                 continue
             if rule_thresholds is not None:
                 saved_th = ctx.get("rule_thresholds") or {}
@@ -456,6 +462,7 @@ class FalsePositiveFeedbackStore(_BaseEvolutionStore):
         episode_id: Optional[str] = None,
         ticket_id: Optional[str] = None,
         active_model: Optional[str] = None,
+        image_source: Optional[str] = None,
         rule_thresholds: Optional[dict[str, Any]] = None,
     ) -> int:
         if not episode_id and not ticket_id:
@@ -465,6 +472,7 @@ class FalsePositiveFeedbackStore(_BaseEvolutionStore):
                 ticket_id=ticket_id,
                 episode_id=episode_id,
                 active_model=active_model,
+                image_source=image_source,
                 rule_thresholds=rule_thresholds,
             )
 
@@ -535,6 +543,7 @@ class UserFeedbackStore(_BaseEvolutionStore):
         context: Optional[dict[str, Any]] = None,
         attachments: Optional[Sequence[ImageAttachmentInput]] = None,
         submitted_at: Optional[datetime] = None,
+        max_pending: Optional[int] = None,
     ) -> dict[str, Any]:
         if category not in VALID_FEEDBACK_CATEGORIES:
             raise ValueError(f"Invalid category '{category}'; expected one of {VALID_FEEDBACK_CATEGORIES}")
@@ -584,6 +593,14 @@ class UserFeedbackStore(_BaseEvolutionStore):
         json_bytes = json.dumps(record, ensure_ascii=False, indent=2).encode("utf-8")
 
         with self._lock:
+            if max_pending is not None:
+                cur_pending = sum(
+                    1
+                    for p in self._iter_files()
+                    if (d := self._read_file(p)) is not None and d.get("evolution_status") == "PENDING"
+                )
+                if cur_pending >= max_pending:
+                    raise OverflowError("当前待排查反馈队列已满，请等待管理员完成本轮处理后再提交")
             self._write_bundle_locked(stem=stem, json_bytes=json_bytes, extra_files=att_files)
         return record
 
