@@ -7,6 +7,7 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 
+from adapters.c200_replay.labeling._io import atomic_write_text
 from adapters.c200_replay.seat_profiles import save_c200_seat_profiles
 from core.models import VisionCoverage
 
@@ -261,21 +262,27 @@ def build_c200_roi_config() -> dict[str, Any]:
         head_ref_poly=[[890, 42], [910, 42], [910, 72], [890, 72]],
     )
 
-    # Cluster 3 (011/012 front, 009/010 back; 012 bottom trimmed to y=75..77)
+    # Cluster 3 (011/012 front FULL facing camera, 009/010 back PARTIAL)
     add_seat(
         "LC2-E-012",
-        VisionCoverage.PARTIAL,
-        person_polys=[[[704, 48], [768, 46], [768, 75], [704, 77]]],
-        desk_polys=[],
+        VisionCoverage.FULL,
+        person_polys=[
+            [[706, 51], [790, 49], [790, 84], [708, 86]],
+            [[714, 62], [786, 60], [786, 85], [714, 87]],
+        ],
+        desk_polys=[[[714, 62], [786, 60], [786, 85], [714, 87]]],
         depth_rank=38,
         zone_group="right_cluster_3_front",
         anchor_mode="center",
     )
     add_seat(
         "LC2-E-011",
-        VisionCoverage.PARTIAL,
-        person_polys=[[[768, 46], [852, 44], [852, 81], [768, 83]]],
-        desk_polys=[],
+        VisionCoverage.FULL,
+        person_polys=[
+            [[792, 49], [858, 47], [858, 82], [792, 84]],
+            [[796, 59], [854, 57], [854, 82], [796, 84]],
+        ],
+        desk_polys=[[[796, 59], [854, 57], [854, 82], [796, 84]]],
         depth_rank=38,
         zone_group="right_cluster_3_front",
         anchor_mode="center",
@@ -299,21 +306,27 @@ def build_c200_roi_config() -> dict[str, Any]:
         anchor_mode="upper",
     )
 
-    # Cluster 2 (007/008 front, 005/006 back)
+    # Cluster 2 (007/008 front FULL facing camera, 005/006 back PARTIAL)
     add_seat(
         "LC2-E-008",
-        VisionCoverage.PARTIAL,
-        person_polys=[[[700, 19], [764, 18], [764, 46], [700, 48]]],
-        desk_polys=[],
+        VisionCoverage.FULL,
+        person_polys=[
+            [[698, 20], [762, 19], [762, 47], [698, 48]],
+            [[702, 28], [758, 27], [758, 46], [702, 47]],
+        ],
+        desk_polys=[[[702, 28], [758, 27], [758, 46], [702, 47]]],
         depth_rank=26,
         zone_group="right_cluster_2_front",
         anchor_mode="center",
     )
     add_seat(
         "LC2-E-007",
-        VisionCoverage.PARTIAL,
-        person_polys=[[[764, 18], [834, 16], [834, 44], [764, 46]]],
-        desk_polys=[],
+        VisionCoverage.FULL,
+        person_polys=[
+            [[762, 19], [830, 17], [830, 44], [762, 46]],
+            [[766, 26], [824, 24], [824, 43], [766, 45]],
+        ],
+        desk_polys=[[[766, 26], [824, 24], [824, 43], [766, 45]]],
         depth_rank=26,
         zone_group="right_cluster_2_front",
         anchor_mode="center",
@@ -750,8 +763,9 @@ def main() -> None:
     cleaned_dir = root / "data/cleaned"
     roi_cfg = build_c200_roi_config()
 
-    (cleaned_dir / "c200_roi_config.json").write_text(
-        json.dumps(roi_cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+    atomic_write_text(
+        cleaned_dir / "c200_roi_config.json",
+        json.dumps(roi_cfg, ensure_ascii=False, indent=2),
     )
     save_c200_seat_profiles(cleaned_dir / "c200_seat_profiles.json", roi_coverages=roi_cfg["all_seat_coverages"])
 
