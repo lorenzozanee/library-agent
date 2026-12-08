@@ -339,7 +339,32 @@ class TestToolsAndAgent(unittest.TestCase):
                 r_list = client.get("/api/evolution/false-positives?status=PENDING")
                 self.assertEqual(r_list.status_code, 200)
                 self.assertEqual(r_list.json()["count"], 1)
-                report_id = r_list.json()["reports"][0]["report_id"]
+                report_rec = r_list.json()["reports"][0]
+                report_id = report_rec["report_id"]
+                self.assertTrue(report_rec.get("evidence_image_file"))
+
+                # Evidence photo snapshot endpoint serves exact saved file and falls back when absent
+                saved_img_path = Path(td) / report_rec["evidence_image_file"]
+                self.assertTrue(saved_img_path.is_file())
+                saved_bytes = saved_img_path.read_bytes()
+                self.assertTrue(saved_bytes.startswith(b"\xff\xd8"))
+                r_img = client.get(f"/api/evolution/false-positives/{report_id}/evidence.jpg")
+                self.assertEqual(r_img.status_code, 200)
+                self.assertEqual(r_img.headers.get("content-type"), "image/jpeg")
+                self.assertEqual(r_img.content, saved_bytes)
+
+                # Mutate saved snapshot to prove snapshot file is served directly (not live crop)
+                sentinel_jpg = b"\xff\xd8\xff\xe0SNAPSHOT_SENTINEL\xff\xd9"
+                saved_img_path.write_bytes(sentinel_jpg)
+                r_img_snap = client.get(f"/api/evolution/false-positives/{report_id}/evidence.jpg")
+                self.assertEqual(r_img_snap.status_code, 200)
+                self.assertEqual(r_img_snap.content, sentinel_jpg)
+
+                # Removing snapshot file exercises dynamic crop fallback for legacy records
+                saved_img_path.unlink()
+                r_img_fallback = client.get(f"/api/evolution/false-positives/{report_id}/evidence.jpg")
+                self.assertEqual(r_img_fallback.status_code, 200)
+                self.assertEqual(r_img_fallback.content, saved_bytes)
 
                 # Resolve endpoint works
                 r_res = client.post(
@@ -349,7 +374,7 @@ class TestToolsAndAgent(unittest.TestCase):
                 self.assertEqual(r_res.status_code, 200)
                 self.assertEqual(r_res.json()["report"]["evolution_status"], "RESOLVED")
 
-                # Revoking FALSE_POSITIVE restores ticket at current frame AND deletes persisted report
+                # Revoking FALSE_POSITIVE restores ticket at current frame AND deletes persisted report & photo
                 r_rev = client.post(
                     f"/api/tickets/{target['ticket_id']}/revoke",
                     json={"episode_id": target["episode_id"]},
@@ -360,6 +385,9 @@ class TestToolsAndAgent(unittest.TestCase):
 
                 r_list_after = client.get("/api/evolution/false-positives?status=ALL")
                 self.assertEqual(r_list_after.json()["count"], 0)
+                r_img_after = client.get(f"/api/evolution/false-positives/{report_id}/evidence.jpg")
+                self.assertEqual(r_img_after.status_code, 404)
+                self.assertEqual(list(Path(td).glob("*.jpg")), [])
             finally:
                 api_app._engine._feedback_store = orig_store
                 api_app._engine.jump_to(orig_pos)

@@ -18,6 +18,7 @@ from core.replay_engine import (
     LibraryReplayEngine,
     T1_MIN_BOUNDS,
     T2_MIN_BOUNDS,
+    parse_evidence_ref,
 )
 from tools.registry import AgentRole, ToolRegistry
 
@@ -277,6 +278,38 @@ def list_false_positive_reports(
             return {"status_filter": status, "count": 0, "reports": []}
         reports = store.list_reports(status=status)
         return {"status_filter": status, "count": len(reports), "reports": reports}
+
+
+@app.get("/api/evolution/false-positives/{report_id}/evidence.jpg")
+def get_false_positive_evidence_image(report_id: str) -> Response:
+    with _lock:
+        store = _engine.feedback_store
+        if store is None:
+            raise HTTPException(status_code=503, detail="Feedback store not configured")
+        try:
+            report, jpg_bytes = store.read_report_and_evidence(report_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if jpg_bytes is None:
+            # Fallback for legacy records saved before photo snapshots were added
+            ticket = report.get("ticket") or {}
+            ctx = report.get("context") or {}
+            parsed = parse_evidence_ref(ticket.get("evidence_img_ref"))
+            if parsed is not None:
+                ev_frame_idx, ev_seat_id = parsed
+            else:
+                try:
+                    ev_frame_idx = int(ctx.get("frame_index") or 0)
+                except (TypeError, ValueError):
+                    ev_frame_idx = 0
+                ev_seat_id = str(ticket.get("seat_id") or "")
+            if not ev_frame_idx or not ev_seat_id:
+                raise HTTPException(status_code=404, detail="Evidence image not found")
+            try:
+                jpg_bytes = _engine.crop_seat_evidence_jpg(ev_frame_idx, ev_seat_id)
+            except (KeyError, FileNotFoundError, RuntimeError) as exc:
+                raise HTTPException(status_code=404, detail="Evidence image not found") from exc
+    return Response(content=jpg_bytes, media_type="image/jpeg")
 
 
 @app.post("/api/evolution/false-positives/{report_id}/resolve")

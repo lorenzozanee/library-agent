@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -32,6 +33,17 @@ from core.state_machine import AnomalyStateMachine
 T1_MIN_BOUNDS = (5, 120)
 T2_MIN_BOUNDS = (5, 120)
 ABSENCE_MIN_BOUNDS = (5, 240)
+
+_EVIDENCE_REF_RE = re.compile(r"^/api/evidence/(\d+)/([A-Za-z0-9_-]+)\.jpg$")
+
+
+def parse_evidence_ref(ref: Optional[str]) -> Optional[tuple[int, str]]:
+    if not isinstance(ref, str):
+        return None
+    m = _EVIDENCE_REF_RE.match(ref.strip())
+    if not m:
+        return None
+    return int(m.group(1)), m.group(2)
 
 
 @dataclass
@@ -427,6 +439,13 @@ class LibraryReplayEngine:
             ticket_payload["reviewer_note"] = clean_note
             ticket_payload["updated_at"] = cur_time.isoformat()
             ticket_payload["closed_at"] = cur_time.isoformat()
+            parsed_ev = parse_evidence_ref(matched.evidence_img_ref)
+            ev_frame_idx, ev_seat_id = parsed_ev if parsed_ev is not None else (cur_frame_idx, matched.seat_id)
+            evidence_bytes: Optional[bytes] = None
+            try:
+                evidence_bytes = self.crop_seat_evidence_jpg(ev_frame_idx, ev_seat_id)
+            except (KeyError, FileNotFoundError, RuntimeError):
+                evidence_bytes = None
             self._feedback_store.record_false_positive(
                 ticket=ticket_payload,
                 reject_reason=clean_note,
@@ -435,6 +454,7 @@ class LibraryReplayEngine:
                 replay_timestamp=self.current_frame["timestamp"],
                 frame_index=cur_frame_idx,
                 seat_snapshot=seat_snap_before,
+                evidence_image_bytes=evidence_bytes,
             )
         elif (
             decision != "FALSE_POSITIVE"

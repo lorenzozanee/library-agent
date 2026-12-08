@@ -18,11 +18,11 @@ def _safe_slug(text: str) -> str:
     return cleaned.strip("_")[:48] or "item"
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
     try:
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.write_bytes(data)
         os.replace(tmp, path)
     except Exception:
         try:
@@ -30,6 +30,13 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    _atomic_write_bytes(
+        path,
+        json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+    )
 
 
 class FalsePositiveFeedbackStore:
@@ -75,6 +82,7 @@ class FalsePositiveFeedbackStore:
         replay_timestamp: str,
         frame_index: int,
         seat_snapshot: Optional[dict[str, Any]] = None,
+        evidence_image_bytes: Optional[bytes] = None,
         reported_at: Optional[datetime] = None,
     ) -> dict[str, Any]:
         reason = reject_reason.strip()
@@ -86,7 +94,9 @@ class FalsePositiveFeedbackStore:
         ticket_id = str(ticket.get("ticket_id") or "TK")
         episode_id = str(ticket.get("episode_id") or "")
         digest = hashlib.sha1(f"{active_model}:{episode_id}:{ts_compact}".encode("utf-8")).hexdigest()[:8]
-        report_id = f"FP-{ts_compact}_{_safe_slug(ticket_id)}_{digest}"
+        stem = f"{ts_compact}_{_safe_slug(ticket_id)}_{digest}"
+        report_id = f"FP-{stem}"
+        img_filename = f"{stem}_evidence.jpg" if evidence_image_bytes else None
 
         record: dict[str, Any] = {
             "report_id": report_id,
@@ -95,6 +105,7 @@ class FalsePositiveFeedbackStore:
             "evolution_resolution": "",
             "evolution_updated_at": None,
             "evolution_report_file": None,
+            "evidence_image_file": img_filename,
             "reject_reason": reason,
             "context": {
                 "active_model": active_model,
@@ -106,6 +117,9 @@ class FalsePositiveFeedbackStore:
             "seat_snapshot": dict(seat_snapshot) if seat_snapshot else {},
         }
 
+        # Serialize before mutating disk so serialization errors never delete existing records
+        json_bytes = json.dumps(record, ensure_ascii=False, indent=2).encode("utf-8")
+
         with self._lock:
             # Remove any stale duplicate for the exact same (model, rule_thresholds, episode_id)
             if episode_id:
@@ -114,8 +128,19 @@ class FalsePositiveFeedbackStore:
                     active_model=active_model,
                     rule_thresholds=rule_thresholds,
                 )
-            file_path = self._dir / f"{ts_compact}_{_safe_slug(ticket_id)}_{digest}.json"
-            _atomic_write_json(file_path, record)
+            img_path = (self._dir / img_filename) if (img_filename and evidence_image_bytes) else None
+            if img_path is not None and evidence_image_bytes:
+                _atomic_write_bytes(img_path, evidence_image_bytes)
+            file_path = self._dir / f"{stem}.json"
+            try:
+                _atomic_write_bytes(file_path, json_bytes)
+            except Exception:
+                if img_path is not None:
+                    try:
+                        img_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
         return record
 
     def _delete_matching_locked(
@@ -153,6 +178,12 @@ class FalsePositiveFeedbackStore:
                 removed += 1
             except OSError:
                 pass
+            img_name = data.get("evidence_image_file")
+            if isinstance(img_name, str) and img_name and Path(img_name).name == img_name:
+                try:
+                    (self._dir / img_name).unlink(missing_ok=True)
+                except OSError:
+                    pass
         return removed
 
     def delete_for_ticket(
@@ -194,6 +225,36 @@ class FalsePositiveFeedbackStore:
 
         items.sort(key=_sort_key, reverse=newest_first)
         return items
+
+    def get_report(self, report_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            for path in self._iter_files():
+                data = self._read_file(path)
+                if data and data.get("report_id") == report_id:
+                    return data
+        return None
+
+    def read_report_and_evidence(self, report_id: str) -> tuple[dict[str, Any], Optional[bytes]]:
+        with self._lock:
+            for path in self._iter_files():
+                data = self._read_file(path)
+                if data and data.get("report_id") == report_id:
+                    img_name = data.get("evidence_image_file")
+                    if isinstance(img_name, str) and img_name and Path(img_name).name == img_name:
+                        img_path = self._dir / img_name
+                        if img_path.is_file():
+                            try:
+                                raw = img_path.read_bytes()
+                                if raw:
+                                    return data, raw
+                            except OSError:
+                                pass
+                    return data, None
+        raise KeyError(f"Unknown false-positive report_id: {report_id}")
+
+    def read_evidence_image_bytes(self, report_id: str) -> Optional[bytes]:
+        _, raw = self.read_report_and_evidence(report_id)
+        return raw
 
     def update_evolution_status(
         self,
