@@ -18,11 +18,12 @@ ALL_YOLO11_MODELS = ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yol
 BASELINE_YOLO11_MODELS = ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x")
 
 PERSON_CLASS_ID = 0
+# Exclude COCO `suitcase` (28): repeatedly false-positives on right-column high-partition
+# cubicle frames + built-in desk lamp bars (e.g., LC2-E-007/011/012; 0-31% precision).
 ITEM_CLASS_IDS = {
     24: "backpack",
     25: "umbrella",
     26: "handbag",
-    28: "suitcase",
     39: "bottle",
     41: "cup",
     63: "laptop",
@@ -31,6 +32,7 @@ ITEM_CLASS_IDS = {
     67: "cell phone",
     73: "book",
 }
+EXCLUDED_ITEM_LABELS = frozenset({"suitcase"})
 
 # Multi-scale overlapping high-res tiles covering left edge (101/102/104), mid-far Tables 3-6,
 # ultra-far Tables 1-3 (025-054), and right far Clusters 1-5 (003-018) without altering pixels.
@@ -144,7 +146,13 @@ def map_detections_to_seats(
     }
 
     persons = [d for d in detections if d["category"] == "person" and d["conf"] >= min(person_conf, far_person_conf)]
-    items = [d for d in detections if d["category"] == "personal_item" and d["conf"] >= item_conf]
+    items = [
+        d
+        for d in detections
+        if d["category"] == "personal_item"
+        and d.get("label") not in EXCLUDED_ITEM_LABELS
+        and d["conf"] >= item_conf
+    ]
 
     assigned_person_per_seat: dict[str, list[dict[str, Any]]] = {s["seat_id"]: [] for s in seat_order}
 
@@ -700,7 +708,8 @@ def remap_existing_model(
         cf = Path(frame["clean_file"])
         img_path = cf if cf.is_absolute() else (repo_root / cf)
         img_bgr = cv2.imread(str(img_path))
-        dets = frame["detections"]
+        dets = [d for d in frame["detections"] if d.get("label") not in EXCLUDED_ITEM_LABELS]
+        frame["detections"] = dets
         seat_states = map_detections_to_seats(dets, roi_seats)
         if use_residual and img_bgr is not None:
             seat_states = residual_ctx.refine_seat_states(img_bgr, dets, seat_states)
