@@ -227,7 +227,7 @@ class LibraryReplayEngine:
 
             roi_spec = self._roi_seats.get(sid)
             depth_rank = int(roi_spec.get("depth_rank", 0)) if roi_spec else 0
-            # All 105 monitored seats (FULL: -1/0/1/2, PARTIAL: -1/0/1) follow unified rules
+            # All monitored seats (FULL: -1/0/1/2, PARTIAL: -1/0/1) follow unified rules
             allow_absence_alert = bool(
                 roi_spec and cov in (VisionCoverage.FULL, VisionCoverage.PARTIAL)
             )

@@ -209,7 +209,7 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         snap_end = engine.jump_to(174)
         self.assertEqual(snap_end["frame_index"], 175)
         self.assertEqual(snap_end["summary"]["total_seats"], 108)
-        self.assertEqual(snap_end["summary"]["monitored_seats"], 105)
+        self.assertEqual(snap_end["summary"]["monitored_seats"], 104)
         bc = snap_end["summary"]["booking_counts"]
         self.assertEqual(bc["FREE"] + bc["RESERVED_UNCHECKED"] + bc["CHECKED_IN"] + bc["TEMP_LEAVE"], 108)
         self.assertGreater(snap_end["summary"]["total_reminders_sent"], 0)
@@ -880,8 +880,8 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         (REPO_ROOT / "data/cleaned/c200_vision_yolo11x.json").exists(),
         "Real C200 cleaned vision files not present",
     )
-    def test_seat_007_lamp_no_false_positive_and_seat_028_far_absence_enabled(self) -> None:
-        """Req 1 & 2: LC2-E-007 desk lamp produces no false item ticket; far seat LC2-E-028 triggers anomaly 3."""
+    def test_seat_007_lamp_no_false_positive_and_far_absence_enabled(self) -> None:
+        """Req 1 & 2: LC2-E-007 lamp has no false ticket; LC2-E-006 is BLIND; far seats still trigger anomaly 3."""
         engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
         snap46 = engine.jump_to(45)
         st007 = next(s for s in snap46["seats"] if s["seat_id"] == "LC2-E-007")
@@ -889,12 +889,16 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         self.assertEqual(st007["anomaly_code"], 0)
         self.assertEqual([t for t in snap46["tickets"] if t["seat_id"] == "LC2-E-007"], [])
 
+        st006 = next(s for s in snap46["seats"] if s["seat_id"] == "LC2-E-006")
+        self.assertEqual(st006["vision_coverage"], "BLIND")
+        self.assertEqual(st006["anomaly_code"], 0)
+
         engine.switch_model("yolo11s")
         snap162 = engine.jump_to(161)
-        st028 = next(s for s in snap162["seats"] if s["seat_id"] == "LC2-E-028")
-        self.assertEqual(st028["booking_status"], "CHECKED_IN")
-        self.assertEqual(st028["vision_state"], 0)
-        self.assertEqual(st028["anomaly_code"], AnomalyCode.CHECKED_IN_EMPTY.value)
+        st030 = next(s for s in snap162["seats"] if s["seat_id"] == "LC2-E-030")
+        self.assertEqual(st030["booking_status"], "CHECKED_IN")
+        self.assertEqual(st030["vision_state"], 0)
+        self.assertEqual(st030["anomaly_code"], AnomalyCode.CHECKED_IN_EMPTY.value)
 
     def test_anomaly5_false_positive_apologizes_to_both_readers_idempotently(self) -> None:
         """Req 6 (Anomaly 5): False-positive rejection apologizes to both original and new readers."""

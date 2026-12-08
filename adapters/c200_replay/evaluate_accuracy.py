@@ -80,10 +80,12 @@ def evaluate_models_against_ground_truth(
     roi_seats = roi_cfg["seats"]
     ts_by_idx = {str(f["frame_index"]): f["timestamp"] for f in manifest["frames"]}
 
-    # Sanitize PARTIAL seats in GT (defensive: never allow 2 on person_only)
+    # Filter to monitored roi_seats and sanitize PARTIAL seats in GT (never allow 2 on person_only)
     for fidx, smap in merged_gt.items():
         for sid in list(smap.keys()):
-            if sid in roi_seats and roi_seats[sid]["person_only"] and smap[sid] == 2:
+            if sid not in roi_seats:
+                del smap[sid]
+            elif roi_seats[sid]["person_only"] and smap[sid] == 2:
                 smap[sid] = 0
 
     gt_payload = {
@@ -126,7 +128,9 @@ def evaluate_models_against_ground_truth(
             is_ref_frame = fidx_str in ref_frames
             is_val_frame = fidx_str in val_frame_set
             for sid, gt_val in gt_seats.items():
-                if sid not in pred_seats or sid not in roi_seats:
+                if sid not in roi_seats:
+                    continue
+                if sid not in pred_seats:
                     missing_samples += 1
                     continue
                 pred_val = int(pred_seats[sid]["vision_state"])
