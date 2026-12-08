@@ -754,6 +754,7 @@ def main() -> None:
     parser.add_argument("--no-tiles", action="store_true")
     parser.add_argument("--no-residual", action="store_true", help="Disable Stage-2 fixed-camera residual fusion.")
     parser.add_argument("--remap-only", action="store_true", help="Remap saved raw detections onto current ROI + Stage-2 residuals.")
+    parser.add_argument("--device", type=str, default=None, help="Inference device override (e.g. 0, mps, cpu).")
     args = parser.parse_args()
 
     cleaned_dir = root / "data/cleaned"
@@ -770,7 +771,14 @@ def main() -> None:
     booking_adapter = C200ReplayBookingAdapter.from_cleaned_dir(cleaned_dir)
     residual_ctx = FixedCameraResidualContext(manifest, roi_cfg["seats"], root)
 
-    report = {}
+    report_path = cleaned_dir / "c200_yolo_baseline_report.json"
+    report: dict[str, Any] = {}
+    if report_path.exists():
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            report = {}
+
     if args.remap_only:
         for model_name in args.models:
             summary = remap_existing_model(
@@ -788,7 +796,9 @@ def main() -> None:
     else:
         import torch
 
-        device = "mps" if torch.backends.mps.is_available() else "cpu"
+        device = args.device or (
+            "0" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+        )
         for model_name in args.models:
             wpath = weights_dir / f"{model_name}.pt"
             if not wpath.exists():
@@ -810,7 +820,7 @@ def main() -> None:
             report[model_name] = summary
             print(f"Finished {model_name}: {json.dumps(summary, ensure_ascii=False)}")
 
-    (cleaned_dir / "c200_yolo_baseline_report.json").write_text(
+    report_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )

@@ -104,6 +104,8 @@ html, body {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .clock-pill {
@@ -137,6 +139,13 @@ html, body {
   padding: 3px;
   border-radius: 9px;
   gap: 2px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.segmented::-webkit-scrollbar, .desktop-view-switch::-webkit-scrollbar {
+  display: none;
 }
 
 .seg-btn, .view-btn {
@@ -311,17 +320,14 @@ html, body {
   margin-top: 10px;
   padding-top: 8px;
   border-top: 1px dashed var(--border);
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(126px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
-.bench-pill.is-ft {
-  border-color: #a7f3d0;
-  background: #f0fdf4;
-}
-
 .bench-pill {
+  flex: 1 1 136px;
+  min-width: 0;
   background: var(--surface-alt);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -332,6 +338,11 @@ html, body {
   flex-direction: column;
   gap: 1px;
   transition: all 0.14s;
+}
+
+.bench-pill.is-ft {
+  border-color: #a7f3d0;
+  background: #f0fdf4;
 }
 
 .bench-pill.active {
@@ -353,12 +364,6 @@ html, body {
   font-family: var(--font-mono);
   color: var(--ink-subtle);
   font-size: 10.5px;
-}
-
-@media (max-width: 1023px) {
-  .model-bench-strip {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
 }
 
 .kpi-label {

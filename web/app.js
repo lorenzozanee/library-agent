@@ -919,10 +919,6 @@
     $("frameSlider").addEventListener("input", () => stopPlay());
     $("frameSlider").addEventListener("change", (e) => jumpTo(Number(e.target.value)));
 
-    document.querySelectorAll("#modelSwitch .seg-btn").forEach((btn) => {
-      btn.addEventListener("click", () => switchVisionModel(btn.dataset.model));
-    });
-
     $("chkRoi").addEventListener("change", renderCamera);
     $("chkBbox").addEventListener("change", renderCamera);
 

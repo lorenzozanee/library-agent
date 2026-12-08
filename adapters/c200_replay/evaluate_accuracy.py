@@ -260,6 +260,8 @@ def main() -> None:
         m: {
             "accuracy": v["accuracy"],
             "excl_ref_acc": v["excl_ref_accuracy"],
+            "val_acc": v.get("val_accuracy"),
+            "val_f1": v.get("val_macro_f1"),
             "core_acc": v["core_accuracy"],
             "full_acc": v["full_accuracy"],
             "partial_acc": v["partial_accuracy"],

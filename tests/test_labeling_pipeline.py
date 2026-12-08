@@ -8,6 +8,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from adapters.c200_replay.evaluate_accuracy import evaluate_models_against_ground_truth
 from adapters.c200_replay.labeling._io import validate_and_clamp_bbox
 from adapters.c200_replay.labeling.apply_audit_patch import apply_audit_patch
 from adapters.c200_replay.labeling.build_finetune_dataset import build_finetune_dataset, crop_boxes_to_tile
@@ -15,6 +16,7 @@ from adapters.c200_replay.labeling.commit_frame_label import _dedup_boxes, commi
 from adapters.c200_replay.labeling.merge_and_eval_all_gt import _is_val_frame, merge_and_finalize
 from adapters.c200_replay.labeling.prepare_audit_kit import prepare_audit_kit
 from adapters.c200_replay.labeling.prepare_frame_kit import ZOOM_REGIONS, _poly_in_rect, prepare_frame_kit
+from adapters.c200_replay.labeling.train_yolo11_ft import _extract_metrics
 from adapters.c200_replay.run_yolo_baseline import _extract_preds, _is_custom_two_class_model
 
 
@@ -224,6 +226,95 @@ class TestLabelingPipelineGuards(unittest.TestCase):
         self.assertEqual([d["category"] for d in dets], ["person", "personal_item"])
         self.assertEqual([d["label"] for d in dets], ["person", "personal_item"])
         self.assertEqual(dets[0]["bbox"], [20.0, 40.0, 60.0, 100.0])
+
+        # Verify train_yolo11_ft._extract_metrics helper
+        class _DummyBoxMetrics:
+            map50 = 0.87654
+            map = 0.65432
+            mp = 0.91234
+            mr = 0.81234
+
+        class _DummyRes:
+            box = _DummyBoxMetrics()
+
+        self.assertEqual(
+            _extract_metrics(_DummyRes()),
+            {"mAP50": 0.8765, "mAP50_95": 0.6543, "precision": 0.9123, "recall": 0.8123},
+        )
+
+    def test_val_split_zero_leakage_and_ft_val_accuracy(self) -> None:
+        """Frame 31 (in VAL_FRAME_RANGES) must land ONLY in val, never tiled into train, and report val_accuracy."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_mini_repo(root)
+            img = np.full((720, 1280, 3), 240, dtype=np.uint8)
+            f31_rel = "data/pic_clean/2026-10-29_10-35-00_031.jpg"
+            cv2.imwrite(str(root / f31_rel), img)
+
+            manifest = json.loads((root / "data/cleaned/c200_frames_manifest.json").read_text(encoding="utf-8"))
+            manifest["frames"].append({"frame_index": 31, "timestamp": "2026-10-29T10:35:00", "clean_file": f31_rel})
+            (root / "data/cleaned/c200_frames_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            vis = json.loads((root / "data/cleaned/c200_vision_yolo11x.json").read_text(encoding="utf-8"))
+            vis["frames"].append(
+                {
+                    "frame_index": 31,
+                    "timestamp": "2026-10-29T10:35:00",
+                    "clean_file": f31_rel,
+                    "detections": [],
+                    "seat_states": {
+                        "LC2-E-013": {"vision_state": 0, "confidence": 1.0},
+                        "LC2-E-108": {"vision_state": 0, "confidence": 1.0},
+                    },
+                }
+            )
+            (root / "data/cleaned/c200_vision_yolo11x.json").write_text(json.dumps(vis), encoding="utf-8")
+            (root / "data/cleaned/c200_vision_yolo11x_ft.json").write_text(json.dumps(vis), encoding="utf-8")
+
+            # Frame 1 via full prepare->commit->audit path (train split)
+            prepare_frame_kit(1, repo_root=root)
+            dec_1 = root / "dec_1.json"
+            dec_1.write_text(
+                json.dumps({"frame_index": 1, "seat_states": {"LC2-E-013": 0, "LC2-E-108": 1}}),
+                encoding="utf-8",
+            )
+            commit_frame_label(1, dec_1, repo_root=root)
+            prepare_audit_kit(1, repo_root=root)
+            p_1 = root / "patch_1.json"
+            p_1.write_text(json.dumps({"frame_index": 1}), encoding="utf-8")
+            apply_audit_patch(1, p_1, repo_root=root)
+
+            # Frame 31 directly written as pro_audited (val split in VAL_FRAME_RANGES)
+            stem31 = "2026-10-29_10-35-00_031"
+            cv2.imwrite(str(root / f"data/pic_clean_labeled/images/{stem31}.jpg"), img)
+            (root / f"data/pic_clean_labeled/labels/{stem31}.txt").write_text("", encoding="utf-8")
+            (root / "data/pic_clean_labeled/seat_gt/frame_031.json").write_text(
+                json.dumps(
+                    {
+                        "frame_index": 31,
+                        "timestamp": "2026-10-29T10:35:00",
+                        "stem": stem31,
+                        "clean_file": f31_rel,
+                        "label_file": f"data/pic_clean_labeled/labels/{stem31}.txt",
+                        "seat_states": {"LC2-E-013": 0, "LC2-E-108": 0},
+                        "pro_audited": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            merge_and_finalize(repo_root=root)
+            ft_sum = build_finetune_dataset(repo_root=root, include_train_tiles=True, pack_tar=False)
+            self.assertEqual(ft_sum["train_full_images"], 1)
+            self.assertEqual(ft_sum["train_tile_images"], 4)
+            self.assertEqual(ft_sum["val_full_images"], 1)
+            train_stems = [p.name for p in (root / "data/pic_clean_finetune/images/train").glob("*.jpg")]
+            self.assertFalse(any("_031" in name for name in train_stems))
+
+            rep = evaluate_models_against_ground_truth(root / "data/cleaned")
+            self.assertIn("yolo11x_ft", rep["models"])
+            self.assertEqual(rep["models"]["yolo11x_ft"]["val_samples"], 2)
+            self.assertEqual(rep["models"]["yolo11x_ft"]["val_accuracy"], 1.0)
 
 
 if __name__ == "__main__":

@@ -179,7 +179,7 @@ def build_finetune_dataset(
 
     tar_path: str | None = None
     if pack_tar:
-        tp = out_root.with_suffix(".tar.gz")
+        tp = Path(f"{out_root}.tar.gz")
         with tarfile.open(tp, "w:gz") as tf:
             tf.add(out_root, arcname=out_root.name)
         tar_path = str(tp)
