@@ -460,6 +460,151 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
                         f"{m} pos={pos} {sid} anomaly_code mismatch with open ticket {tks[0]['ticket_id']}",
                     )
 
+    def test_unreserved_duration_intersects_free_since_and_syncs_summary(self) -> None:
+        """Anomaly 1/2/EP1C must NOT count prior CHECKED_IN/TEMP_LEAVE time, and live summaries must sync."""
+        cfg = RuleConfig.c200_5min_replay()
+        db = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+
+        # Case 1: Legitimate TEMP_LEAVE with items for 40 min -> released to FREE at 13:55
+        # At 14:00 (only 5 min unreserved!), must NOT trigger Anomaly 2 with 45 min!
+        t0 = datetime(2026, 10, 29, 13, 15, 0)
+        v0 = db.update(VisionSample("S93", t0, VisionState.ITEMS_ONLY, 0.65), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="S93", at=t0, frame_index=62, coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S93", t0, BookingStatus.TEMP_LEAVE, t0, "R93", "U93"),
+            vision=v0,
+        )
+        t_rel = datetime(2026, 10, 29, 13, 55, 0)
+        t_5m = datetime(2026, 10, 29, 14, 0, 0)
+        v1 = db.update(VisionSample("S93", t_5m, VisionState.ITEMS_ONLY, 0.65), VisionCoverage.FULL)
+        st1 = sm.step_seat(
+            seat_id="S93", at=t_5m, frame_index=71, coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S93", t_5m, BookingStatus.FREE, t_rel),
+            vision=v1,
+        )
+        self.assertEqual(st1.anomaly_code, AnomalyCode.NORMAL)
+        self.assertEqual(len(sm.tickets), 0)
+
+        # Case 2: True unreserved items starting at 12:30 -> triggers at 12:45 (15m),
+        # and at 13:10 both duration_min (40m) and summary ("约 40 分钟") must stay in sync.
+        t_u0 = datetime(2026, 10, 29, 12, 30, 0)
+        v_u0 = db.update(VisionSample("S95", t_u0, VisionState.ITEMS_ONLY, 0.7), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="S95", at=t_u0, frame_index=54, coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S95", t_u0, BookingStatus.FREE, datetime(2026, 10, 29, 12, 0, 0)),
+            vision=v_u0,
+        )
+        t_u15 = datetime(2026, 10, 29, 12, 45, 0)
+        v_u15 = db.update(VisionSample("S95", t_u15, VisionState.ITEMS_ONLY, 0.7), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="S95", at=t_u15, frame_index=57, coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S95", t_u15, BookingStatus.FREE, datetime(2026, 10, 29, 12, 0, 0)),
+            vision=v_u15,
+        )
+        self.assertEqual(len(sm.tickets), 1)
+        self.assertEqual(sm.tickets[0].anomaly_started_at, t_u0)
+        self.assertIn("15 分钟", sm.tickets[0].summary)
+
+        t_u40 = datetime(2026, 10, 29, 13, 10, 0)
+        v_u40 = db.update(VisionSample("S95", t_u40, VisionState.ITEMS_ONLY, 0.7), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="S95", at=t_u40, frame_index=62, coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S95", t_u40, BookingStatus.FREE, datetime(2026, 10, 29, 12, 0, 0)),
+            vision=v_u40,
+        )
+        self.assertAlmostEqual(sm.tickets[0].duration_min, 40.0, delta=0.1)
+        self.assertIn("40 分钟", sm.tickets[0].summary)
+
+        # Case 3: CHECKED_IN person until 12:35 -> FREE -> new booking at 12:58:
+        # EP1C duration must start from 12:35 (25m), NOT from 11:45 (75m)!
+        t_c0 = datetime(2026, 10, 29, 11, 45, 0)
+        v_c0 = db.update(VisionSample("S107", t_c0, VisionState.OCCUPIED, 0.9), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="S107", at=t_c0, frame_index=45, coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S107", t_c0, BookingStatus.CHECKED_IN, t_c0, "R_OLD", "U_OLD"),
+            vision=v_c0,
+        )
+        t_c_rel = datetime(2026, 10, 29, 12, 35, 0)
+        t_c_free = datetime(2026, 10, 29, 12, 38, 0)
+        v_c1 = db.update(VisionSample("S107", t_c_free, VisionState.OCCUPIED, 0.9), VisionCoverage.FULL)
+        st_free = sm.step_seat(
+            seat_id="S107", at=t_c_free, frame_index=55, coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S107", t_c_free, BookingStatus.FREE, t_c_rel),
+            vision=v_c1,
+        )
+        self.assertEqual(st_free.anomaly_code, AnomalyCode.NORMAL)  # Only 3 min since FREE
+
+        t_c_new = datetime(2026, 10, 29, 13, 0, 0)
+        v_c2 = db.update(VisionSample("S107", t_c_new, VisionState.OCCUPIED, 0.9), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="S107", at=t_c_new, frame_index=60, coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot(
+                "S107", t_c_new, BookingStatus.RESERVED_UNCHECKED,
+                datetime(2026, 10, 29, 12, 59, 0), "R_NEW", "U_NEW",
+                datetime(2026, 10, 29, 12, 58, 0),
+            ),
+            vision=v_c2,
+        )
+        ep1c = [t for t in sm.tickets if t.seat_id == "S107"][0]
+        self.assertEqual(ep1c.anomaly_started_at, t_c_rel)
+        self.assertAlmostEqual(ep1c.duration_min, 25.0, delta=0.1)
+        self.assertIn("25 分钟", ep1c.summary)
+
+    def test_unchecked_booking_timeout_release_does_not_reset_or_respawn_ep2(self) -> None:
+        """RESERVED_UNCHECKED -> FREE timeout must NOT reset unreserved timer or respawn reviewed EP2."""
+        cfg = RuleConfig.c200_5min_replay()
+        db = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+
+        t0 = datetime(2026, 10, 29, 12, 30, 0)
+        t_free_orig = datetime(2026, 10, 29, 12, 0, 0)
+        for m, fidx in ((0, 54), (15, 57)):
+            tm = t0 + timedelta(minutes=m)
+            vm = db.update(VisionSample("S95B", tm, VisionState.ITEMS_ONLY, 0.7), VisionCoverage.FULL)
+            sm.step_seat(
+                seat_id="S95B", at=tm, frame_index=fidx, coverage=VisionCoverage.FULL,
+                booking=BookingSnapshot("S95B", tm, BookingStatus.FREE, t_free_orig),
+                vision=vm,
+            )
+        self.assertEqual(len(sm.tickets), 1)
+        # Librarian reviews & ignores the EP2 ticket at 12:45
+        sm.review_ticket(sm.tickets[0].ticket_id, "IGNORED", "已核验暂不处置")
+
+        # 13:20~13:50: an unchecked reservation starts and times out back to FREE at 13:50:53
+        t_res = datetime(2026, 10, 29, 13, 25, 0)
+        v_res = db.update(VisionSample("S95B", t_res, VisionState.ITEMS_ONLY, 0.7), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="S95B", at=t_res, frame_index=64, coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot(
+                "S95B", t_res, BookingStatus.RESERVED_UNCHECKED,
+                datetime(2026, 10, 29, 13, 20, 0), "R_UNCHECKED", "U_X",
+                datetime(2026, 10, 29, 10, 19, 0),
+            ),
+            vision=v_res,
+        )
+        t_timeout = datetime(2026, 10, 29, 13, 50, 53)
+        for m, fidx in ((0, 70), (20, 74)):
+            tm = datetime(2026, 10, 29, 13, 55, 0) + timedelta(minutes=m)
+            vm = db.update(VisionSample("S95B", tm, VisionState.ITEMS_ONLY, 0.7), VisionCoverage.FULL)
+            sm.step_seat(
+                seat_id="S95B", at=tm, frame_index=fidx, coverage=VisionCoverage.FULL,
+                booking=BookingSnapshot("S95B", tm, BookingStatus.FREE, t_timeout),
+                vision=vm,
+            )
+        # Same continuous item episode -> must NOT respawn a duplicate EP2 ticket!
+        self.assertEqual(len(sm.tickets), 1)
+
+    @unittest.skipUnless(
+        (REPO_ROOT / "data/cleaned/c200_vision_yolo11s.json").exists(),
+        "Real C200 cleaned vision files not present",
+    )
+    def test_seat_history_includes_anonymized_reserver_info(self) -> None:
+        engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
+        engine.jump_to(40)  # 11:22:52 where LC2-E-095 is CHECKED_IN by U_b588761fc3
+        hist = engine.get_seat_history("LC2-E-095", window_min=120)
+        self.assertTrue(any(h.get("user_hash") == "U_b588761fc3" and h.get("reservation_token") for h in hist))
+
 
 if __name__ == "__main__":
     unittest.main()

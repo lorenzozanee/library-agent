@@ -46,7 +46,7 @@ class AnomalyStateMachine:
         self._tickets: dict[str, VerifyTicket] = {}
         self._tickets_order: list[str] = []
         self._episode_tickets: dict[str, str] = {}
-        self._ep34_eff_start: dict[str, datetime] = {}
+        self._last_legit_end: dict[str, datetime] = {}
         self._messages: list[ReaderReminderMessage] = []
         self._reminded_episodes: set[str] = set()
         self._booking_reminder_counts: dict[str, int] = {}
@@ -60,7 +60,7 @@ class AnomalyStateMachine:
         self._tickets.clear()
         self._tickets_order.clear()
         self._episode_tickets.clear()
-        self._ep34_eff_start.clear()
+        self._last_legit_end.clear()
         self._messages.clear()
         self._reminded_episodes.clear()
         self._booking_reminder_counts.clear()
@@ -82,6 +82,46 @@ class AnomalyStateMachine:
 
     def _evidence_ref(self, frame_index: int, seat_id: str) -> str:
         return f"/api/evidence/{frame_index}/{seat_id}.jpg"
+
+    def _format_ep34_summary(self, tk: VerifyTicket) -> str:
+        dur = tk.duration_min
+        if tk.reminder_sent_at is not None and tk.grace_deadline is not None:
+            if tk.status == TicketStatus.IN_GRACE:
+                return (
+                    f"已签到但持续未见在座约 {dur:.0f} 分钟，已通过信息中心发送单次温和只读提醒，"
+                    f"宽限期至 {tk.grace_deadline.strftime('%H:%M')}。"
+                )
+            return (
+                f"已签到但持续未见在座约 {dur:.0f} 分钟，已通过信息中心发送单次温和只读提醒，"
+                f"宽限期（{self._config.grace_period_min}分钟）已满仍未归，已转馆员人工终审。"
+            )
+        return (
+            f"已签到持续未见在座约 {dur:.0f} 分钟（已达单日提醒上限），直接推送馆员人工核验。"
+        )
+
+    @staticmethod
+    def _format_ep2_summary(dur_min: float, booking_status: BookingStatus) -> str:
+        if booking_status == BookingStatus.RESERVED_UNCHECKED:
+            return (
+                f"桌面持续遗留物品约 {dur_min:.0f} 分钟（当前有待签到预约尚未入馆），"
+                "请馆员人工核验后决定处置。"
+            )
+        return f"未预约状态下桌面持续遗留物品约 {dur_min:.0f} 分钟，请馆员人工核验后决定处置。"
+
+    @staticmethod
+    def _format_ep1c_summary(dur_min: float) -> str:
+        return (
+            f"该座在本次新预约下单前已被占用，当前持续占用约 {dur_min:.0f} 分钟，"
+            "存在霸座冲突，请馆员人工核验协调。"
+        )
+
+    def _unreserved_eff_start(
+        self, seat_id: str, vision: DebouncedVisionSnapshot, at: datetime
+    ) -> datetime:
+        last_end = self._last_legit_end.get(seat_id)
+        if last_end is not None and last_end <= at:
+            return max(vision.vision_state_since, last_end)
+        return vision.vision_state_since
 
     def _send_readonly_reminder(
         self,
@@ -239,6 +279,32 @@ class AnomalyStateMachine:
         )
         self._states[seat_id] = state
 
+        # Track the most recent end of legitimate occupancy so unreserved timers
+        # (Anomaly 1/2/EP1C) never count prior CHECKED_IN / TEMP_LEAVE time,
+        # while ignoring RESERVED_UNCHECKED -> FREE timeout releases.
+        if (
+            prev_booking_status in (BookingStatus.CHECKED_IN, BookingStatus.TEMP_LEAVE)
+            and booking.booking_status in (BookingStatus.FREE, BookingStatus.RESERVED_UNCHECKED)
+        ):
+            if booking.booking_status == BookingStatus.FREE and booking.booking_status_since is not None:
+                self._last_legit_end[seat_id] = booking.booking_status_since
+            else:
+                self._last_legit_end[seat_id] = at
+        elif (
+            booking.booking_status == BookingStatus.FREE
+            and booking.booking_status_since is not None
+            and (
+                prev_booking_status is None
+                or (
+                    prev_booking_status == BookingStatus.FREE
+                    and booking.booking_status_since != (prev.booking_status_since if prev else None)
+                )
+            )
+        ):
+            prev_end = self._last_legit_end.get(seat_id)
+            if prev_end is None or booking.booking_status_since > prev_end:
+                self._last_legit_end[seat_id] = booking.booking_status_since
+
         # Unmonitored seats (BLIND / NO_CAMERA) never trigger visual anomalies
         if coverage in (VisionCoverage.BLIND, VisionCoverage.NO_CAMERA) or vision is None:
             return state
@@ -311,7 +377,7 @@ class AnomalyStateMachine:
                     _, elapsed, live_code, _, live_title, _ = self._compute_ep34_metrics(
                         seat_id, coverage, booking, vision, at
                     )
-                    orig_start = self._ep34_eff_start.get(active_ticket.ticket_id)
+                    orig_start = active_ticket.anomaly_started_at
                     if orig_start is not None:
                         elapsed = max(elapsed, (at - orig_start).total_seconds())
                     active_ticket.anomaly_code = live_code
@@ -329,7 +395,7 @@ class AnomalyStateMachine:
                     )
                 ):
                     active_ticket.status = TicketStatus.PENDING_VERIFY
-                    active_ticket.summary += f"；宽限期（{self._config.grace_period_min}分钟）已满仍未归，已转馆员人工终审。"
+                active_ticket.summary = self._format_ep34_summary(active_ticket)
                 state.anomaly_code = active_ticket.anomaly_code
                 return state
 
@@ -376,12 +442,13 @@ class AnomalyStateMachine:
                     _, elapsed, live_code, _, live_title, _ = self._compute_ep34_metrics(
                         seat_id, coverage, booking, vision, at
                     )
-                    orig_start = self._ep34_eff_start.get(active_ticket.ticket_id)
+                    orig_start = active_ticket.anomaly_started_at
                     if orig_start is not None:
                         elapsed = max(elapsed, (at - orig_start).total_seconds())
                     active_ticket.anomaly_code = live_code
                     active_ticket.anomaly_title = live_title
                     active_ticket.duration_min = max(active_ticket.duration_min, elapsed / 60.0)
+                    active_ticket.summary = self._format_ep34_summary(active_ticket)
                     active_ticket.updated_at = at
                     active_ticket.frame_index = frame_index
                     active_ticket.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
@@ -396,14 +463,18 @@ class AnomalyStateMachine:
                     self._auto_resolve_ticket(active_ticket, at, "桌面物品已清理或座位状态已变更")
                     state.active_ticket_id = None
                     active_ticket = None
-                elif booking.booking_status == BookingStatus.RESERVED_UNCHECKED:
-                    # Keep live-synced while awaiting check-in unless superseded by EP1C below
-                    active_ticket.duration_min = (at - vision.vision_state_since).total_seconds() / 60.0
+                else:
+                    eff_start = active_ticket.anomaly_started_at or vision.vision_state_since
+                    dur_min = max(0.0, (at - eff_start).total_seconds() / 60.0)
+                    active_ticket.duration_min = dur_min
+                    active_ticket.summary = self._format_ep2_summary(dur_min, booking.booking_status)
                     active_ticket.updated_at = at
                     active_ticket.frame_index = frame_index
                     active_ticket.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
                     active_ticket.confidence = vision.confidence
                     state.anomaly_code = active_ticket.anomaly_code
+                    if booking.booking_status == BookingStatus.FREE:
+                        return state
             elif active_ticket.anomaly_code == AnomalyCode.UNRESERVED_PERSON:
                 if (
                     vision.vision_state == VisionState.EMPTY
@@ -414,12 +485,16 @@ class AnomalyStateMachine:
                     state.active_ticket_id = None
                     active_ticket = None
                 elif booking.booking_status == BookingStatus.RESERVED_UNCHECKED:
-                    active_ticket.duration_min = (at - vision.vision_state_since).total_seconds() / 60.0
+                    eff_start = active_ticket.anomaly_started_at or vision.vision_state_since
+                    dur_min = max(0.0, (at - eff_start).total_seconds() / 60.0)
+                    active_ticket.duration_min = dur_min
+                    active_ticket.summary = self._format_ep1c_summary(dur_min)
                     active_ticket.updated_at = at
                     active_ticket.frame_index = frame_index
                     active_ticket.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
                     active_ticket.confidence = vision.confidence
                     state.anomaly_code = active_ticket.anomaly_code
+                    return state
             elif active_ticket.anomaly_code == AnomalyCode.LEFT_WITHOUT_TEMP_LEAVE:
                 if (
                     vision.vision_state == VisionState.EMPTY
@@ -434,11 +509,12 @@ class AnomalyStateMachine:
                     state.active_ticket_id = None
                     active_ticket = None
                 else:
+                    eff_start = active_ticket.anomaly_started_at or active_ticket.created_at
                     active_ticket.frame_index = frame_index
                     active_ticket.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
                     active_ticket.updated_at = at
                     active_ticket.confidence = vision.confidence
-                    active_ticket.duration_min = (at - active_ticket.created_at).total_seconds() / 60.0
+                    active_ticket.duration_min = max(0.0, (at - eff_start).total_seconds() / 60.0)
                     state.anomaly_code = active_ticket.anomaly_code
 
         # ---------------------------------------------------------------------
@@ -534,6 +610,7 @@ class AnomalyStateMachine:
                         status=TicketStatus.PENDING_VERIFY,
                         created_at=at,
                         updated_at=at,
+                        anomaly_started_at=at,
                         frame_index=frame_index,
                         reservation_token=trigger_a5_ctx.prev_token,
                         user_hash=trigger_a5_ctx.prev_user_hash,
@@ -563,7 +640,8 @@ class AnomalyStateMachine:
         )
         a5_cooldown_until = self._anomaly5_cooldown_until.get(seat_id)
         in_a5_items_cooldown = vision.vision_state == VisionState.ITEMS_ONLY and (
-            (
+            seat_id in self._pending_anomaly5
+            or (
                 active_ticket is not None
                 and active_ticket.anomaly_code == AnomalyCode.LEFT_WITHOUT_TEMP_LEAVE
             )
@@ -578,13 +656,16 @@ class AnomalyStateMachine:
             and booking.reservation_created_at is not None
             and vision.vision_state_since < booking.reservation_created_at
         ):
+            eff_start = self._unreserved_eff_start(seat_id, vision, at)
             episode_id = (
-                f"EP1C-{seat_id}-{booking.reservation_token or 'NA'}-{int(vision.vision_state_since.timestamp())}"
+                f"EP1C-{seat_id}-{booking.reservation_token or 'NA'}-{int(eff_start.timestamp())}"
             )
             if episode_id in self._episode_tickets:
                 existing = self._tickets[self._episode_tickets[episode_id]]
                 if existing.status in (TicketStatus.IN_GRACE, TicketStatus.PENDING_VERIFY):
-                    existing.duration_min = (at - vision.vision_state_since).total_seconds() / 60.0
+                    dur_min = max(0.0, (at - (existing.anomaly_started_at or eff_start)).total_seconds() / 60.0)
+                    existing.duration_min = dur_min
+                    existing.summary = self._format_ep1c_summary(dur_min)
                     existing.updated_at = at
                     existing.frame_index = frame_index
                     existing.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
@@ -595,7 +676,7 @@ class AnomalyStateMachine:
 
             self._close_active_if_superseded(seat_id, episode_id, at, "升级为新预约霸座冲突工单")
             state.anomaly_code = AnomalyCode.UNRESERVED_PERSON
-            dur_min = (at - vision.vision_state_since).total_seconds() / 60.0
+            dur_min = max(0.0, (at - eff_start).total_seconds() / 60.0)
             tk = VerifyTicket(
                 ticket_id=self._next_ticket_id(),
                 episode_id=episode_id,
@@ -605,6 +686,7 @@ class AnomalyStateMachine:
                 status=TicketStatus.PENDING_VERIFY,
                 created_at=at,
                 updated_at=at,
+                anomaly_started_at=eff_start,
                 frame_index=frame_index,
                 reservation_token=booking.reservation_token,
                 user_hash=booking.user_hash,
@@ -612,10 +694,7 @@ class AnomalyStateMachine:
                 confidence=vision.confidence,
                 priority="HIGH",
                 is_partial_degraded=(coverage == VisionCoverage.PARTIAL),
-                summary=(
-                    f"该座在本次新预约下单前已持续被占用约 {dur_min:.0f} 分钟，"
-                    "存在霸座冲突，请馆员人工核验协调。"
-                ),
+                summary=self._format_ep1c_summary(dur_min),
                 rule_basis="RESERVED_UNCHECKED + vision∈{1,2} + vision_state_since < reservation_created_at",
                 evidence_img_ref=self._evidence_ref(frame_index, seat_id),
             )
@@ -637,7 +716,8 @@ class AnomalyStateMachine:
         # ---------------------------------------------------------------------
         if booking.booking_status == BookingStatus.FREE:
             if vision.vision_state == VisionState.OCCUPIED:
-                elapsed = (at - vision.vision_state_since).total_seconds()
+                eff_start = self._unreserved_eff_start(seat_id, vision, at)
+                elapsed = max(0.0, (at - eff_start).total_seconds())
                 if active_ticket is None and self._reached(elapsed, self._config.t1_min):
                     # Low-priority dashboard notice only (do not spam librarian queue without conflict)
                     state.anomaly_code = AnomalyCode.UNRESERVED_PERSON
@@ -653,16 +733,24 @@ class AnomalyStateMachine:
                     and active_ticket.anomaly_code == AnomalyCode.LEFT_WITHOUT_TEMP_LEAVE
                 ):
                     return state
+                if seat_id in self._pending_anomaly5:
+                    return state
                 cooldown_until = self._anomaly5_cooldown_until.get(seat_id)
                 if cooldown_until is not None and at < cooldown_until:
                     return state
-                elapsed = (at - vision.vision_state_since).total_seconds()
+                eff_start = self._unreserved_eff_start(seat_id, vision, at)
+                elapsed = max(0.0, (at - eff_start).total_seconds())
                 if self._reached(elapsed, self._config.t2_min):
-                    episode_id = f"EP2-{seat_id}-{int(vision.vision_state_since.timestamp())}"
+                    episode_id = f"EP2-{seat_id}-{int(eff_start.timestamp())}"
                     if episode_id in self._episode_tickets:
                         existing = self._tickets[self._episode_tickets[episode_id]]
                         if existing.status in (TicketStatus.IN_GRACE, TicketStatus.PENDING_VERIFY):
-                            existing.duration_min = elapsed / 60.0
+                            dur_min = max(
+                                0.0,
+                                (at - (existing.anomaly_started_at or eff_start)).total_seconds() / 60.0,
+                            )
+                            existing.duration_min = dur_min
+                            existing.summary = self._format_ep2_summary(dur_min, booking.booking_status)
                             existing.updated_at = at
                             existing.frame_index = frame_index
                             existing.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
@@ -683,12 +771,13 @@ class AnomalyStateMachine:
                         status=TicketStatus.PENDING_VERIFY,
                         created_at=at,
                         updated_at=at,
+                        anomaly_started_at=eff_start,
                         frame_index=frame_index,
                         duration_min=dur_min,
                         confidence=vision.confidence,
                         priority="NORMAL",
-                        summary=f"未预约状态下桌面持续遗留物品约 {dur_min:.0f} 分钟，请馆员人工核验后决定处置。",
-                        rule_basis=f"FREE + vision==2 持续 >= {self._config.t2_min}min",
+                        summary=self._format_ep2_summary(dur_min, booking.booking_status),
+                        rule_basis=f"FREE + vision==2 交集持续 >= {self._config.t2_min}min",
                         evidence_img_ref=self._evidence_ref(frame_index, seat_id),
                     )
                     self._tickets[tk.ticket_id] = tk
@@ -720,6 +809,7 @@ class AnomalyStateMachine:
                         existing.anomaly_code = code
                         existing.anomaly_title = title
                         existing.duration_min = max(existing.duration_min, elapsed / 60.0)
+                        existing.summary = self._format_ep34_summary(existing)
                         existing.updated_at = at
                         existing.frame_index = frame_index
                         existing.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
@@ -749,17 +839,7 @@ class AnomalyStateMachine:
                         )
 
                     # If reminder sent -> IN_GRACE; if daily cap exceeded -> straight to librarian
-                    if sent_msg is not None:
-                        tk_status = TicketStatus.IN_GRACE
-                        summary = (
-                            f"已签到但持续未见在座约 {dur_min:.0f} 分钟，已通过信息中心发送单次温和只读提醒，"
-                            f"宽限期至 {grace_dl.strftime('%H:%M')}。"
-                        )
-                    else:
-                        tk_status = TicketStatus.PENDING_VERIFY
-                        summary = (
-                            f"已签到持续未见在座约 {dur_min:.0f} 分钟（已达单日提醒上限），直接推送馆员人工核验。"
-                        )
+                    tk_status = TicketStatus.IN_GRACE if sent_msg is not None else TicketStatus.PENDING_VERIFY
 
                     tk = VerifyTicket(
                         ticket_id=self._next_ticket_id(),
@@ -770,6 +850,7 @@ class AnomalyStateMachine:
                         status=tk_status,
                         created_at=at,
                         updated_at=at,
+                        anomaly_started_at=eff_start,
                         frame_index=frame_index,
                         reservation_token=booking.reservation_token,
                         user_hash=booking.user_hash,
@@ -777,16 +858,16 @@ class AnomalyStateMachine:
                         confidence=vision.confidence,
                         priority="NORMAL",
                         is_partial_degraded=is_partial,
-                        summary=summary,
+                        summary="",
                         rule_basis=f"CHECKED_IN + 交集无人时长 >= {threshold}min",
                         reminder_sent_at=sent_msg.sent_at if sent_msg else None,
                         grace_deadline=grace_dl if sent_msg else None,
                         evidence_img_ref=self._evidence_ref(frame_index, seat_id),
                     )
+                    tk.summary = self._format_ep34_summary(tk)
                     self._tickets[tk.ticket_id] = tk
                     self._tickets_order.append(tk.ticket_id)
                     self._episode_tickets[tk.episode_id] = tk.ticket_id
-                    self._ep34_eff_start[tk.ticket_id] = eff_start
                     state.active_ticket_id = tk.ticket_id
             return state
 

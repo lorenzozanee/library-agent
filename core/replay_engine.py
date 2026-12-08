@@ -32,6 +32,8 @@ class FrameHistoryEntry:
     booking_status: str
     anomaly_code: int
     confidence: float
+    user_hash: Optional[str] = None
+    reservation_token: Optional[str] = None
 
 
 class LibraryReplayEngine:
@@ -200,6 +202,8 @@ class LibraryReplayEngine:
                     booking_status=st.booking_status.value,
                     anomaly_code=st.anomaly_code.value,
                     confidence=round(st.vision_confidence, 4),
+                    user_hash=st.user_hash,
+                    reservation_token=st.reservation_token,
                 )
             )
         self._current_pos = pos
@@ -272,6 +276,8 @@ class LibraryReplayEngine:
                         "booking_status": e.booking_status,
                         "anomaly_code": e.anomaly_code,
                         "confidence": e.confidence,
+                        "user_hash": e.user_hash,
+                        "reservation_token": e.reservation_token,
                     }
                 )
         return out

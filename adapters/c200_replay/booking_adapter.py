@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable
 
@@ -112,10 +112,26 @@ class C200ReplayBookingAdapter(BookingAdapter):
             ev for ev in self._gates_by_user.get(reservation.user_hash, ()) if ev.event_time <= at
         ]
         # Determine whether the reader was already inside the library when reservation started.
+        # Also detect the rare pre-start check-in + immediate exit pattern:
+        # e.g., reader submits at 17:28:03 for 17:29:00 start, swipes IN at 17:28:26 to check in,
+        # and swipes OUT at 17:28:46 for a meal TEMP_LEAVE before start_time.
         inside_at_start = False
+        pre_window_start = max(
+            reservation.submit_time,
+            reservation.start_time - timedelta(minutes=10),
+        )
+        saw_pre_window_in = False
+        last_pre_window_out: datetime | None = None
         for ev in events:
             if ev.event_time <= reservation.start_time:
                 inside_at_start = ev.direction == "IN"
+                if ev.event_time >= pre_window_start:
+                    if ev.direction == "IN":
+                        saw_pre_window_in = True
+                        last_pre_window_out = None
+                    elif ev.direction == "OUT" and saw_pre_window_in:
+                        if last_pre_window_out is None:
+                            last_pre_window_out = ev.event_time
             else:
                 break
 
@@ -123,6 +139,10 @@ class C200ReplayBookingAdapter(BookingAdapter):
             checked_in = True
             status = BookingStatus.CHECKED_IN
             since = reservation.start_time
+        elif saw_pre_window_in and last_pre_window_out is not None:
+            checked_in = True
+            status = BookingStatus.TEMP_LEAVE
+            since = last_pre_window_out
         else:
             checked_in = False
             status = BookingStatus.RESERVED_UNCHECKED
@@ -163,6 +183,7 @@ class C200ReplayBookingAdapter(BookingAdapter):
                 start=r.start_time,
                 end=r.scheduled_end_time,
                 reservation_token=r.reservation_token,
+                user_hash=r.user_hash,
             )
             for r in visible_unreleased
         ]

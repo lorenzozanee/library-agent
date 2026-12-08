@@ -174,6 +174,52 @@ class TestC200CausalReplay(unittest.TestCase):
         self.assertEqual(snap.booking_status, BookingStatus.CHECKED_IN)
         self.assertEqual(snap.booking_status_since, datetime(2026, 10, 29, 9, 13, 55))
 
+    def test_pre_start_checkin_then_immediate_exit_is_temp_leave(self) -> None:
+        """Swiping IN then OUT within 10min before start_time (after submit) counts as TEMP_LEAVE."""
+        res = CleanedReservation(
+            reservation_token="R_159",
+            seat_id="LC2-E-055",
+            user_hash="U_dinner",
+            submit_time=datetime(2026, 10, 29, 17, 28, 3),
+            start_time=datetime(2026, 10, 29, 17, 29, 0),
+            scheduled_end_time=datetime(2026, 10, 29, 22, 30, 0),
+            real_end_time=datetime(2026, 10, 29, 21, 8, 50),
+        )
+        gates = [
+            CleanedGateEvent("U_dinner", "IN", datetime(2026, 10, 29, 17, 28, 26)),
+            CleanedGateEvent("U_dinner", "OUT", datetime(2026, 10, 29, 17, 28, 46)),
+            CleanedGateEvent("U_dinner", "IN", datetime(2026, 10, 29, 18, 20, 22)),
+        ]
+        adapter = C200ReplayBookingAdapter([res], gates)
+        snap_out = adapter.get_seat_booking_state("LC2-E-055", datetime(2026, 10, 29, 17, 45, 0))
+        self.assertEqual(snap_out.booking_status, BookingStatus.TEMP_LEAVE)
+        self.assertEqual(snap_out.booking_status_since, datetime(2026, 10, 29, 17, 28, 46))
+        self.assertEqual(snap_out.booked_slots[0].user_hash, "U_dinner")
+
+        snap_back = adapter.get_seat_booking_state("LC2-E-055", datetime(2026, 10, 29, 18, 25, 0))
+        self.assertEqual(snap_back.booking_status, BookingStatus.CHECKED_IN)
+        self.assertEqual(snap_back.booking_status_since, datetime(2026, 10, 29, 18, 20, 22))
+
+    def test_earlier_in_out_outside_10min_pre_window_stays_reserved_unchecked(self) -> None:
+        """IN->OUT earlier than 10 min before start_time must NOT be misclassified as TEMP_LEAVE."""
+        res = CleanedReservation(
+            reservation_token="R_pm2",
+            seat_id="LC2-E-056",
+            user_hash="U_early_exit",
+            submit_time=datetime(2026, 10, 29, 8, 0, 0),
+            start_time=datetime(2026, 10, 29, 19, 0, 0),
+            scheduled_end_time=datetime(2026, 10, 29, 22, 0, 0),
+            real_end_time=datetime(2026, 10, 29, 22, 0, 0),
+        )
+        gates = [
+            CleanedGateEvent("U_early_exit", "IN", datetime(2026, 10, 29, 10, 0, 0)),
+            CleanedGateEvent("U_early_exit", "OUT", datetime(2026, 10, 29, 15, 0, 0)),
+        ]
+        adapter = C200ReplayBookingAdapter([res], gates)
+        snap = adapter.get_seat_booking_state("LC2-E-056", datetime(2026, 10, 29, 19, 10, 0))
+        self.assertEqual(snap.booking_status, BookingStatus.RESERVED_UNCHECKED)
+        self.assertEqual(snap.booking_status_since, datetime(2026, 10, 29, 19, 0, 0))
+
     @unittest.skipUnless(
         REAL_RES_XLSX.exists() and REAL_GATE_XLSX.exists(),
         "Real C200 Excel files not present locally",

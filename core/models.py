@@ -51,12 +51,14 @@ class BookedSlot:
     start: datetime
     end: datetime
     reservation_token: str
+    user_hash: Optional[str] = None
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Optional[str]]:
         return {
             "start": self.start.isoformat(),
             "end": self.end.isoformat(),
             "reservation_token": self.reservation_token,
+            "user_hash": self.user_hash,
         }
 
 
@@ -158,6 +160,7 @@ class VerifyTicket:
     created_at: datetime
     updated_at: datetime
     frame_index: int
+    anomaly_started_at: Optional[datetime] = None
     reservation_token: Optional[str] = None
     user_hash: Optional[str] = None
     duration_min: float = 0.0
@@ -183,6 +186,11 @@ class VerifyTicket:
             "status": self.status.value,
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
+            "anomaly_started_at": (
+                self.anomaly_started_at.isoformat()
+                if self.anomaly_started_at
+                else self.created_at.isoformat()
+            ),
             "frame_index": self.frame_index,
             "reservation_token": self.reservation_token,
             "user_hash": self.user_hash,
