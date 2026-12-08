@@ -559,9 +559,11 @@ def build_c200_roi_config() -> dict[str, Any]:
         )
 
     t4_north_persons = _interp_strip_polys((348, 88), (632, 62), (344, 114), (630, 84), t4_s_ts, pad_x=4)
-    for sid, p_poly in zip(
+    t4_north_heads = _interp_strip_polys((352, 91), (630, 65), (349, 105), (628, 79), t4_s_ts, pad_x=-6)
+    for sid, p_poly, h_poly in zip(
         ["LC2-E-066", "LC2-E-065", "LC2-E-064", "LC2-E-063", "LC2-E-062", "LC2-E-061"],
         t4_north_persons,
+        t4_north_heads,
     ):
         add_seat(
             sid,
@@ -571,6 +573,9 @@ def build_c200_roi_config() -> dict[str, Any]:
             depth_rank=30,
             zone_group="left_table_4_north",
             anchor_mode="upper",
+            head_poly=h_poly,
+            head_ref_poly=left_far_ref_poly,
+            head_mode="mid_far_fg_head",
         )
 
     # --- Table 3 (Far blurry: 055..060 south + 049..054 north PARTIAL + tight head_poly) ---

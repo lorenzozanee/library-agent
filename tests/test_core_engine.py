@@ -1311,6 +1311,13 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         self.assertEqual(st063["anomaly_code"], 0)
         self.assertEqual([t for t in snap147["tickets"] if t["seat_id"] == "LC2-E-063"], [])
 
+        engine.switch_model("yolo11s")
+        snap162 = engine.jump_to(161)
+        st030 = next(s for s in snap162["seats"] if s["seat_id"] == "LC2-E-030")
+        self.assertEqual(st030["booking_status"], "CHECKED_IN")
+        self.assertEqual(st030["vision_state"], 0)
+        self.assertEqual(st030["anomaly_code"], AnomalyCode.CHECKED_IN_EMPTY.value)
+
     def test_far_head_score_mid_far_fg_head_clipping_and_modes(self) -> None:
         """Unit test for _far_head_score: bright saturation clipping, symmetric lum/chroma, bg_lab=None, far_dark_head."""
         import numpy as np
@@ -1357,13 +1364,6 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
             ),
             1.0,
         )
-
-        engine.switch_model("yolo11s")
-        snap162 = engine.jump_to(161)
-        st030 = next(s for s in snap162["seats"] if s["seat_id"] == "LC2-E-030")
-        self.assertEqual(st030["booking_status"], "CHECKED_IN")
-        self.assertEqual(st030["vision_state"], 0)
-        self.assertEqual(st030["anomaly_code"], AnomalyCode.CHECKED_IN_EMPTY.value)
 
     def test_anomaly5_false_positive_apologizes_to_both_readers_idempotently(self) -> None:
         """Req 6 (Anomaly 5): False-positive rejection apologizes to both original and new readers."""

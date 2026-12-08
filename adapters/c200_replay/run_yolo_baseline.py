@@ -16,6 +16,33 @@ from core.models import BookingStatus, VisionState
 
 ALL_YOLO11_MODELS = ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo11s_ft", "yolo11x_ft")
 BASELINE_YOLO11_MODELS = ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x")
+IMAGE_SOURCE_DIRS: dict[str, str] = {
+    "clean": "data/pic_clean",
+    "ai_restore": "data/pic_clean_ai_restore",
+}
+
+
+def resolve_source_manifest(manifest: dict[str, Any], image_source: str = "clean") -> dict[str, Any]:
+    """Return a manifest view pointing each frame to the selected image source directory."""
+    if image_source not in IMAGE_SOURCE_DIRS:
+        raise ValueError(f"Unsupported image_source={image_source!r}; expected one of {list(IMAGE_SOURCE_DIRS)}")
+    if image_source == "clean":
+        return manifest
+    rel_dir = IMAGE_SOURCE_DIRS[image_source]
+    out_frames = []
+    for f in manifest["frames"]:
+        item = dict(f)
+        item["clean_file"] = f"{rel_dir}/{Path(f['clean_file']).name}"
+        out_frames.append(item)
+    copied = dict(manifest)
+    copied["frames"] = out_frames
+    return copied
+
+
+def vision_output_filename(model_name: str, image_source: str = "clean") -> str:
+    if image_source == "clean":
+        return f"c200_vision_{model_name}.json"
+    return f"c200_vision_{image_source}_{model_name}.json"
 
 PERSON_CLASS_ID = 0
 # Exclude COCO `suitcase` (28): repeatedly false-positives on right-column high-partition
@@ -313,7 +340,7 @@ class FixedCameraResidualContext:
             self.register_opening_detections(f0_detections, roi_seats)
 
         self._head_specs: dict[str, tuple[np.ndarray, np.ndarray, float, float]] = {}
-        self._far_head_specs: dict[str, tuple[np.ndarray, np.ndarray, float | None, float, float, bool]] = {}
+        self._far_head_specs: dict[str, tuple[np.ndarray, np.ndarray, float | None, float, float, bool, str]] = {}
         self._desk_specs: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
 
         for sid, spec in roi_seats.items():
@@ -331,7 +358,8 @@ class FixedCameraResidualContext:
                 h_bool, r_bool = hm > 0, rm > 0
                 if h_bool.any() and r_bool.any():
                     bg_ref_l = float(np.median(self._bg_night_gray[r_bool]))
-                    if spec.get("head_mode") == "far_dark_head":
+                    head_mode = str(spec.get("head_mode") or "")
+                    if head_mode in ("far_dark_head", "mid_far_fg_head"):
                         bg0_ref_l = (
                             float(np.median(self._bg0_gray[r_bool]))
                             if self._bg0_gray is not None
@@ -339,7 +367,9 @@ class FixedCameraResidualContext:
                         )
                         zg = str(spec.get("zone_group", ""))
                         is_right_far = zg.startswith("right_")
-                        if zg == "right_cluster_1_front":
+                        if head_mode == "mid_far_fg_head":
+                            thr = 0.54
+                        elif zg == "right_cluster_1_front":
                             thr = 0.15
                         elif is_right_far:
                             thr = 0.20
@@ -356,6 +386,7 @@ class FixedCameraResidualContext:
                             bg_ref_l,
                             thr,
                             is_right_far,
+                            head_mode,
                         )
                     else:
                         thr = 0.11 if int(spec.get("depth_rank", 0)) < 60 else 0.36
@@ -401,9 +432,19 @@ class FixedCameraResidualContext:
         cur_ref_l: float,
         bg_ref_l: float,
         is_right_far: bool,
+        head_mode: str = "far_dark_head",
     ) -> float:
         gain = min(1.25, max(0.75, cur_ref_l / max(1.0, bg_ref_l)))
         ref_px = bg_gray[clean_mask] * gain
+        if head_mode == "mid_far_fg_head":
+            lum_diff = np.abs(np.clip(ref_px, 0.0, 255.0) - cur_gray_px) > 42.0
+            if bg_lab is not None:
+                c_diff = np.hypot(
+                    cur_lab[:, :, 1][clean_mask] - bg_lab[:, :, 1][clean_mask],
+                    cur_lab[:, :, 2][clean_mask] - bg_lab[:, :, 2][clean_mask],
+                )
+                return float(np.mean(lum_diff | (c_diff > 18.0)))
+            return float(np.mean(lum_diff))
         dark_hit = ((ref_px - cur_gray_px) > 35.0) & (cur_gray_px < 95.0)
         if is_right_far and bg_lab is not None:
             c_diff = np.hypot(
@@ -483,8 +524,8 @@ class FixedCameraResidualContext:
                     -1,
                 )
 
-        # (B2) Far-field head-only dark-crown rescue (exact person-masked so closer readers don't bleed behind)
-        for sid, (h_bool, r_bool, bg0_ref_l, bgn_ref_l, thr, is_right_far) in self._far_head_specs.items():
+        # (B2) Far-field head-only rescue (exact person-masked so closer readers don't bleed behind)
+        for sid, (h_bool, r_bool, bg0_ref_l, bgn_ref_l, thr, is_right_far, head_mode) in self._far_head_specs.items():
             st = seat_states.get(sid)
             if not st or st["vision_state"] != VisionState.EMPTY.value:
                 continue
@@ -494,7 +535,7 @@ class FixedCameraResidualContext:
             cur_ref_l = float(np.median(gray[r_bool]))
             c_px = gray[clean_h]
             frac = self._far_head_score(
-                c_px, lab, clean_h, self._bg_night_gray, self._bg_night_lab, cur_ref_l, bgn_ref_l, is_right_far
+                c_px, lab, clean_h, self._bg_night_gray, self._bg_night_lab, cur_ref_l, bgn_ref_l, is_right_far, head_mode
             )
             if (
                 self._bg0_gray is not None
@@ -504,7 +545,7 @@ class FixedCameraResidualContext:
                 frac = min(
                     frac,
                     self._far_head_score(
-                        c_px, lab, clean_h, self._bg0_gray, self._bg0_lab, cur_ref_l, bg0_ref_l, is_right_far
+                        c_px, lab, clean_h, self._bg0_gray, self._bg0_lab, cur_ref_l, bg0_ref_l, is_right_far, head_mode
                     ),
                 )
             if frac >= thr:
@@ -513,7 +554,11 @@ class FixedCameraResidualContext:
                     "vision_state": VisionState.OCCUPIED.value,
                     "confidence": conf,
                     "person_count": 1,
-                    "item_labels": ["far_head_crown_residual"],
+                    "item_labels": [
+                        "mid_far_fg_head_residual"
+                        if head_mode == "mid_far_fg_head"
+                        else "far_head_crown_residual"
+                    ],
                 }
 
         for sid, (inner_bool, torso_bool) in self._desk_specs.items():
@@ -655,6 +700,7 @@ def run_model_baseline(
     use_tiles: bool = True,
     use_residual: bool = True,
     residual_ctx: FixedCameraResidualContext | None = None,
+    image_source: str = "clean",
 ) -> dict[str, Any]:
     from ultralytics import YOLO
 
@@ -739,18 +785,20 @@ def run_model_baseline(
         )
 
         if frame["frame_index"] in (41, 80, 102, 145) and model_name in ("yolo11s", "yolo11x", "yolo11s_ft", "yolo11x_ft"):
+            qa_suffix = "" if image_source == "clean" else f"_{image_source}"
             render_vision_qa(
                 img_path,
                 roi_seats,
                 seat_states,
                 dets,
-                title=f"{model_name} v7-{len(roi_seats)}seats | #{frame['frame_index']:03d} {frame['timestamp']}",
-                output_path=cleaned_dir / f"yolo_qa_v7_{frame['frame_index']:03d}_{model_name}.jpg",
+                title=f"{model_name} ({image_source}) v7-{len(roi_seats)}seats | #{frame['frame_index']:03d} {frame['timestamp']}",
+                output_path=cleaned_dir / f"yolo_qa_v7_{frame['frame_index']:03d}_{model_name}{qa_suffix}.jpg",
             )
 
     elapsed = time.perf_counter() - t0
     out_payload = {
         "model_name": model_name,
+        "image_source": image_source,
         "weights": weights_path.name,
         "imgsz": imgsz,
         "use_tiles": use_tiles,
@@ -763,7 +811,7 @@ def run_model_baseline(
         "avg_ms_per_frame": round((elapsed / max(1, len(frames_out))) * 1000, 1),
         "frames": frames_out,
     }
-    (cleaned_dir / f"c200_vision_{model_name}.json").write_text(
+    (cleaned_dir / vision_output_filename(model_name, image_source)).write_text(
         json.dumps(out_payload, ensure_ascii=False),
         encoding="utf-8",
     )
@@ -793,9 +841,10 @@ def remap_existing_model(
     cleaned_dir: Path,
     residual_ctx: FixedCameraResidualContext,
     use_residual: bool = True,
+    image_source: str = "clean",
 ) -> dict[str, Any]:
     """Re-map saved raw YOLO detections onto updated ROI + Stage-2 fixed-camera residuals."""
-    vis_path = cleaned_dir / f"c200_vision_{model_name}.json"
+    vis_path = cleaned_dir / vision_output_filename(model_name, image_source)
     vis = json.loads(vis_path.read_text(encoding="utf-8"))
     roi_seats = roi_cfg["seats"]
     state_counter: Counter[int] = Counter()
@@ -834,15 +883,17 @@ def remap_existing_model(
                     free_non_person += 1
 
         if frame["frame_index"] in (41, 80, 102, 145) and model_name in ("yolo11s", "yolo11x", "yolo11s_ft", "yolo11x_ft"):
+            qa_suffix = "" if image_source == "clean" else f"_{image_source}"
             render_vision_qa(
                 img_path,
                 roi_seats,
                 seat_states,
                 dets,
-                title=f"{model_name} v7-{len(roi_seats)}seats | #{frame['frame_index']:03d} {frame['timestamp']}",
-                output_path=cleaned_dir / f"yolo_qa_v7_{frame['frame_index']:03d}_{model_name}.jpg",
+                title=f"{model_name} ({image_source}) v7-{len(roi_seats)}seats | #{frame['frame_index']:03d} {frame['timestamp']}",
+                output_path=cleaned_dir / f"yolo_qa_v7_{frame['frame_index']:03d}_{model_name}{qa_suffix}.jpg",
             )
 
+    vis["image_source"] = image_source
     vis["roi_version"] = roi_cfg.get("roi_version", "v7")
     vis["monitored_seats"] = len(roi_seats)
     vis["stage2_residual_fusion"] = use_residual
@@ -866,23 +917,38 @@ def main() -> None:
     parser.add_argument("--no-residual", action="store_true", help="Disable Stage-2 fixed-camera residual fusion.")
     parser.add_argument("--remap-only", action="store_true", help="Remap saved raw detections onto current ROI + Stage-2 residuals.")
     parser.add_argument("--device", type=str, default=None, help="Inference device override (e.g. 0, mps, cpu).")
+    parser.add_argument(
+        "--image-source",
+        choices=list(IMAGE_SOURCE_DIRS.keys()),
+        default="clean",
+        help="Input frame version: clean (pic_clean) or ai_restore (pic_clean_ai_restore).",
+    )
     args = parser.parse_args()
 
     cleaned_dir = root / "data/cleaned"
     weights_dir = root / "test_yolo/weights"
+    image_source = args.image_source
 
     if args.models is None:
         if args.remap_only:
-            args.models = [m for m in ALL_YOLO11_MODELS if (cleaned_dir / f"c200_vision_{m}.json").exists()]
+            args.models = [
+                m for m in ALL_YOLO11_MODELS if (cleaned_dir / vision_output_filename(m, image_source)).exists()
+            ]
         else:
             args.models = [m for m in ALL_YOLO11_MODELS if (weights_dir / f"{m}.pt").exists()] or list(BASELINE_YOLO11_MODELS)
 
-    manifest = json.loads((cleaned_dir / "c200_frames_manifest.json").read_text(encoding="utf-8"))
+    raw_manifest = json.loads((cleaned_dir / "c200_frames_manifest.json").read_text(encoding="utf-8"))
+    manifest = resolve_source_manifest(raw_manifest, image_source)
     roi_cfg = json.loads((cleaned_dir / "c200_roi_config.json").read_text(encoding="utf-8"))
     booking_adapter = C200ReplayBookingAdapter.from_cleaned_dir(cleaned_dir)
     residual_ctx = FixedCameraResidualContext(manifest, roi_cfg["seats"], root)
 
-    report_path = cleaned_dir / "c200_yolo_baseline_report.json"
+    report_name = (
+        "c200_yolo_baseline_report.json"
+        if image_source == "clean"
+        else f"c200_yolo_baseline_report_{image_source}.json"
+    )
+    report_path = cleaned_dir / report_name
     report: dict[str, Any] = {}
     if report_path.exists():
         try:
@@ -901,9 +967,10 @@ def main() -> None:
                 cleaned_dir=cleaned_dir,
                 residual_ctx=residual_ctx,
                 use_residual=not args.no_residual,
+                image_source=image_source,
             )
             report[model_name] = summary
-            print(f"Remapped {model_name}: {json.dumps(summary, ensure_ascii=False)}")
+            print(f"Remapped {model_name} ({image_source}): {json.dumps(summary, ensure_ascii=False)}")
     else:
         import torch
 
@@ -927,9 +994,10 @@ def main() -> None:
                 use_tiles=not args.no_tiles,
                 use_residual=not args.no_residual,
                 residual_ctx=residual_ctx,
+                image_source=image_source,
             )
             report[model_name] = summary
-            print(f"Finished {model_name}: {json.dumps(summary, ensure_ascii=False)}")
+            print(f"Finished {model_name} ({image_source}): {json.dumps(summary, ensure_ascii=False)}")
 
     report_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2),
