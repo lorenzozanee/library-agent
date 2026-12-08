@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import threading
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -16,7 +17,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @unittest.skipUnless(
-    (REPO_ROOT / "data/cleaned/c200_vision_yolo11s.json").exists(),
+    (REPO_ROOT / "data/cleaned/c200_vision_yolo11s.json").exists()
+    and (REPO_ROOT / "data/cleaned/c200_weather_hourly.json").exists(),
     "Real C200 cleaned files not present",
 )
 class TestToolsAndAgent(unittest.TestCase):
@@ -145,6 +147,72 @@ class TestToolsAndAgent(unittest.TestCase):
         t1.join()
         t2.join()
         self.assertEqual(errors, [])
+
+    def test_real_20261029_hourly_weather_and_sunlight_inference(self) -> None:
+        self.assertEqual(len(self.weather.hourly_records), 24)
+
+        # 08:00: low direct radiation (0 W/m²) -> gentle morning light, no glare
+        w08 = self.weather.query(window_orientation="东", target_time="08:15")
+        self.assertEqual(w08["target_hour"], 8)
+        self.assertAlmostEqual(w08["temperature_c"], 18.1, places=1)
+        self.assertFalse(w08["has_direct_glare"])
+
+        # 10:00: strong direct radiation (404 W/m²) -> east morning glare True
+        w10 = self.weather.query(window_orientation="东", target_time="10:00")
+        self.assertEqual(w10["target_hour"], 10)
+        self.assertGreaterEqual(w10["direct_radiation_wm2"], 300.0)
+        self.assertTrue(w10["has_direct_glare"])
+        self.assertFalse(w10["has_west_sun"])
+
+        # 14:00: overcast (100% cloud cover, 0 W/m² direct) -> no glare even on west window
+        w14_east = self.weather.query(window_orientation="东", target_time="14:30")
+        self.assertEqual(w14_east["cloud_cover_pct"], 100)
+        self.assertFalse(w14_east["has_direct_glare"])
+        self.assertIn("漫射", w14_east["sunlight_note"])
+
+        w14_west = self.weather.query(window_orientation="西", target_time="14:30")
+        self.assertFalse(w14_west["has_west_sun"])
+        self.assertFalse(w14_west["has_direct_glare"])
+
+        # 13:00: direct radiation 273 W/m² -> west window DOES have west sun glare
+        w13_west = self.weather.query(window_orientation="西", target_time="13:15")
+        self.assertTrue(w13_west["has_west_sun"])
+        self.assertTrue(w13_west["has_direct_glare"])
+
+        # 22:00: after sunset (17:08) with real drizzle (0.2 mm) -> indoor lighting + umbrella hint
+        w22 = self.weather.query(window_orientation="东", target_time="22:05")
+        self.assertEqual(w22["condition"], "毛毛雨")
+        self.assertGreater(w22["precipitation_mm"], 0.0)
+        self.assertFalse(w22["has_direct_glare"])
+        self.assertIn("日落后", w22["glare_risk"])
+        self.assertIn("备伞", w22["sunlight_note"])
+
+        # Pre-sunrise (05:00) vs pre-sunset (17:00) exact minute boundary checks
+        w05 = self.weather.query(window_orientation="朝东", target_time="05:00")
+        self.assertEqual(w05["window_orientation"], "东")
+        self.assertIn("日出前", w05["glare_risk"])
+        self.assertIn("日出前", w05["sunlight_note"])
+
+        w1700 = self.weather.query(window_orientation="东向", target_time="17:00")
+        self.assertNotIn("日落后", w1700["glare_risk"])
+        w1710 = self.weather.query(window_orientation="东", target_time="17:10")
+        self.assertIn("日落后", w1710["glare_risk"])
+
+        # Parsing safety: int (incl. 0), ISO timestamps, fallback_now, and invalid inputs
+        fb = datetime(2026, 10, 29, 9, 30, 0)
+        self.assertEqual(self.weather.query(target_time=0, fallback_now=fb)["target_hour"], 0)
+        self.assertEqual(self.weather.query(target_time=10, fallback_now=fb)["target_hour"], 10)
+        self.assertEqual(self.weather.query(target_time="9", fallback_now=fb)["target_hour"], 9)
+        self.assertEqual(
+            self.weather.query(target_time="2026-10-29T10:30:00", fallback_now=fb)["target_hour"], 10
+        )
+        self.assertEqual(
+            self.weather.query(target_time="2026-10-29 14:15", fallback_now=fb)["target_hour"], 14
+        )
+        self.assertEqual(self.weather.query(target_time=None, fallback_now=fb)["target_hour"], 9)
+        self.assertEqual(self.weather.query(target_time="114:00", fallback_now=fb)["target_hour"], 9)
+        self.assertEqual(self.weather.query(target_time="25:00", fallback_now=fb)["target_hour"], 9)
+        self.assertEqual(self.weather.query(target_time="invalid", fallback_now=fb)["target_hour"], 9)
 
 
 if __name__ == "__main__":

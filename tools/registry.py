@@ -341,6 +341,9 @@ class ToolRegistry:
             "sunlight": {
                 "condition": sunlight["condition"],
                 "temperature_c": sunlight["temperature_c"],
+                "cloud_cover_pct": sunlight["cloud_cover_pct"],
+                "direct_radiation_wm2": sunlight["direct_radiation_wm2"],
+                "precipitation_mm": sunlight["precipitation_mm"],
                 "glare_risk": sunlight["glare_risk"],
                 "has_west_sun": sunlight["has_west_sun"],
                 "has_direct_glare": sunlight["has_direct_glare"],
