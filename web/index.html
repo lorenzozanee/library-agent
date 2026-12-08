@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>交大主馆 C200 东区 · 自习座位智能感知与协同调度智能体</title>
-  <link rel="stylesheet" href="/styles.css?v=4" />
+  <link rel="stylesheet" href="/styles.css?v=5" />
 </head>
 <body>
   <!-- Top Global Causal Replay Header -->
@@ -25,12 +25,12 @@
           <span class="frame-tag mono" id="frameTag">#001/175</span>
         </div>
 
-        <div class="segmented" id="modelSwitch" role="group" aria-label="视觉模型选择">
-          <button class="seg-btn" data-model="yolo11n">11n</button>
-          <button class="seg-btn" data-model="yolo11s">11s</button>
-          <button class="seg-btn" data-model="yolo11m">11m</button>
-          <button class="seg-btn" data-model="yolo11l">11l</button>
-          <button class="seg-btn active" data-model="yolo11x">11x</button>
+        <div class="segmented" id="modelSwitch" role="group" aria-label="视觉模型档位选择">
+          <button class="seg-btn" data-model="yolo11n">n</button>
+          <button class="seg-btn" data-model="yolo11s">s</button>
+          <button class="seg-btn" data-model="yolo11m">m</button>
+          <button class="seg-btn" data-model="yolo11l">l</button>
+          <button class="seg-btn active" data-model="yolo11x">x</button>
         </div>
 
         <nav class="desktop-view-switch" id="desktopViewSwitch">
@@ -94,7 +94,7 @@
     <div class="kpi-card">
       <span class="kpi-label">信息中心只读提醒</span>
       <strong class="kpi-val mono" id="kpiReminders">0</strong>
-      <span class="kpi-sub" id="kpiModelSpeed">单次幂等 · YOLO11x</span>
+      <span class="kpi-sub" id="kpiModelSpeed">单次幂等 · 模型 X</span>
     </div>
   </section>
 
@@ -109,11 +109,15 @@
           <div class="panel-head">
             <div>
               <h2>C201 东南角实景感知画面</h2>
-              <span class="panel-meta">无损去 OSD · 实时叠加 ROI 与检测框</span>
+              <span class="panel-meta" id="cameraMetaText">原始去水印 · 实时叠加 ROI 与检测框</span>
             </div>
             <div class="toggle-group">
+              <div class="segmented segmented-sm" id="imageSourceSwitch" role="group" aria-label="识别画面版本选择">
+                <button type="button" class="seg-btn active" data-source="clean">原始去水印</button>
+                <button type="button" class="seg-btn" data-source="ai_restore">AI 修复版</button>
+              </div>
               <label class="chip-toggle"><input type="checkbox" id="chkRoi" checked /> ROI 区域</label>
-              <label class="chip-toggle"><input type="checkbox" id="chkBbox" checked /> YOLO 检测框</label>
+              <label class="chip-toggle"><input type="checkbox" id="chkBbox" checked /> 目标检测框</label>
             </div>
           </div>
           <div class="camera-stage" id="cameraStage">
@@ -253,7 +257,7 @@
           <div class="panel-head">
             <div>
               <h2>读者自然语言智能找座（覆盖 C200 东区 108 座）</h2>
-              <span class="panel-meta">deepseek-chat · 只读工具白名单隔离 · 一期仅推荐不代预约</span>
+              <span class="panel-meta">智能体语义规划 · 只读工具白名单隔离 · 一期仅推荐不代预约</span>
             </div>
             <span class="whitelist-badge">🔒 只读安全模式</span>
           </div>
@@ -466,6 +470,6 @@
   <!-- Transient Toast Feedback -->
   <div class="toast-banner hidden" id="toastBanner" role="status" aria-live="polite"></div>
 
-  <script src="/app.js?v=4"></script>
+  <script src="/app.js?v=5"></script>
 </body>
 </html>

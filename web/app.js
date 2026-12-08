@@ -202,23 +202,59 @@
 
   const MODEL_ORDER = ["yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo11s_ft", "yolo11x_ft"];
   const MODEL_SHORT = {
-    yolo11n: "11n",
-    yolo11s: "11s",
-    yolo11m: "11m",
-    yolo11l: "11l",
-    yolo11x: "11x",
-    yolo11s_ft: "11s-FT",
-    yolo11x_ft: "11x-FT",
+    yolo11n: "n",
+    yolo11s: "s",
+    yolo11m: "m",
+    yolo11l: "l",
+    yolo11x: "x",
+    yolo11s_ft: "s-FT",
+    yolo11x_ft: "x-FT",
   };
   const MODEL_DISPLAY = {
-    yolo11n: "YOLO11N",
-    yolo11s: "YOLO11S",
-    yolo11m: "YOLO11M",
-    yolo11l: "YOLO11L",
-    yolo11x: "YOLO11X",
-    yolo11s_ft: "YOLO11S-FT",
-    yolo11x_ft: "YOLO11X-FT",
+    yolo11n: "模型 N",
+    yolo11s: "模型 S",
+    yolo11m: "模型 M",
+    yolo11l: "模型 L",
+    yolo11x: "模型 X",
+    yolo11s_ft: "模型 S-FT",
+    yolo11x_ft: "模型 X-FT",
   };
+
+  const IMAGE_SOURCE_ORDER = ["clean", "ai_restore"];
+  const IMAGE_SOURCE_LABEL = {
+    clean: "原始去水印",
+    ai_restore: "AI 修复版",
+  };
+  const EVIDENCE_REF_RE = /^\/api\/evidence\/\d+\/[A-Za-z0-9_-]+\.jpg(?:\?source=(clean|ai_restore))?$/;
+
+  function renderImageSourceSwitch(availableSources, activeSource, labels) {
+    const sw = $("imageSourceSwitch");
+    if (!sw) return;
+    const avail = Array.isArray(availableSources) && availableSources.length ? availableSources : ["clean"];
+    const ordered = IMAGE_SOURCE_ORDER.filter((s) => avail.includes(s));
+    if (ordered.length <= 1) {
+      sw.classList.add("hidden");
+      return;
+    }
+    sw.classList.remove("hidden");
+    const key = ordered.join(",");
+    if (sw.dataset.renderedSources !== key) {
+      sw.dataset.renderedSources = key;
+      sw.innerHTML = ordered
+        .map((s) => {
+          const text = (labels && labels[s]) || IMAGE_SOURCE_LABEL[s] || s;
+          const isAi = s === "ai_restore";
+          return `<button type="button" class="seg-btn${isAi ? " is-ai" : ""}" data-source="${escapeHtml(s)}">${escapeHtml(text)}</button>`;
+        })
+        .join("");
+      sw.querySelectorAll(".seg-btn").forEach((btn) => {
+        btn.addEventListener("click", () => switchImageSource(btn.dataset.source));
+      });
+    }
+    sw.querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.source === activeSource);
+    });
+  }
 
   function renderModelSwitch(availableModels, activeModel) {
     const sw = $("modelSwitch");
@@ -287,7 +323,7 @@
     $("kpiGrace").textContent = `宽限观察中 ${sum.in_grace_tickets} · 绝不自动扣分`;
     $("kpiReminders").textContent = String(sum.total_reminders_sent);
     const activeLabel = MODEL_DISPLAY[snap.active_model] || snap.active_model.toUpperCase();
-    $("kpiModelSpeed").textContent = `单次幂等 · ${activeLabel} (${snap.model_avg_ms || "--"}ms/帧)`;
+    $("kpiModelSpeed").textContent = `单次幂等 · ${activeLabel} · ${activeSourceLabel} (${snap.model_avg_ms || "--"}ms/帧)`;
 
     $("ticketCountBadge").textContent = String(sum.pending_verify_tickets);
     $("inboxCountBadge").textContent = String(sum.total_reminders_sent);
@@ -1274,7 +1310,7 @@
     const pageRoute = window.location.pathname || "/";
     const viewport = `${window.innerWidth}x${window.innerHeight}`;
     const snap = state.snap;
-    const model = snap?.active_model || "-";
+    const model = snap?.active_model ? (MODEL_DISPLAY[snap.active_model] || "视觉模型") : "-";
     const frameTag = snap ? `#${String(snap.frame_index).padStart(3, "0")} (${fmtTime(snap.timestamp)})` : "-";
     return { pageRoute, activeView, viewport, model, frameTag };
   }
