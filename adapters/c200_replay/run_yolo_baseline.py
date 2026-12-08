@@ -284,6 +284,7 @@ class FixedCameraResidualContext:
     ) -> None:
         frames = manifest["frames"]
         self._bg0_lab: np.ndarray | None = None
+        self._bg0_gray: np.ndarray | None = None
         self._bg_night_lab: np.ndarray | None = None
         self._bg_night_gray: np.ndarray | None = None
         self._img_h = 720
@@ -295,6 +296,7 @@ class FixedCameraResidualContext:
             if img0 is not None:
                 self._img_h, self._img_w = img0.shape[:2]
                 self._bg0_lab = cv2.cvtColor(img0, cv2.COLOR_BGR2LAB).astype(np.float32)
+                self._bg0_gray = cv2.cvtColor(img0, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
             cfn = Path(frames[-1]["clean_file"])
             imgn = cv2.imread(str(cfn if cfn.is_absolute() else (repo_root / cfn)))
@@ -302,16 +304,20 @@ class FixedCameraResidualContext:
                 self._img_h, self._img_w = imgn.shape[:2]
                 self._bg_night_lab = cv2.cvtColor(imgn, cv2.COLOR_BGR2LAB).astype(np.float32)
                 self._bg_night_gray = cv2.cvtColor(imgn, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                if self._bg0_gray is not None and self._bg0_gray.shape[:2] != (self._img_h, self._img_w):
+                    self._bg0_lab = None
+                    self._bg0_gray = None
 
         self._f0_dirty_seats: set[str] = set()
         if f0_detections is not None:
             self.register_opening_detections(f0_detections, roi_seats)
 
         self._head_specs: dict[str, tuple[np.ndarray, np.ndarray, float, float]] = {}
+        self._far_head_specs: dict[str, tuple[np.ndarray, np.ndarray, float | None, float, float, bool]] = {}
         self._desk_specs: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
 
         for sid, spec in roi_seats.items():
-            # 1) Pillar-backed high-partition head-crown masks
+            # 1) Pillar-backed high-partition & far-field head-crown masks
             if (
                 spec.get("person_only")
                 and spec.get("head_poly")
@@ -325,8 +331,37 @@ class FixedCameraResidualContext:
                 h_bool, r_bool = hm > 0, rm > 0
                 if h_bool.any() and r_bool.any():
                     bg_ref_l = float(np.median(self._bg_night_gray[r_bool]))
-                    thr = 0.11 if int(spec.get("depth_rank", 0)) < 60 else 0.36
-                    self._head_specs[sid] = (h_bool, r_bool, bg_ref_l, thr)
+                    if spec.get("head_mode") == "far_dark_head":
+                        bg0_ref_l = (
+                            float(np.median(self._bg0_gray[r_bool]))
+                            if self._bg0_gray is not None
+                            else None
+                        )
+                        zg = str(spec.get("zone_group", ""))
+                        is_right_far = zg.startswith("right_")
+                        if zg == "right_cluster_1_front":
+                            thr = 0.15
+                        elif zg == "right_cluster_2_back":
+                            thr = 0.14
+                        elif is_right_far:
+                            thr = 0.20
+                        elif int(spec.get("depth_rank", 0)) <= 8:
+                            thr = 0.15
+                        elif zg == "left_table_3_north":
+                            thr = 0.23
+                        else:
+                            thr = 0.24
+                        self._far_head_specs[sid] = (
+                            h_bool,
+                            r_bool,
+                            bg0_ref_l,
+                            bg_ref_l,
+                            thr,
+                            is_right_far,
+                        )
+                    else:
+                        thr = 0.11 if int(spec.get("depth_rank", 0)) < 60 else 0.36
+                        self._head_specs[sid] = (h_bool, r_bool, bg_ref_l, thr)
 
             # 2) Exposed lower-anchor inner desktop + chair/torso masks (FULL, depth_rank >= 50)
             if (
@@ -357,6 +392,32 @@ class FixedCameraResidualContext:
         self._f0_dirty_seats = {
             sid for sid, st in f0_states.items() if st["vision_state"] != VisionState.EMPTY.value
         }
+
+    @staticmethod
+    def _far_head_score(
+        cur_gray_px: np.ndarray,
+        cur_lab: np.ndarray,
+        clean_mask: np.ndarray,
+        bg_gray: np.ndarray,
+        bg_lab: np.ndarray | None,
+        cur_ref_l: float,
+        bg_ref_l: float,
+        is_right_far: bool,
+    ) -> float:
+        gain = min(1.25, max(0.75, cur_ref_l / max(1.0, bg_ref_l)))
+        ref_px = bg_gray[clean_mask] * gain
+        dark_hit = ((ref_px - cur_gray_px) > 35.0) & (cur_gray_px < 95.0)
+        if is_right_far and bg_lab is not None:
+            c_diff = np.hypot(
+                cur_lab[:, :, 1][clean_mask] - bg_lab[:, :, 1][clean_mask],
+                cur_lab[:, :, 2][clean_mask] - bg_lab[:, :, 2][clean_mask],
+            )
+            fg = dark_hit | (c_diff > 24.0)
+            bright = ref_px >= 80.0
+            if int(bright.sum()) >= 20:
+                return max(float(np.mean(fg)), float(np.mean(dark_hit[bright])))
+            return float(np.mean(fg))
+        return float(np.mean(dark_hit))
 
     @staticmethod
     def _lab_fg_ratio(cur_lab: np.ndarray, bg_lab: np.ndarray, mask: np.ndarray) -> float:
@@ -403,7 +464,9 @@ class FixedCameraResidualContext:
                 }
 
         # (B) Person-masked exposed-desk residual fusion (empty-desk FP veto + non-COCO item rescue)
+        #     and (B2) far-field dark-head-crown presence rescue (0 -> 1) on blurry distant seats
         pmask = np.zeros((self._img_h, self._img_w), dtype=np.uint8)
+        far_pmask = np.zeros((self._img_h, self._img_w), dtype=np.uint8)
         for d in detections:
             if d["category"] == "person" and d["conf"] >= 0.10:
                 x1, y1, x2, y2 = [int(round(v)) for v in d["bbox"]]
@@ -414,6 +477,46 @@ class FixedCameraResidualContext:
                     255,
                     -1,
                 )
+                cv2.rectangle(
+                    far_pmask,
+                    (max(0, x1), max(0, y1)),
+                    (min(self._img_w - 1, x2), min(self._img_h - 1, y2)),
+                    255,
+                    -1,
+                )
+
+        # (B2) Far-field head-only dark-crown rescue (exact person-masked so closer readers don't bleed behind)
+        for sid, (h_bool, r_bool, bg0_ref_l, bgn_ref_l, thr, is_right_far) in self._far_head_specs.items():
+            st = seat_states.get(sid)
+            if not st or st["vision_state"] != VisionState.EMPTY.value:
+                continue
+            clean_h = h_bool & (far_pmask == 0)
+            if int(clean_h.sum()) < 12:
+                continue
+            cur_ref_l = float(np.median(gray[r_bool]))
+            c_px = gray[clean_h]
+            frac = self._far_head_score(
+                c_px, lab, clean_h, self._bg_night_gray, self._bg_night_lab, cur_ref_l, bgn_ref_l, is_right_far
+            )
+            if (
+                self._bg0_gray is not None
+                and bg0_ref_l is not None
+                and sid not in self._f0_dirty_seats
+            ):
+                frac = min(
+                    frac,
+                    self._far_head_score(
+                        c_px, lab, clean_h, self._bg0_gray, self._bg0_lab, cur_ref_l, bg0_ref_l, is_right_far
+                    ),
+                )
+            if frac >= thr:
+                conf = round(min(0.84, 0.52 + (frac - thr) * 1.1), 4)
+                seat_states[sid] = {
+                    "vision_state": VisionState.OCCUPIED.value,
+                    "confidence": conf,
+                    "person_count": 1,
+                    "item_labels": ["far_head_crown_residual"],
+                }
 
         for sid, (inner_bool, torso_bool) in self._desk_specs.items():
             st = seat_states.get(sid)
@@ -643,8 +746,8 @@ def run_model_baseline(
                 roi_seats,
                 seat_states,
                 dets,
-                title=f"{model_name} v6-105seats | #{frame['frame_index']:03d} {frame['timestamp']}",
-                output_path=cleaned_dir / f"yolo_qa_v6_{frame['frame_index']:03d}_{model_name}.jpg",
+                title=f"{model_name} v7-104seats | #{frame['frame_index']:03d} {frame['timestamp']}",
+                output_path=cleaned_dir / f"yolo_qa_v7_{frame['frame_index']:03d}_{model_name}.jpg",
             )
 
     elapsed = time.perf_counter() - t0
@@ -654,7 +757,8 @@ def run_model_baseline(
         "imgsz": imgsz,
         "use_tiles": use_tiles,
         "device": device,
-        "roi_version": roi_cfg.get("roi_version", "v2"),
+        "roi_version": roi_cfg.get("roi_version", "v7"),
+        "stage2_residual_fusion": use_residual,
         "total_frames": len(frames_out),
         "monitored_seats": len(roi_seats),
         "elapsed_sec": round(elapsed, 2),
@@ -737,11 +841,11 @@ def remap_existing_model(
                 roi_seats,
                 seat_states,
                 dets,
-                title=f"{model_name} v6-105seats | #{frame['frame_index']:03d} {frame['timestamp']}",
-                output_path=cleaned_dir / f"yolo_qa_v6_{frame['frame_index']:03d}_{model_name}.jpg",
+                title=f"{model_name} v7-104seats | #{frame['frame_index']:03d} {frame['timestamp']}",
+                output_path=cleaned_dir / f"yolo_qa_v7_{frame['frame_index']:03d}_{model_name}.jpg",
             )
 
-    vis["roi_version"] = roi_cfg.get("roi_version", "v6")
+    vis["roi_version"] = roi_cfg.get("roi_version", "v7")
     vis["monitored_seats"] = len(roi_seats)
     vis["stage2_residual_fusion"] = use_residual
     vis_path.write_text(json.dumps(vis, ensure_ascii=False), encoding="utf-8")
