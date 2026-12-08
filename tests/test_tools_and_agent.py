@@ -293,7 +293,10 @@ class TestToolsAndAgent(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             api_app._engine._feedback_store = FalsePositiveFeedbackStore(Path(td))
             try:
-                # Portal routes /staff and /reader
+                # Root path redirects to /staff; /staff and /reader serve HTML
+                r_root = client.get("/", follow_redirects=False)
+                self.assertEqual(r_root.status_code, 302)
+                self.assertEqual(r_root.headers.get("location"), "/staff")
                 for route in ("/staff", "/reader"):
                     r = client.get(route)
                     self.assertEqual(r.status_code, 200)
