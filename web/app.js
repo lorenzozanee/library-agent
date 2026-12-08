@@ -22,10 +22,20 @@
     updatingRules: false,
     thresholdDirty: false,
     submittingReview: false,
+    submittingFeedback: false,
     fpRejectCtx: null, // { ticket, triggerBtns }
+    fpAttachments: [], // [{ filename, data_url }]
+    fbCategory: "BUG",
+    fbAttachments: [], // [{ filename, data_url }]
     bookingMapCtx: null, // { targetSeatId, selectedSeatId, suggestedSlot, availableWindow, rec }
     toastTimer: null,
   };
+
+  const MAX_IMAGE_ATTACHMENTS = 4;
+  const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+  const MAX_RAW_UPLOAD_BYTES = 25 * 1024 * 1024;
+  const ALLOWED_IMAGE_MIME = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+  const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(jpeg|png|webp|gif);base64,/i;
 
   const $ = (id) => document.getElementById(id);
 
@@ -852,16 +862,23 @@
     list.scrollTop = prevScrollTop;
   }
 
-  function submitTicketReview(tid, ep, dec, note, siblingBtns = []) {
+  function submitTicketReview(tid, ep, dec, note, siblingBtns = [], attachments = []) {
     siblingBtns.forEach((b) => (b.disabled = true));
     state.submittingReview = true;
     const seq = ++state.reqSeq;
     return enqueueReplayMutation(async () => {
       try {
         const prevMsgCount = state.snap?.messages?.length || 0;
+        const bodyPayload = { decision: dec, note, episode_id: ep };
+        if (dec === "FALSE_POSITIVE" && Array.isArray(attachments) && attachments.length > 0) {
+          bodyPayload.attachments = attachments.map((a) => ({
+            filename: a.filename || "attachment.png",
+            data_url: a.data_url,
+          }));
+        }
         const resp = await apiJson(`/api/tickets/${encodeURIComponent(tid)}/review`, {
           method: "POST",
-          body: JSON.stringify({ decision: dec, note, episode_id: ep }),
+          body: JSON.stringify(bodyPayload),
         });
         if (seq === state.reqSeq) {
           state.snap = resp.snapshot;
@@ -891,8 +908,283 @@
     });
   }
 
-  function closeFpRejectModal() {
+  // ==================== Image Attachment Helpers (Feedback & FP Reject) ====================
+  function estimateDataUrlBytes(dataUrl) {
+    const idx = dataUrl.indexOf(",");
+    if (idx < 0) return dataUrl.length;
+    const b64 = dataUrl.slice(idx + 1).replace(/\s+/g, "");
+    const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+    return Math.max(0, Math.floor((b64.length * 3) / 4) - pad);
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("读取图片文件失败"));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function compressImageDataUrl(dataUrl, maxDim = 1920, quality = 0.86) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) {
+          resolve(dataUrl);
+          return;
+        }
+        const scale = Math.min(1, maxDim / Math.max(w, h));
+        const tw = Math.max(1, Math.round(w * scale));
+        const th = Math.max(1, Math.round(h * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          canvas.width = 0;
+          canvas.height = 0;
+          resolve(dataUrl);
+          return;
+        }
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, tw, th);
+        ctx.drawImage(img, 0, 0, tw, th);
+        try {
+          resolve(canvas.toDataURL("image/jpeg", quality));
+        } catch {
+          resolve(dataUrl);
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    });
+  }
+
+  async function normalizeImageFile(file) {
+    const mime = (file?.type || "").toLowerCase();
+    if (!ALLOWED_IMAGE_MIME.has(mime)) {
+      throw new Error("仅支持 JPEG / PNG / WebP / GIF 格式图片");
+    }
+    if (!file || typeof file.size !== "number" || file.size <= 0) {
+      throw new Error("图片文件为空，请选择有效图片");
+    }
+    if (mime === "image/gif" && file.size > MAX_IMAGE_BYTES) {
+      throw new Error("GIF 动图不能超过 5MB，请压缩后再试");
+    }
+    if (file.size > MAX_RAW_UPLOAD_BYTES) {
+      throw new Error("原始图片超过 25MB，请先裁剪或压缩后再上传");
+    }
+    let dataUrl = await readFileAsDataUrl(file);
+    if (!SAFE_IMAGE_DATA_URL_RE.test(dataUrl)) {
+      throw new Error("图片格式校验失败，仅支持 JPEG / PNG / WebP / GIF");
+    }
+    let fname = (file.name || "").trim() || `screenshot_${Date.now()}.${mime.split("/")[1] || "png"}`;
+
+    // Auto-downscale large non-GIF phone photos for fast, reliable upload
+    if (mime !== "image/gif" && file.size > 1.8 * 1024 * 1024) {
+      const compressed = await compressImageDataUrl(dataUrl, 1920, 0.85);
+      if (SAFE_IMAGE_DATA_URL_RE.test(compressed) && estimateDataUrlBytes(compressed) < estimateDataUrlBytes(dataUrl)) {
+        dataUrl = compressed;
+        fname = fname.replace(/\.[^.]+$/, "") + ".jpg";
+      }
+    }
+    if (estimateDataUrlBytes(dataUrl) > MAX_IMAGE_BYTES) {
+      throw new Error("单张图片不能超过 5MB，请裁剪或压缩后再试");
+    }
+    return { filename: fname.slice(0, 120), data_url: dataUrl };
+  }
+
+  function createAttachmentUploader({ listKey, dropzoneId, inputId, previewId, countId, errorId, isBusy }) {
+    let sessionGen = 0;
+    let processingCount = 0;
+
+    const showErr = (msg) => {
+      const el = $(errorId);
+      if (!el) return;
+      if (!msg) {
+        el.textContent = "";
+        el.classList.add("hidden");
+      } else {
+        el.textContent = msg;
+        el.classList.remove("hidden");
+      }
+    };
+
+    const render = () => {
+      const items = state[listKey] || [];
+      const countEl = $(countId);
+      if (countEl) {
+        countEl.textContent =
+          processingCount > 0
+            ? `处理中... (${items.length} / ${MAX_IMAGE_ATTACHMENTS})`
+            : `${items.length} / ${MAX_IMAGE_ATTACHMENTS}`;
+      }
+      const grid = $(previewId);
+      if (!grid) return;
+      grid.innerHTML = "";
+      if (!items.length) {
+        grid.classList.add("hidden");
+        return;
+      }
+      grid.classList.remove("hidden");
+      items.forEach((item, idx) => {
+        const card = document.createElement("div");
+        card.className = "img-preview-item";
+
+        const img = document.createElement("img");
+        img.src = item.data_url;
+        img.alt = item.filename || `附带图片 ${idx + 1}`;
+        card.appendChild(img);
+
+        const nameBar = document.createElement("div");
+        nameBar.className = "img-preview-name";
+        nameBar.textContent = item.filename || `图片 ${idx + 1}`;
+        nameBar.title = item.filename || "";
+        card.appendChild(nameBar);
+
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "img-preview-remove";
+        rmBtn.setAttribute("aria-label", `移除图片 ${idx + 1}`);
+        rmBtn.textContent = "✕";
+        rmBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (isBusy && isBusy()) return;
+          state[listKey].splice(idx, 1);
+          showErr("");
+          render();
+        });
+        card.appendChild(rmBtn);
+        grid.appendChild(card);
+      });
+    };
+
+    const addFiles = async (fileList) => {
+      if (isBusy && isBusy()) return;
+      const files = Array.from(fileList || []);
+      if (!files.length) return;
+      const gen = sessionGen;
+      processingCount += 1;
+      showErr("");
+      render();
+      const errors = [];
+      try {
+        for (const f of files) {
+          if (gen !== sessionGen) return;
+          if (state[listKey].length >= MAX_IMAGE_ATTACHMENTS) {
+            errors.push(`单次最多附带 ${MAX_IMAGE_ATTACHMENTS} 张图片`);
+            break;
+          }
+          try {
+            const normalized = await normalizeImageFile(f);
+            if (gen !== sessionGen) return;
+            if (state[listKey].length >= MAX_IMAGE_ATTACHMENTS) {
+              errors.push(`单次最多附带 ${MAX_IMAGE_ATTACHMENTS} 张图片`);
+              break;
+            }
+            state[listKey].push(normalized);
+          } catch (err) {
+            if (gen !== sessionGen) return;
+            errors.push(err.message || "图片处理失败");
+          }
+        }
+      } finally {
+        processingCount = Math.max(0, processingCount - 1);
+        if (gen === sessionGen) {
+          render();
+          if (errors.length) {
+            showErr(errors[0]);
+          }
+        }
+      }
+    };
+
+    const clear = () => {
+      sessionGen += 1;
+      processingCount = 0;
+      state[listKey] = [];
+      const inp = $(inputId);
+      if (inp) inp.value = "";
+      render();
+    };
+
+    const isProcessing = () => processingCount > 0;
+
+    const bind = () => {
+      const dz = $(dropzoneId);
+      const inp = $(inputId);
+      if (!dz || !inp) return;
+      dz.addEventListener("click", (e) => {
+        if (isBusy && isBusy()) return;
+        if (e.target !== inp) inp.click();
+      });
+      dz.addEventListener("keydown", (e) => {
+        if (isBusy && isBusy()) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          inp.click();
+        }
+      });
+      inp.addEventListener("change", () => {
+        if (inp.files && inp.files.length) {
+          addFiles(inp.files).finally(() => {
+            inp.value = "";
+          });
+        }
+      });
+      dz.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        if (isBusy && isBusy()) return;
+        dz.classList.add("is-dragover");
+      });
+      dz.addEventListener("dragleave", (e) => {
+        if (!dz.contains(e.relatedTarget)) {
+          dz.classList.remove("is-dragover");
+        }
+      });
+      dz.addEventListener("drop", (e) => {
+        e.preventDefault();
+        dz.classList.remove("is-dragover");
+        if (isBusy && isBusy()) return;
+        if (e.dataTransfer?.files?.length) {
+          addFiles(e.dataTransfer.files);
+        }
+      });
+    };
+
+    return { render, addFiles, clear, bind, isProcessing };
+  }
+
+  const fpUploader = createAttachmentUploader({
+    listKey: "fpAttachments",
+    dropzoneId: "fpDropzone",
+    inputId: "fpFileInput",
+    previewId: "fpAttachPreview",
+    countId: "fpAttachCount",
+    errorId: "fpFormError",
+    isBusy: () => state.submittingReview,
+  });
+
+  const fbUploader = createAttachmentUploader({
+    listKey: "fbAttachments",
+    dropzoneId: "fbDropzone",
+    inputId: "fbFileInput",
+    previewId: "fbAttachPreview",
+    countId: "fbAttachCount",
+    errorId: "fbFormError",
+    isBusy: () => state.submittingFeedback,
+  });
+
+  function closeFpRejectModal(force = false) {
+    if (!force && state.submittingReview) return;
     state.fpRejectCtx = null;
+    fpUploader.clear();
     $("fpRejectModal")?.classList.add("hidden");
     const errEl = $("fpFormError");
     if (errEl) {
@@ -902,10 +1194,14 @@
   }
 
   function openFpRejectModal(tk) {
-    state.fpRejectCtx = { ticket: tk };
+    state.fpRejectCtx = {
+      ticket: tk,
+      image_source: state.snap?.active_image_source || "clean",
+      active_model: state.snap?.active_model || "",
+    };
+    fpUploader.clear();
     const safeRef =
-      typeof tk.evidence_img_ref === "string" &&
-      /^\/api\/evidence\/\d+\/[A-Za-z0-9_-]+\.jpg$/.test(tk.evidence_img_ref)
+      typeof tk.evidence_img_ref === "string" && EVIDENCE_REF_RE.test(tk.evidence_img_ref)
         ? escapeHtml(tk.evidence_img_ref)
         : "";
     $("fpTicketPreview").innerHTML = `
@@ -948,6 +1244,221 @@
     }
     $("fpRejectModal")?.classList.remove("hidden");
     setTimeout(() => inp?.focus(), 40);
+  }
+
+  // ==================== User Suggestion / Bug Feedback Modal ====================
+  function setFeedbackCategory(cat) {
+    state.fbCategory = cat;
+    document.querySelectorAll("#fbCategoryGroup .fb-cat-btn").forEach((btn) => {
+      const active = btn.dataset.cat === cat;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", String(active));
+    });
+    const descEl = $("fbDescInput");
+    if (descEl) {
+      const phMap = {
+        BUG: "请描述遇到的 Bug 现象与复现步骤（可点击上方区域或直接 Ctrl/Cmd+V 粘贴页面截图）...",
+        FEATURE: "请描述希望新增的功能与使用场景（系统将在下次部署前由智能体评估实现或交由人工决策）...",
+        UX: "请描述交互布局、文案或响应体验上可以改进的地方（支持附带截图说明）...",
+      };
+      descEl.placeholder = phMap[cat] || phMap.BUG;
+    }
+  }
+
+  function getActiveFeedbackContext() {
+    const ws = document.querySelector(".workspace");
+    const isMobile = window.innerWidth < 1024;
+    const activeView = isMobile
+      ? ws?.dataset.mobileTab || (state.pageMode === "reader" ? "reader" : "camera")
+      : ws?.dataset.activeView || (state.pageMode === "reader" ? "reader" : "command");
+    const pageRoute = window.location.pathname || "/";
+    const viewport = `${window.innerWidth}x${window.innerHeight}`;
+    const snap = state.snap;
+    const model = snap?.active_model || "-";
+    const frameTag = snap ? `#${String(snap.frame_index).padStart(3, "0")} (${fmtTime(snap.timestamp)})` : "-";
+    return { pageRoute, activeView, viewport, model, frameTag };
+  }
+
+  function openUserFeedbackModal() {
+    if (state.submittingFeedback) return;
+    fbUploader.clear();
+    setFeedbackCategory("BUG");
+    const roleEl = $("fbRoleSelect");
+    if (roleEl) {
+      const ws = document.querySelector(".workspace");
+      const isReaderView =
+        state.pageMode === "reader" ||
+        ws?.dataset.activeView === "reader" ||
+        (window.innerWidth < 1024 && ["reader", "inbox"].includes(ws?.dataset.mobileTab || ""));
+      roleEl.value = isReaderView ? "reader" : "librarian";
+    }
+    const contactEl = $("fbContactInput");
+    const titleEl = $("fbTitleInput");
+    const descEl = $("fbDescInput");
+    const errEl = $("fbFormError");
+    if (contactEl) contactEl.value = "";
+    if (titleEl) titleEl.value = "";
+    if (descEl) descEl.value = "";
+    if ($("fbDescCount")) $("fbDescCount").textContent = "0 / 2000";
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+    const ctx = getActiveFeedbackContext();
+    const strip = $("fbContextStrip");
+    if (strip) {
+      strip.textContent = `自动附带上下文：路由 ${ctx.pageRoute} · 视图 ${ctx.activeView} · 模型 ${ctx.model} · 帧 ${ctx.frameTag} · 视口 ${ctx.viewport}`;
+    }
+    $("userFeedbackModal")?.classList.remove("hidden");
+    setTimeout(() => descEl?.focus(), 40);
+  }
+
+  function closeUserFeedbackModal(force = false) {
+    if (!force && state.submittingFeedback) return;
+    fbUploader.clear();
+    $("userFeedbackModal")?.classList.add("hidden");
+    const errEl = $("fbFormError");
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+  }
+
+  function bindBackdropClose(modalId, onClose) {
+    const el = $(modalId);
+    if (!el) return;
+    let startedOnBackdrop = false;
+    el.addEventListener("mousedown", (e) => {
+      startedOnBackdrop = e.target === el;
+    });
+    el.addEventListener("click", (e) => {
+      if (startedOnBackdrop && e.target === el) onClose();
+      startedOnBackdrop = false;
+    });
+  }
+
+  let feedbackUiBound = false;
+  function bindFeedbackUiOnce() {
+    if (feedbackUiBound) return;
+    feedbackUiBound = true;
+    fpUploader.bind();
+    fbUploader.bind();
+
+    $("btnOpenFeedback")?.addEventListener("click", openUserFeedbackModal);
+    $("btnCloseFeedbackModal")?.addEventListener("click", () => closeUserFeedbackModal());
+    $("btnCancelFeedbackModal")?.addEventListener("click", () => closeUserFeedbackModal());
+    bindBackdropClose("userFeedbackModal", () => closeUserFeedbackModal());
+
+    document.querySelectorAll("#fbCategoryGroup .fb-cat-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setFeedbackCategory(btn.dataset.cat || "BUG"));
+    });
+    $("fbDescInput")?.addEventListener("input", (e) => {
+      const len = (e.target.value || "").length;
+      if ($("fbDescCount")) $("fbDescCount").textContent = `${len} / 2000`;
+      $("fbFormError")?.classList.add("hidden");
+    });
+    $("userFeedbackForm")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (state.submittingFeedback) return;
+      const errEl = $("fbFormError");
+      if (fbUploader.isProcessing()) {
+        if (errEl) {
+          errEl.textContent = "图片正在处理压缩中，请稍候 1 秒后再提交";
+          errEl.classList.remove("hidden");
+        }
+        return;
+      }
+      const desc = ($("fbDescInput")?.value || "").trim();
+      if (!desc) {
+        if (errEl) {
+          errEl.textContent = "请填写具体建议或 Bug 描述后再提交";
+          errEl.classList.remove("hidden");
+        }
+        $("fbDescInput")?.focus();
+        return;
+      }
+      if (errEl) errEl.classList.add("hidden");
+      const submitBtn = $("btnSubmitFeedbackModal");
+      const cancelBtn = $("btnCancelFeedbackModal");
+      const origLabel = submitBtn?.textContent || "提交至自进化队列";
+      const attachmentsCopy = (state.fbAttachments || []).map((a) => ({
+        filename: a.filename || "screenshot.png",
+        data_url: a.data_url,
+      }));
+      state.submittingFeedback = true;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = "提交中...";
+      }
+      if (cancelBtn) cancelBtn.disabled = true;
+      try {
+        const ctx = getActiveFeedbackContext();
+        const resp = await apiJson("/api/evolution/feedback", {
+          method: "POST",
+          body: JSON.stringify({
+            category: state.fbCategory || "BUG",
+            title: ($("fbTitleInput")?.value || "").trim(),
+            description: desc,
+            reporter_role: $("fbRoleSelect")?.value || "visitor",
+            contact: ($("fbContactInput")?.value || "").trim(),
+            page_route: ctx.pageRoute,
+            active_view: ctx.activeView,
+            viewport: ctx.viewport,
+            attachments: attachmentsCopy,
+          }),
+        });
+        const fid = resp?.feedback?.feedback_id || "";
+        const attCnt = resp?.feedback?.attachments?.length || 0;
+        closeUserFeedbackModal(true);
+        showToast(
+          attCnt > 0
+            ? `已提交至服务器自进化队列（附 ${attCnt} 张图片${fid ? ` · ${fid.slice(0, 18)}` : ""}）`
+            : `已提交至服务器自进化队列${fid ? `（${fid.slice(0, 18)}）` : ""}，下次部署前将自动研判`,
+          4200
+        );
+      } catch (err) {
+        console.error("Feedback submit failed:", err);
+        if (errEl) {
+          errEl.textContent = `提交失败：${err.message}`;
+          errEl.classList.remove("hidden");
+        }
+      } finally {
+        state.submittingFeedback = false;
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = origLabel;
+        }
+        if (cancelBtn) cancelBtn.disabled = false;
+      }
+    });
+
+    // Global clipboard image paste support while feedback or FP-reject modal is open
+    document.addEventListener("paste", (e) => {
+      const fbOpen = !$("userFeedbackModal")?.classList.contains("hidden");
+      const fpOpen = !$("fpRejectModal")?.classList.contains("hidden");
+      if (!fbOpen && !fpOpen) return;
+      if ((fbOpen && state.submittingFeedback) || (fpOpen && state.submittingReview)) return;
+      const dt = e.clipboardData;
+      const items = Array.from(dt?.items || []);
+      const imgFiles = items
+        .filter((it) => it.kind === "file" && (it.type || "").startsWith("image/"))
+        .map((it) => it.getAsFile())
+        .filter(Boolean);
+      if (!imgFiles.length) return;
+      const inTextInput =
+        e.target && (e.target.tagName === "TEXTAREA" || e.target.tagName === "INPUT");
+      if (inTextInput) {
+        const plain = (dt?.getData("text/plain") || "").trim();
+        const htmlText = (dt?.getData("text/html") || "").trim();
+        if (plain && htmlText) {
+          // Preserve rich-text / spreadsheet cell text paste instead of hijacking as image
+          return;
+        }
+      }
+      e.preventDefault();
+      if (fbOpen) fbUploader.addFiles(imgFiles);
+      else if (fpOpen) fpUploader.addFiles(imgFiles);
+    });
   }
 
   // ==================== Render Simulated Reader Info Center ====================
@@ -1001,16 +1512,25 @@
     if (state.bookingMapCtx) {
       renderJwbBookingMapModal();
     }
-    // Close stale FP modal automatically if background sync closed/auto-resolved the target ticket
+    // Close stale FP modal automatically if background sync switched source/model or closed the ticket
     if (state.fpRejectCtx && state.snap) {
+      const ctxSwitched =
+        (state.fpRejectCtx.image_source &&
+          state.fpRejectCtx.image_source !== (state.snap.active_image_source || "clean")) ||
+        (state.fpRejectCtx.active_model &&
+          state.fpRejectCtx.active_model !== state.snap.active_model);
       const liveTk = (state.snap.tickets || []).find(
         (t) =>
           t.ticket_id === state.fpRejectCtx.ticket.ticket_id &&
           t.episode_id === state.fpRejectCtx.ticket.episode_id
       );
-      if (!liveTk || !["PENDING_VERIFY", "IN_GRACE"].includes(liveTk.status)) {
+      if (ctxSwitched || !liveTk || !["PENDING_VERIFY", "IN_GRACE"].includes(liveTk.status)) {
         closeFpRejectModal();
-        showToast("该工单状态已变更或已自动消警，已关闭驳回窗口");
+        showToast(
+          ctxSwitched
+            ? "画面版本或识别模型已切换，已关闭原误报驳回窗口"
+            : "该工单状态已变更或已自动消警，已关闭驳回窗口"
+        );
       }
     }
   }
@@ -1926,6 +2446,7 @@
 
   async function init() {
     applyPageMode();
+    bindFeedbackUiOnce();
     state.meta = await apiJson("/api/meta");
     $("frameSlider").max = String(state.meta.total_frames - 1);
 
@@ -2105,11 +2626,9 @@
       }
     });
 
-    $("btnCloseFpModal")?.addEventListener("click", closeFpRejectModal);
-    $("btnCancelFpModal")?.addEventListener("click", closeFpRejectModal);
-    $("fpRejectModal")?.addEventListener("click", (e) => {
-      if (e.target === $("fpRejectModal")) closeFpRejectModal();
-    });
+    $("btnCloseFpModal")?.addEventListener("click", () => closeFpRejectModal());
+    $("btnCancelFpModal")?.addEventListener("click", () => closeFpRejectModal());
+    bindBackdropClose("fpRejectModal", () => closeFpRejectModal());
     $("fpQuickChips")?.querySelectorAll("button[data-fp-reason]").forEach((chip) => {
       chip.addEventListener("click", () => {
         const inp = $("fpReasonInput");
@@ -2123,8 +2642,15 @@
       e.preventDefault();
       const ctx = state.fpRejectCtx;
       if (!ctx || state.submittingReview) return;
-      const reason = ($("fpReasonInput")?.value || "").trim();
       const errEl = $("fpFormError");
+      if (fpUploader.isProcessing()) {
+        if (errEl) {
+          errEl.textContent = "补充图片正在处理压缩中，请稍候 1 秒后再提交";
+          errEl.classList.remove("hidden");
+        }
+        return;
+      }
+      const reason = ($("fpReasonInput")?.value || "").trim();
       if (!reason) {
         if (errEl) {
           errEl.textContent = "请填写误报驳回原因后再提交（该原因将用于系统自进化排查）";
@@ -2135,26 +2661,46 @@
       }
       if (errEl) errEl.classList.add("hidden");
       const submitBtn = $("btnSubmitFpModal");
-      if (submitBtn) submitBtn.disabled = true;
+      const cancelBtn = $("btnCancelFpModal");
+      const origLabel = submitBtn?.textContent || "确认误报驳回并记录";
+      const attachmentsCopy = (state.fpAttachments || []).map((a) => ({
+        filename: a.filename || "attachment.png",
+        data_url: a.data_url,
+      }));
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = "提交中...";
+      }
+      if (cancelBtn) cancelBtn.disabled = true;
       try {
         await submitTicketReview(
           ctx.ticket.ticket_id,
           ctx.ticket.episode_id,
           "FALSE_POSITIVE",
           reason,
-          []
+          [],
+          attachmentsCopy
         );
-        closeFpRejectModal();
-      } catch {
-        // Error toast already shown in submitTicketReview
+        closeFpRejectModal(true);
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = `提交审单失败：${err?.message || "请稍后重试"}`;
+          errEl.classList.remove("hidden");
+        }
       } finally {
-        if (submitBtn) submitBtn.disabled = false;
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = origLabel;
+        }
+        if (cancelBtn) cancelBtn.disabled = false;
       }
     });
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        if (!$("fpRejectModal")?.classList.contains("hidden")) closeFpRejectModal();
+        if (e.isComposing || e.keyCode === 229) return;
+        if (!$("userFeedbackModal")?.classList.contains("hidden")) closeUserFeedbackModal();
+        else if (!$("fpRejectModal")?.classList.contains("hidden")) closeFpRejectModal();
         else if (!$("bookingMapModal")?.classList.contains("hidden")) closeBookingMapModal();
         else if (state.modalOpen) closeSeatModal();
       }
