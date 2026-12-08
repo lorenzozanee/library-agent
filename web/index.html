@@ -313,6 +313,70 @@
     </div>
   </div>
 
+  <!-- Simulated JWB Booking Floorplan Modal (Reader Recommendation -> Booking Map) -->
+  <div class="modal-backdrop hidden" id="bookingMapModal">
+    <div class="modal-card modal-card-wide jwb-modal-card">
+      <div class="modal-head jwb-modal-head">
+        <div>
+          <h3 id="jwbModalTitle">交我办 · 主馆 C200 东区实时选座平面图</h3>
+          <p id="jwbModalSub" class="panel-meta">基于当前时刻至闭馆（22:30）真实预约排期渲染 · 仅只读指引不代下单</p>
+        </div>
+        <button class="icon-btn" id="btnCloseJwbModal" aria-label="关闭选座平面图">✕</button>
+      </div>
+      <div class="modal-body jwb-modal-body" id="jwbModalBody">
+        <div class="jwb-rec-banner" id="jwbRecBanner"></div>
+        <div class="jwb-legend-bar">
+          <span><i class="jwb-dot jwb-free"></i> 全绿：此刻至闭馆全空闲</span>
+          <span><i class="jwb-dot jwb-partial"></i> 绿黄：部分时段被约 / 部分可约</span>
+          <span><i class="jwb-dot jwb-full"></i> 全黄：此刻至闭馆全部已约满</span>
+          <span><i class="jwb-dot jwb-target-ico"></i> 推荐目标座位</span>
+        </div>
+        <div class="jwb-canvas-scroll" id="jwbCanvasScroll">
+          <div class="jwb-map-board" id="jwbMapBoard"></div>
+        </div>
+        <div class="jwb-seat-inspector" id="jwbSeatInspector"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- False-Positive Rejection Reason Modal (System Self-Evolution) -->
+  <div class="modal-backdrop hidden" id="fpRejectModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="fpModalTitle">误报驳回 · 填写原因用于系统自进化</h3>
+          <p id="fpModalSub" class="panel-meta">系统将按时间持久化保存工单详情与驳回原因，供后续版本自动排查优化</p>
+        </div>
+        <button class="icon-btn" id="btnCloseFpModal" aria-label="关闭驳回弹窗">✕</button>
+      </div>
+      <form class="modal-body" id="fpRejectForm" novalidate>
+        <div class="fp-ticket-preview" id="fpTicketPreview"></div>
+        <div class="fp-apology-hint hidden" id="fpApologyHint"></div>
+        <div>
+          <span class="fp-field-label">快捷原因（点击填入）</span>
+          <div class="fp-quick-chips" id="fpQuickChips">
+            <button type="button" class="prompt-chip" data-fp-reason="桌面固定设施误检（如桌面照灯、隔板、椅背不属于个人物品）">固定设施误检(灯具/隔板)</button>
+            <button type="button" class="prompt-chip" data-fp-reason="邻座读者的物品或手臂跨座串检导致空座误报">邻座物品/人员串检</button>
+            <button type="button" class="prompt-chip" data-fp-reason="读者实际在座（低头伏案或高隔板遮挡导致视觉漏检）">读者在座(伏案/遮挡漏检)</button>
+            <button type="button" class="prompt-chip" data-fp-reason="预约或闸机数据同步存在短时延迟，现场状态正常">预约/闸机延迟</button>
+          </div>
+        </div>
+        <label class="fp-textarea-wrap" for="fpReasonInput">
+          <span class="fp-field-label">驳回原因 <strong style="color:var(--rose)">*</strong>（必填）</span>
+          <textarea id="fpReasonInput" rows="3" maxlength="1000" placeholder="请具体说明为何判定为误报（例如：007 桌面发光条是固定桌面照灯，不是遗留物品）..." required></textarea>
+        </label>
+        <div class="fp-form-error hidden" id="fpFormError" role="alert"></div>
+        <div class="fp-modal-actions">
+          <button type="button" class="act-btn" id="btnCancelFpModal">取消</button>
+          <button type="submit" class="primary-btn" id="btnSubmitFpModal">确认误报驳回并记录</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Transient Toast Feedback -->
+  <div class="toast-banner hidden" id="toastBanner" role="status" aria-live="polite"></div>
+
   <script src="/app.js"></script>
 </body>
 </html>

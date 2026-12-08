@@ -1,5 +1,13 @@
 (() => {
+  function detectPageMode() {
+    const p = (window.location.pathname || "/").replace(/\/+$/, "") || "/";
+    if (p === "/staff") return "staff";
+    if (p === "/reader") return "reader";
+    return "all";
+  }
+
   const state = {
+    pageMode: detectPageMode(),
     meta: null,
     snap: null,
     playing: false,
@@ -13,9 +21,36 @@
     highlightedSeat: null,
     updatingRules: false,
     thresholdDirty: false,
+    submittingReview: false,
+    fpRejectCtx: null, // { ticket, triggerBtns }
+    bookingMapCtx: null, // { targetSeatId, selectedSeatId, suggestedSlot, availableWindow, rec }
+    toastTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
+
+  function showToast(msg, durationMs = 3400) {
+    const el = $("toastBanner");
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      el.classList.add("hidden");
+    }, durationMs);
+  }
+
+  function snapshotSignature(snap) {
+    if (!snap) return "";
+    const th = snap.rule_thresholds || {};
+    const tSig = (snap.tickets || [])
+      .map((t) => `${t.ticket_id}:${t.status}:${t.updated_at}`)
+      .join("|");
+    const mSig = (snap.messages || [])
+      .map((m) => `${m.message_id}:${m.auto_resolved_at || ""}`)
+      .join("|");
+    return `${snap.pos}|${snap.active_model}|${th.t1_min}-${th.t2_min}-${th.absence_min}|${tSig}|${mSig}`;
+  }
 
   // Serialize state-mutating replay requests so server `_lock` always observes exact client order
   let replayMutationChain = Promise.resolve();
@@ -528,6 +563,7 @@
   }
 
   function renderCamera() {
+    if (state.pageMode === "reader") return;
     const snap = state.snap;
     if (!snap || !state.meta) return;
 
@@ -591,6 +627,7 @@
 
   // ==================== Render 108-Seat Floorplan ====================
   function renderFloorplan() {
+    if (state.pageMode === "reader") return;
     const snap = state.snap;
     if (!snap) return;
     const grid = $("floorplanGrid");
@@ -642,6 +679,7 @@
 
   // ==================== Render Librarian Tickets ====================
   function renderTickets() {
+    if (state.pageMode === "reader") return;
     const snap = state.snap;
     if (!snap) return;
     const list = $("ticketList");
@@ -673,6 +711,7 @@
     list.innerHTML = filtered
       .map((tk) => {
         const canReview = tk.status === "PENDING_VERIFY" || tk.status === "IN_GRACE";
+        const canRevoke = ["CONFIRMED", "IGNORED", "FALSE_POSITIVE"].includes(tk.status);
         const safeRef =
           typeof tk.evidence_img_ref === "string" &&
           /^\/api\/evidence\/\d+\/[A-Za-z0-9_-]+\.jpg$/.test(tk.evidence_img_ref)
@@ -695,8 +734,18 @@
               <button class="act-btn" data-inspect="${safeSeat}">看轨迹</button>
             </div>`
           : `
-            <div class="ticket-meta">
-              终审/结案说明：${escapeHtml(tk.reviewer_note || tk.reviewer_decision || "已闭环")}（${escapeHtml(fmtTime(tk.closed_at))}）
+            <div class="ticket-closed-bar">
+              <div class="ticket-meta">
+                终审/结案说明：${escapeHtml(tk.reviewer_note || tk.reviewer_decision || "已闭环")}（${escapeHtml(fmtTime(tk.closed_at))}）
+              </div>
+              <div class="ticket-actions" style="border-top:none;padding-top:0">
+                ${
+                  canRevoke
+                    ? `<button class="act-btn revoke" data-revoke-tid="${safeTid}" data-ep="${safeEp}">撤回人工终审</button>`
+                    : ""
+                }
+                <button class="act-btn" data-inspect="${safeSeat}">看轨迹</button>
+              </div>
             </div>`;
 
         const startedStr = fmtTime(tk.anomaly_started_at || tk.created_at);
@@ -733,33 +782,65 @@
       });
     });
 
+    const ticketById = Object.fromEntries(filtered.map((t) => [t.ticket_id, t]));
+
     list.querySelectorAll("button[data-tid]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (btn.disabled || state.updatingRules) return;
+        if (btn.disabled || state.updatingRules || state.submittingReview) return;
         const tid = btn.dataset.tid;
         const ep = btn.dataset.ep;
         const dec = btn.dataset.dec;
+        const tk = ticketById[tid];
+        if (dec === "FALSE_POSITIVE") {
+          if (tk) openFpRejectModal(tk);
+          return;
+        }
         const noteMap = {
           CONFIRMED: "馆员人工核验确认异常并跟进现场处置",
           IGNORED: "馆员核验后暂不处置",
-          FALSE_POSITIVE: "馆员标定为视觉误报，已加入负样本回流",
         };
         const siblingBtns = btn.closest(".ticket-actions")?.querySelectorAll("button") || [btn];
+        submitTicketReview(tid, ep, dec, noteMap[dec], siblingBtns);
+      });
+    });
+
+    list.querySelectorAll("button[data-revoke-tid]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.disabled || state.updatingRules || state.submittingReview) return;
+        const tid = btn.dataset.revokeTid;
+        const ep = btn.dataset.ep;
+        const tkBefore = ticketById[tid];
+        const siblingBtns = btn.closest(".ticket-actions")?.querySelectorAll("button") || [btn];
         siblingBtns.forEach((b) => (b.disabled = true));
+        state.submittingReview = true;
         const seq = ++state.reqSeq;
         enqueueReplayMutation(async () => {
           try {
-            const resp = await apiJson(`/api/tickets/${encodeURIComponent(tid)}/review`, {
+            const resp = await apiJson(`/api/tickets/${encodeURIComponent(tid)}/revoke`, {
               method: "POST",
-              body: JSON.stringify({ decision: dec, note: noteMap[dec], episode_id: ep }),
+              body: JSON.stringify({ episode_id: ep }),
             });
             if (seq === state.reqSeq) {
               state.snap = resp.snapshot;
               renderAll();
+              const newSt = resp.ticket?.status;
+              const delCnt = Number(resp.deleted_false_positive_reports || 0);
+              const delHint =
+                tkBefore?.status === "FALSE_POSITIVE" && delCnt > 0
+                  ? "，已同步删除服务器误报记录"
+                  : "";
+              if (newSt === "PENDING_VERIFY" || newSt === "IN_GRACE") {
+                showToast(`已撤回终审：按当前时刻复核仍存在异常，工单已恢复活跃${delHint}`);
+              } else {
+                showToast(`已撤回终审：按当前时刻复核状态已恢复正常，工单已自动消警${delHint}`);
+              }
             }
           } catch (err) {
-            console.error("Ticket review failed:", err);
+            console.error("Ticket revoke failed:", err);
+            showToast(`撤回失败：${err.message}`);
             siblingBtns.forEach((b) => (b.disabled = false));
+          } finally {
+            state.submittingReview = false;
           }
         });
       });
@@ -771,8 +852,107 @@
     list.scrollTop = prevScrollTop;
   }
 
+  function submitTicketReview(tid, ep, dec, note, siblingBtns = []) {
+    siblingBtns.forEach((b) => (b.disabled = true));
+    state.submittingReview = true;
+    const seq = ++state.reqSeq;
+    return enqueueReplayMutation(async () => {
+      try {
+        const prevMsgCount = state.snap?.messages?.length || 0;
+        const resp = await apiJson(`/api/tickets/${encodeURIComponent(tid)}/review`, {
+          method: "POST",
+          body: JSON.stringify({ decision: dec, note, episode_id: ep }),
+        });
+        if (seq === state.reqSeq) {
+          state.snap = resp.snapshot;
+          renderAll();
+          if (dec === "FALSE_POSITIVE") {
+            const addedApology = (resp.snapshot?.messages?.length || 0) > prevMsgCount;
+            showToast(
+              addedApology
+                ? "已误报驳回并记录至服务器自进化队列，同时已向读者补发试运营致歉通知"
+                : "已误报驳回，工单详情与驳回原因已按时间记录至服务器自进化队列"
+            );
+          } else if (dec === "CONFIRMED") {
+            showToast("已确认异常并记录处置（可在「已处置/消警」中撤回）");
+          } else {
+            showToast("已忽略该工单（可在「已处置/消警」中撤回）");
+          }
+        }
+        return resp;
+      } catch (err) {
+        console.error("Ticket review failed:", err);
+        showToast(`提交审单失败：${err.message}`);
+        siblingBtns.forEach((b) => (b.disabled = false));
+        throw err;
+      } finally {
+        state.submittingReview = false;
+      }
+    });
+  }
+
+  function closeFpRejectModal() {
+    state.fpRejectCtx = null;
+    $("fpRejectModal")?.classList.add("hidden");
+    const errEl = $("fpFormError");
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+  }
+
+  function openFpRejectModal(tk) {
+    state.fpRejectCtx = { ticket: tk };
+    const safeRef =
+      typeof tk.evidence_img_ref === "string" &&
+      /^\/api\/evidence\/\d+\/[A-Za-z0-9_-]+\.jpg$/.test(tk.evidence_img_ref)
+        ? escapeHtml(tk.evidence_img_ref)
+        : "";
+    $("fpTicketPreview").innerHTML = `
+      ${safeRef ? `<img src="${safeRef}" alt="${escapeHtml(tk.seat_id)} 局部原图" />` : `<div class="evidence-thumb"></div>`}
+      <div>
+        <div class="mono" style="font-weight:700;font-size:13px">${escapeHtml(tk.seat_id)} · ${escapeHtml(tk.ticket_id)}</div>
+        <div style="font-size:12.5px;color:var(--ink)">${escapeHtml(tk.anomaly_title)}</div>
+        <div class="ticket-meta mono">持续 ${escapeHtml(tk.duration_min)}min · 置信 ${(Number(tk.confidence || 0) * 100).toFixed(0)}%</div>
+      </div>`;
+
+    const hasReminded =
+      Boolean(tk.reminder_sent_at) ||
+      (state.snap?.messages || []).some(
+        (m) => m.episode_id === tk.episode_id && (m.message_kind || "REMINDER") === "REMINDER"
+      );
+    const alreadyApologized = (state.snap?.messages || []).some(
+      (m) => m.episode_id === tk.episode_id && m.message_kind === "APOLOGY"
+    );
+    const hintEl = $("fpApologyHint");
+    if (hintEl) {
+      if (hasReminded && alreadyApologized) {
+        hintEl.innerHTML =
+          "<strong>已发送过致歉通知：</strong>系统此前已向该座位读者发送过试运营致歉通知，本次将幂等去重不重复打扰。";
+        hintEl.classList.remove("hidden");
+      } else if (hasReminded) {
+        hintEl.innerHTML =
+          "<strong>将自动发送致歉通知：</strong>系统此前已向该座位读者发送过提醒，提交误报驳回后将自动向读者信息中心补发一条致歉通知（说明系统处于开发与试运营阶段）。";
+        hintEl.classList.remove("hidden");
+      } else {
+        hintEl.classList.add("hidden");
+      }
+    }
+
+    const inp = $("fpReasonInput");
+    if (inp) inp.value = "";
+    const errEl = $("fpFormError");
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+    $("fpRejectModal")?.classList.remove("hidden");
+    setTimeout(() => inp?.focus(), 40);
+  }
+
   // ==================== Render Simulated Reader Info Center ====================
   function renderInbox() {
+    if (state.pageMode === "staff") return;
     const snap = state.snap;
     if (!snap) return;
     const box = $("inboxList");
@@ -782,20 +962,28 @@
     }
     box.innerHTML = snap.messages
       .map((m) => {
+        const isApology = m.message_kind === "APOLOGY";
         const resolved = Boolean(m.auto_resolved_at);
-        const roleTag = m.recipient_role === "NEW_READER" ? "新预约读者提示" : "单向温和提醒";
+        const roleTag = isApology
+          ? "试运营致歉通知"
+          : m.recipient_role === "NEW_READER"
+          ? "新预约读者提示"
+          : "单向温和提醒";
+        const kindPill = isApology
+          ? `<span class="inbox-kind-pill kind-apology">致歉说明</span>`
+          : `<span class="inbox-kind-pill kind-reminder">只读提醒</span>`;
         return `
-          <div class="inbox-card ${resolved ? "resolved" : ""}">
-            <div class="inbox-title">${escapeHtml(m.title)}</div>
+          <div class="inbox-card ${isApology ? "apology" : resolved ? "resolved" : ""}">
+            <div class="inbox-title">${kindPill}${escapeHtml(m.title)}</div>
             <div>${escapeHtml(m.content)}</div>
             <div class="inbox-meta mono">
               <span>${escapeHtml(m.seat_id)} · ${escapeHtml(m.recipient_token)} · ${escapeHtml(roleTag)}</span>
               <span>发送 ${escapeHtml(fmtTime(m.sent_at))}</span>
             </div>
             ${
-              resolved
+              !isApology && resolved
                 ? `<div class="ticket-meta" style="color:#059669;font-weight:600">✓ ${escapeHtml(m.auto_resolve_reason)}（${escapeHtml(fmtTime(m.auto_resolved_at))}）</div>`
-                : m.grace_deadline
+                : !isApology && m.grace_deadline
                 ? `<div class="ticket-meta">宽限期至 ${escapeHtml(fmtTime(m.grace_deadline))} · 回座或刷闸机暂离将自动消警</div>`
                 : ""
             }
@@ -810,6 +998,259 @@
     renderFloorplan();
     renderTickets();
     renderInbox();
+    if (state.bookingMapCtx) {
+      renderJwbBookingMapModal();
+    }
+    // Close stale FP modal automatically if background sync closed/auto-resolved the target ticket
+    if (state.fpRejectCtx && state.snap) {
+      const liveTk = (state.snap.tickets || []).find(
+        (t) =>
+          t.ticket_id === state.fpRejectCtx.ticket.ticket_id &&
+          t.episode_id === state.fpRejectCtx.ticket.episode_id
+      );
+      if (!liveTk || !["PENDING_VERIFY", "IN_GRACE"].includes(liveTk.status)) {
+        closeFpRejectModal();
+        showToast("该工单状态已变更或已自动消警，已关闭驳回窗口");
+      }
+    }
+  }
+
+  // ==================== Simulated JWB Booking Map Modal ====================
+  function parseLocalIsoMs(iso) {
+    if (!iso) return NaN;
+    return Date.parse(iso);
+  }
+
+  function fmtHhmmFromMs(ms) {
+    const d = new Date(ms);
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+
+  function computeJwbSeatAvailability(seat, nowIso) {
+    const nowStr = String(nowIso || "");
+    const nowMs = parseLocalIsoMs(nowStr);
+    const dayPrefix = nowStr.slice(0, 10);
+    const tzMatch = nowStr.match(/(Z|[+-]\d{2}:\d{2})$/);
+    const tzSuffix = tzMatch ? tzMatch[1] : "";
+    const closeMs = parseLocalIsoMs(`${dayPrefix}T22:30:00${tzSuffix}`);
+    if (!Number.isFinite(nowMs) || !Number.isFinite(closeMs) || closeMs - nowMs < 60000) {
+      return {
+        status: "full",
+        label: "今日临近或已闭馆",
+        bookedIntervals: [],
+        freeIntervals: [],
+      };
+    }
+
+    const raw = [];
+    for (const sl of seat.booked_slots || []) {
+      const s = Math.max(nowMs, parseLocalIsoMs(sl.start));
+      const e = Math.min(closeMs, parseLocalIsoMs(sl.end));
+      if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
+        raw.push([s, e]);
+      }
+    }
+    raw.sort((a, b) => a[0] - b[0]);
+    const booked = [];
+    for (const [s, e] of raw) {
+      if (!booked.length || s > booked[booked.length - 1][1]) {
+        booked.push([s, e]);
+      } else {
+        booked[booked.length - 1][1] = Math.max(booked[booked.length - 1][1], e);
+      }
+    }
+
+    const free = [];
+    let cursor = nowMs;
+    for (const [s, e] of booked) {
+      if (s - cursor >= 60000) {
+        free.push([cursor, s]);
+      }
+      cursor = Math.max(cursor, e);
+    }
+    if (closeMs - cursor >= 60000) {
+      free.push([cursor, closeMs]);
+    }
+
+    if (!booked.length) {
+      return {
+        status: "free",
+        label: "此刻至闭馆全空闲（全绿）",
+        bookedIntervals: booked,
+        freeIntervals: free,
+      };
+    }
+    const totalFreeMs = free.reduce((acc, [s, e]) => acc + (e - s), 0);
+    if (totalFreeMs < 60000) {
+      return {
+        status: "full",
+        label: "此刻至闭馆已全部约满（全黄）",
+        bookedIntervals: booked,
+        freeIntervals: [],
+      };
+    }
+    return {
+      status: "partial",
+      label: "此刻起部分时段被约、部分可约（绿黄）",
+      bookedIntervals: booked,
+      freeIntervals: free,
+    };
+  }
+
+  function closeBookingMapModal() {
+    state.bookingMapCtx = null;
+    $("bookingMapModal")?.classList.add("hidden");
+  }
+
+  function openBookingMapModal(rec) {
+    if (!state.snap || !rec || !rec.seat_id) return;
+    state.bookingMapCtx = {
+      targetSeatId: rec.seat_id,
+      selectedSeatId: rec.seat_id,
+      suggestedSlot: rec.suggested_slot || rec.available_window || "",
+      availableWindow: rec.available_window || "",
+      rec,
+    };
+    renderJwbBookingMapModal();
+    $("bookingMapModal")?.classList.remove("hidden");
+    requestAnimationFrame(() => {
+      const scroller = $("jwbCanvasScroll");
+      const targetEl = $("jwbMapBoard")?.querySelector(".jwb-seat-circle.is-recommended");
+      if (scroller && targetEl) {
+        const sRect = scroller.getBoundingClientRect();
+        const tRect = targetEl.getBoundingClientRect();
+        const targetLeft = scroller.scrollLeft + (tRect.left - sRect.left) - sRect.width / 2 + tRect.width / 2;
+        const targetTop = scroller.scrollTop + (tRect.top - sRect.top) - sRect.height / 2 + tRect.height / 2;
+        scroller.scrollTo({
+          left: Math.max(0, targetLeft),
+          top: Math.max(0, targetTop),
+          behavior: "smooth",
+        });
+      }
+    });
+  }
+
+  function renderJwbBookingMapModal() {
+    const ctx = state.bookingMapCtx;
+    const snap = state.snap;
+    if (!ctx || !snap) return;
+
+    const seatById = Object.fromEntries(snap.seats.map((s) => [s.seat_id, s]));
+    const targetSeat = seatById[ctx.targetSeatId];
+    const targetProf = targetSeat?.profile || {};
+    const nowTime = snap.timestamp.slice(11, 16);
+
+    $("jwbModalSub").textContent =
+      `基于因果时刻 ${snap.timestamp.replace("T", " ")} 至闭馆（22:30）C200 东区 108 座真实排期渲染 · 仅只读指引不代下单`;
+
+    const slotText = ctx.suggestedSlot || ctx.availableWindow || `${nowTime}-22:30`;
+    const availNote =
+      ctx.availableWindow && ctx.availableWindow !== slotText
+        ? `最长可连坐：${ctx.availableWindow}`
+        : `当前时刻：${nowTime} 起可约`;
+    $("jwbRecBanner").innerHTML = `
+      <div class="jwb-rec-main">
+        <div class="jwb-rec-seat mono">推荐座位：${escapeHtml(ctx.targetSeatId)}</div>
+        <div class="jwb-rec-meta">
+          ${escapeHtml(targetProf.sub_zone || "C200 东区")} · ${escapeHtml(targetProf.desk_type || "")} · ${escapeHtml(targetProf.window_proximity || "")}${targetProf.near_pillar ? " · 近柱" : " · 无柱遮挡"}
+        </div>
+      </div>
+      <div class="jwb-rec-slot-box">
+        <span class="jwb-rec-slot-label">建议预约时段</span>
+        <strong class="jwb-rec-slot-val mono">${escapeHtml(slotText)}</strong>
+        <span class="jwb-rec-slot-label mono">${escapeHtml(availNote)}</span>
+      </div>`;
+
+    const availCache = {};
+    for (const s of snap.seats) {
+      availCache[s.seat_id] = computeJwbSeatAvailability(s, snap.timestamp);
+    }
+
+    const renderSeatCircle = (num) => {
+      const sid = `LC2-E-${String(num).padStart(3, "0")}`;
+      const av = availCache[sid] || { status: "free", label: "" };
+      const isRec = sid === ctx.targetSeatId;
+      const isSel = sid === ctx.selectedSeatId;
+      const cls = [
+        "jwb-seat-circle",
+        `state-${av.status}`,
+        isRec ? "is-recommended" : "",
+        isSel && !isRec ? "is-selected" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      const pin = isRec ? `<span class="jwb-target-pin">★ 推荐</span>` : "";
+      return `<button type="button" class="${cls}" data-jwb-seat="${escapeHtml(sid)}" title="${escapeHtml(sid)} | ${escapeHtml(av.label)}">${pin}${String(num).padStart(3, "0")}</button>`;
+    };
+
+    // Left zone: 7 double-sided 6-seat long tables (LC2-E-025 .. 108)
+    const leftTablesHtml = [];
+    for (let t = 0; t < 7; t++) {
+      const base = 25 + t * 12;
+      const northNums = [base + 5, base + 4, base + 3, base + 2, base + 1, base];
+      const southNums = [base + 6, base + 7, base + 8, base + 9, base + 10, base + 11];
+      leftTablesHtml.push(`
+        <div class="jwb-table-unit">
+          <div class="jwb-seat-row cols-6">${northNums.map(renderSeatCircle).join("")}</div>
+          <div class="jwb-wood-desk">长桌 ${t + 1}</div>
+          <div class="jwb-seat-row cols-6">${southNums.map(renderSeatCircle).join("")}</div>
+        </div>`);
+    }
+
+    // Right zone: 6 east-window single cubicle clusters (LC2-E-001 .. 024)
+    const rightClustersHtml = [];
+    for (let c = 0; c < 6; c++) {
+      const base = c * 4 + 1;
+      const northNums = [base + 1, base]; // left(even, aisle), right(odd, east window)
+      const southNums = [base + 3, base + 2];
+      rightClustersHtml.push(`
+        <div class="jwb-table-unit">
+          <div class="jwb-seat-row cols-2">${northNums.map(renderSeatCircle).join("")}</div>
+          <div class="jwb-wood-desk cubicle-desk">东窗卡座 ${c + 1}</div>
+          <div class="jwb-seat-row cols-2">${southNums.map(renderSeatCircle).join("")}</div>
+        </div>`);
+    }
+
+    const board = $("jwbMapBoard");
+    board.innerHTML = `
+      <div>
+        <div class="jwb-zone-title">双面六人长桌阅览区（025 ~ 108 · 北→南）</div>
+        <div class="jwb-left-tables">${leftTablesHtml.join("")}</div>
+      </div>
+      <div class="jwb-aisle-col">中央主过道</div>
+      <div>
+        <div class="jwb-zone-title">靠东窗单人高隔板卡座（001 ~ 024）</div>
+        <div class="jwb-right-clusters">${rightClustersHtml.join("")}</div>
+      </div>`;
+
+    board.querySelectorAll("button[data-jwb-seat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        ctx.selectedSeatId = btn.dataset.jwbSeat;
+        renderJwbBookingMapModal();
+      });
+    });
+
+    // Bottom inspector for selected seat
+    const selSid = ctx.selectedSeatId || ctx.targetSeatId;
+    const selSeat = seatById[selSid];
+    const selAv = availCache[selSid];
+    if (selSeat && selAv) {
+      const freePills = selAv.freeIntervals.length
+        ? selAv.freeIntervals
+            .map(([s, e]) => `<span class="jwb-slot-pill is-free">可约 ${fmtHhmmFromMs(s)}~${fmtHhmmFromMs(e)}</span>`)
+            .join("")
+        : `<span class="jwb-slot-pill is-booked">今日剩余时段已满</span>`;
+      const bookedPills = selAv.bookedIntervals
+        .map(([s, e]) => `<span class="jwb-slot-pill is-booked">已约 ${fmtHhmmFromMs(s)}~${fmtHhmmFromMs(e)}</span>`)
+        .join("");
+      const isRecSeat = selSid === ctx.targetSeatId;
+      $("jwbSeatInspector").innerHTML = `
+        <div class="jwb-inspector-head">
+          <strong class="mono">${escapeHtml(selSid)}${isRecSeat ? "（本次推荐目标座）" : ""} · ${escapeHtml(selSeat.profile?.desk_type || "")}</strong>
+          <span class="jwb-status-badge state-${escapeHtml(selAv.status)}">${escapeHtml(selAv.label)}</span>
+        </div>
+        <div class="jwb-slots-pills">${freePills}${bookedPills}</div>`;
+    }
   }
 
   // ==================== Seat Detail Modal ====================
@@ -1030,27 +1471,40 @@
             `<div class="trace-step"><span class="trace-badge tb-fb">FALLBACK</span><span>${escapeHtml(evt.data.reason)}</span></div>`
           );
         } else if (evt.type === "cards" && Array.isArray(evt.data.seats)) {
+          const recSeats = evt.data.seats;
           cardsEl.className = "seat-cards-row";
-          cardsEl.innerHTML = evt.data.seats
+          cardsEl.innerHTML = recSeats
             .map(
-              (r) => `
+              (r, idx) => `
               <div class="rec-card">
                 <div class="rec-card-top">
                   <span class="rec-seat-id">${escapeHtml(r.seat_id)}</span>
                   <span class="rec-score">匹配 ${escapeHtml(r.score)}</span>
                 </div>
+                <div class="rec-slot-row">
+                  <span>建议预约</span>
+                  <strong>${escapeHtml(r.suggested_slot || r.available_window)}</strong>
+                  ${
+                    r.available_window && r.suggested_slot && r.available_window !== r.suggested_slot
+                      ? `<span style="color:#15803d">（可连坐 ${escapeHtml(r.available_window)}）</span>`
+                      : ""
+                  }
+                </div>
                 <div class="rec-tags">
                   ${(r.tags || []).map((t) => `<span class="rec-tag">${escapeHtml(t)}</span>`).join("")}
                 </div>
                 <div class="rec-foot">
-                  <span class="mono">可用 ${escapeHtml(r.available_window)}</span>
-                  <button class="link-btn" data-locate="${escapeHtml(r.seat_id)}">查看平面位置</button>
+                  <span class="mono">${escapeHtml(r.sub_zone || "C200 东区")}</span>
+                  <button type="button" class="link-btn booking-cta" data-book-idx="${idx}">前往预约 · 选座图</button>
                 </div>
               </div>`
             )
             .join("");
-          cardsEl.querySelectorAll("button[data-locate]").forEach((b) => {
-            b.addEventListener("click", () => openSeatModal(b.dataset.locate));
+          cardsEl.querySelectorAll("button[data-book-idx]").forEach((b) => {
+            b.addEventListener("click", () => {
+              const rec = recSeats[Number(b.dataset.bookIdx)];
+              if (rec) openBookingMapModal(rec);
+            });
           });
         } else if (evt.type === "delta") {
           if (!answerStarted) {
@@ -1166,7 +1620,83 @@
   }
 
   // ==================== Bootstrap & Event Wiring ====================
+  function applyPageMode(mode = state.pageMode, mobileTabOverride = null) {
+    state.pageMode = mode;
+    document.body.dataset.pageMode = mode;
+    const ws = document.querySelector(".workspace");
+    const isReader = mode === "reader";
+    const activeView = isReader ? "reader" : "command";
+    ws.dataset.activeView = activeView;
+
+    document.querySelectorAll("#desktopViewSwitch .view-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.view === activeView);
+    });
+
+    const targetMobileTab =
+      mobileTabOverride ||
+      (isReader
+        ? ["reader", "inbox"].includes(ws.dataset.mobileTab)
+          ? ws.dataset.mobileTab
+          : "reader"
+        : mode === "staff"
+        ? ["camera", "librarian"].includes(ws.dataset.mobileTab)
+          ? ws.dataset.mobileTab
+          : "camera"
+        : ws.dataset.mobileTab || "reader");
+    ws.dataset.mobileTab = targetMobileTab;
+    document.querySelectorAll("#mobileBottomNav .mnav-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mtab === targetMobileTab);
+    });
+
+    if (mode === "staff") {
+      document.title = "馆员工作台与全景监控 · 主馆 C200 东区";
+    } else if (mode === "reader") {
+      document.title = "读者智能找座与信息中心 · 主馆 C200 东区";
+    } else {
+      document.title = "交大主馆 C200 东区 · 自习座位智能感知与协同调度智能体";
+    }
+  }
+
+  function navigatePortalMode(mode, { push = true, mobileTab = null } = {}) {
+    applyPageMode(mode, mobileTab);
+    if (state.snap) {
+      renderAll();
+    }
+    if (push && typeof window.history?.pushState === "function") {
+      const targetPath = mode === "reader" ? "/reader" : "/staff";
+      const curPath = (window.location.pathname || "/").replace(/\/+$/, "") || "/";
+      if (curPath !== targetPath) {
+        window.history.pushState({ pageMode: mode }, "", targetPath);
+      }
+    }
+  }
+
+  function startCrossTabSync() {
+    setInterval(async () => {
+      if (
+        document.visibilityState !== "visible" ||
+        state.playing ||
+        state.updatingRules ||
+        state.submittingReview
+      ) {
+        return;
+      }
+      const seqBefore = state.reqSeq;
+      try {
+        const latest = await apiJson("/api/replay/state");
+        if (seqBefore !== state.reqSeq) return;
+        if (snapshotSignature(latest) !== snapshotSignature(state.snap)) {
+          state.snap = latest;
+          renderAll();
+        }
+      } catch {
+        // Ignore transient background poll errors
+      }
+    }, 2500);
+  }
+
   async function init() {
+    applyPageMode();
     state.meta = await apiJson("/api/meta");
     $("frameSlider").max = String(state.meta.total_frames - 1);
 
@@ -1181,14 +1711,10 @@
       btn.addEventListener("click", () => jumpTo(Number(btn.dataset.pos)));
     });
 
-    // Start at highlight 14:45 (afternoon busy peak) so judges immediately see rich activity,
-    // or frame 0 if unavailable
-    const pmHl = state.meta.highlights.find((h) => h.id === "pm_peak");
-    state.snap = await apiJson("/api/replay/jump", {
-      method: "POST",
-      body: JSON.stringify({ pos: pmHl ? pmHl.pos : 0 }),
-    });
+    // Read current live server replay state without ever hijacking the shared clock
+    state.snap = await apiJson("/api/replay/state");
     renderAll();
+    startCrossTabSync();
 
     // Wire controls
     $("btnPlay").addEventListener("click", () => {
@@ -1208,23 +1734,26 @@
     $("chkRoi").addEventListener("change", renderCamera);
     $("chkBbox").addEventListener("change", renderCamera);
 
-    // Desktop view switch
-    const ws = document.querySelector(".workspace");
+    // Desktop view switch -> syncs URL (/staff <-> /reader) seamlessly
     document.querySelectorAll("#desktopViewSwitch .view-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
-        document.querySelectorAll("#desktopViewSwitch .view-btn").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        ws.dataset.activeView = btn.dataset.view;
+        const nextMode = btn.dataset.view === "reader" ? "reader" : "staff";
+        navigatePortalMode(nextMode, { push: true });
       });
     });
 
-    // Mobile bottom nav
+    // Mobile bottom nav -> switches tab & syncs /staff <-> /reader route
     document.querySelectorAll("#mobileBottomNav .mnav-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
-        document.querySelectorAll("#mobileBottomNav .mnav-btn").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        ws.dataset.mobileTab = btn.dataset.mtab;
+        const mtab = btn.dataset.mtab;
+        const nextMode = mtab === "reader" || mtab === "inbox" ? "reader" : "staff";
+        navigatePortalMode(nextMode, { push: true, mobileTab: mtab });
       });
+    });
+
+    window.addEventListener("popstate", () => {
+      applyPageMode(detectPageMode());
+      if (state.snap) renderAll();
     });
 
     // Librarian sub-tabs
@@ -1321,10 +1850,70 @@
       }
     }
 
-    // Modal close
+    // Modal close handlers
     $("btnCloseModal").addEventListener("click", closeSeatModal);
     $("seatModal").addEventListener("click", (e) => {
       if (e.target === $("seatModal")) closeSeatModal();
+    });
+
+    $("btnCloseJwbModal")?.addEventListener("click", closeBookingMapModal);
+    $("bookingMapModal")?.addEventListener("click", (e) => {
+      if (e.target === $("bookingMapModal")) closeBookingMapModal();
+    });
+
+    $("btnCloseFpModal")?.addEventListener("click", closeFpRejectModal);
+    $("btnCancelFpModal")?.addEventListener("click", closeFpRejectModal);
+    $("fpRejectModal")?.addEventListener("click", (e) => {
+      if (e.target === $("fpRejectModal")) closeFpRejectModal();
+    });
+    $("fpQuickChips")?.querySelectorAll("button[data-fp-reason]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const inp = $("fpReasonInput");
+        if (!inp) return;
+        inp.value = chip.dataset.fpReason || "";
+        $("fpFormError")?.classList.add("hidden");
+        inp.focus();
+      });
+    });
+    $("fpRejectForm")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const ctx = state.fpRejectCtx;
+      if (!ctx || state.submittingReview) return;
+      const reason = ($("fpReasonInput")?.value || "").trim();
+      const errEl = $("fpFormError");
+      if (!reason) {
+        if (errEl) {
+          errEl.textContent = "请填写误报驳回原因后再提交（该原因将用于系统自进化排查）";
+          errEl.classList.remove("hidden");
+        }
+        $("fpReasonInput")?.focus();
+        return;
+      }
+      if (errEl) errEl.classList.add("hidden");
+      const submitBtn = $("btnSubmitFpModal");
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        await submitTicketReview(
+          ctx.ticket.ticket_id,
+          ctx.ticket.episode_id,
+          "FALSE_POSITIVE",
+          reason,
+          []
+        );
+        closeFpRejectModal();
+      } catch {
+        // Error toast already shown in submitTicketReview
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (!$("fpRejectModal")?.classList.contains("hidden")) closeFpRejectModal();
+        else if (!$("bookingMapModal")?.classList.contains("hidden")) closeBookingMapModal();
+        else if (state.modalOpen) closeSeatModal();
+      }
     });
   }
 
