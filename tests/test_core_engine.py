@@ -1315,6 +1315,24 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         self.assertEqual(st063["anomaly_code"], 0)
         self.assertEqual([t for t in snap147["tickets"] if t["seat_id"] == "LC2-E-063"], [])
 
+        # Round-3 evolution regressions: 072(F145) & 003(F080) zero active tickets; 027(F080) detects reader
+        snap145 = engine.jump_to(144)
+        st072 = next(s for s in snap145["seats"] if s["seat_id"] == "LC2-E-072")
+        self.assertEqual(st072["vision_state"], 1)
+        self.assertEqual(
+            [t for t in snap145["tickets"] if t["seat_id"] == "LC2-E-072" and t["status"] in ("PENDING_VERIFY", "IN_GRACE")],
+            [],
+        )
+        snap80_chk = engine.jump_to(79)
+        st003 = next(s for s in snap80_chk["seats"] if s["seat_id"] == "LC2-E-003")
+        self.assertEqual(st003["vision_state"], 1)
+        self.assertEqual(
+            [t for t in snap80_chk["tickets"] if t["seat_id"] == "LC2-E-003" and t["status"] in ("PENDING_VERIFY", "IN_GRACE")],
+            [],
+        )
+        st027 = next(s for s in snap80_chk["seats"] if s["seat_id"] == "LC2-E-027")
+        self.assertEqual(st027["vision_state"], 1)
+
         engine.switch_model("yolo11s")
         snap162 = engine.jump_to(161)
         st030 = next(s for s in snap162["seats"] if s["seat_id"] == "LC2-E-030")
@@ -1358,6 +1376,25 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
             0.0,
         )
 
+        # Dark-on-dark jet-black clothing rescue for right-far dark-backdrop cubicles (e.g. 003)
+        bg_dim = np.full((4, 4), 22.0, dtype=np.float32)
+        cur_jet_black = np.full((4, 4), 6.0, dtype=np.float32)
+        cur_still_dim = np.full((4, 4), 18.0, dtype=np.float32)
+        self.assertEqual(
+            FixedCameraResidualContext._far_head_score(
+                cur_jet_black[mask], cur_lab, mask, bg_dim, bg_lab,
+                cur_ref_l=100.0, bg_ref_l=100.0, is_right_far=True, head_mode="far_dark_head",
+            ),
+            1.0,
+        )
+        self.assertEqual(
+            FixedCameraResidualContext._far_head_score(
+                cur_still_dim[mask], cur_lab, mask, bg_dim, bg_lab,
+                cur_ref_l=100.0, bg_ref_l=100.0, is_right_far=True, head_mode="far_dark_head",
+            ),
+            0.0,
+        )
+
         # Pure LAB chroma shift > 18 triggers mid_far_fg_head even with identical luminance
         cur_lab_chroma = bg_lab.copy()
         cur_lab_chroma[:, :, 1] = 150.0  # delta = 22 > 18
@@ -1368,6 +1405,66 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
             ),
             1.0,
         )
+
+    def test_full_mid_far_fg_head_rescues_empty_and_preserves_items_only(self) -> None:
+        """FULL seat with mid_far_fg_head rescues EMPTY -> OCCUPIED but NEVER overwrites ITEMS_ONLY."""
+        import tempfile
+        import cv2
+        import numpy as np
+        from adapters.c200_replay.run_yolo_baseline import FixedCameraResidualContext
+        from adapters.c200_replay.roi_config import build_c200_roi_config
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            bg = np.full((64, 64, 3), 60, dtype=np.uint8)
+            bg[4:20, 4:20] = 180  # constant reference pillar
+            bg_path = td_path / "bg.jpg"
+            cv2.imwrite(str(bg_path), bg)
+
+            cur = bg.copy()
+            cur[24:48, 24:48] = 220  # bright seated reader torso in head_poly
+            manifest = {"frames": [{"clean_file": str(bg_path)}, {"clean_file": str(bg_path)}]}
+            roi_seats = {
+                "S_FULL": {
+                    "person_only": False,
+                    "zone_group": "left_table_4_south",
+                    "depth_rank": 36,
+                    "anchor_mode": "lower",
+                    "head_mode": "mid_far_fg_head",
+                    "head_poly": [[24, 24], [48, 24], [48, 48], [24, 48]],
+                    "head_ref_poly": [[4, 4], [20, 4], [20, 20], [4, 20]],
+                    "person_polys": [[[20, 20], [52, 20], [52, 52], [20, 52]]],
+                    "desk_polys": [[[24, 40], [48, 40], [48, 52], [24, 52]]],
+                }
+            }
+            ctx = FixedCameraResidualContext(manifest, roi_seats, td_path)
+
+            # Case 1: EMPTY (0) -> rescued to OCCUPIED (1)
+            states_empty = {"S_FULL": {"vision_state": 0, "confidence": 0.9, "person_count": 0, "item_labels": []}}
+            ctx.refine_seat_states(cur, [], states_empty)
+            self.assertEqual(states_empty["S_FULL"]["vision_state"], 1)
+            self.assertEqual(states_empty["S_FULL"]["item_labels"], ["mid_far_fg_head_residual"])
+
+            # Case 2: ITEMS_ONLY (2) -> MUST stay ITEMS_ONLY (2), never overwritten to OCCUPIED (1)
+            states_items = {"S_FULL": {"vision_state": 2, "confidence": 0.72, "person_count": 0, "item_labels": ["laptop"]}}
+            ctx.refine_seat_states(cur, [], states_items)
+            self.assertEqual(states_items["S_FULL"]["vision_state"], 2)
+            self.assertEqual(states_items["S_FULL"]["item_labels"], ["laptop"])
+
+        # Geometric invariant: Table 1 South head_poly must have 0% overlap with Table 2 North & Table 1 North head_poly
+        cfg = build_c200_roi_config()["seats"]
+        def _union_mask(zg: str) -> np.ndarray:
+            m = np.zeros((720, 1280), dtype=np.uint8)
+            for spec in cfg.values():
+                if spec.get("zone_group") == zg and spec.get("head_poly"):
+                    cv2.fillPoly(m, [np.array(spec["head_poly"], dtype=np.int32)], 1)
+            return m.astype(bool)
+
+        t1s = _union_mask("left_table_1_south")
+        t1n = _union_mask("left_table_1_north")
+        t2n = _union_mask("left_table_2_north")
+        self.assertEqual(int((t1s & t2n).sum()), 0)
+        self.assertEqual(int((t1s & t1n).sum()), 0)
 
     def test_anomaly5_false_positive_apologizes_to_both_readers_idempotently(self) -> None:
         """Req 6 (Anomaly 5): False-positive rejection apologizes to both original and new readers."""

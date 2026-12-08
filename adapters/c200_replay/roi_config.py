@@ -538,15 +538,17 @@ def build_c200_roi_config() -> dict[str, Any]:
             anchor_mode="upper",
         )
 
-    # --- Table 4 (Mid-far: 067..072 south FULL, 061..066 north PARTIAL) ---
+    # --- Table 4 (Mid-far: 067..072 south FULL + mid_far_fg_head, 061..066 north PARTIAL) ---
     # Physical posts at x=428 (t=0.315) and x=526 (t=0.651) along x=336..628
     t4_s_ts = [0.0, 0.155, 0.315, 0.480, 0.651, 0.825, 1.0]
     t4_south_desks = _interp_strip_polys((336, 119), (628, 87), (334, 134), (624, 104), t4_s_ts, pad_x=0)
     t4_south_persons = _interp_strip_polys((334, 106), (628, 76), (328, 152), (622, 122), t4_s_ts, pad_x=5)
-    for sid, d_poly, p_poly in zip(
+    t4_south_heads = _interp_strip_polys((338, 108), (624, 80), (336, 126), (621, 97), t4_s_ts, pad_x=-6)
+    for sid, d_poly, p_poly, h_poly in zip(
         ["LC2-E-067", "LC2-E-068", "LC2-E-069", "LC2-E-070", "LC2-E-071", "LC2-E-072"],
         t4_south_desks,
         t4_south_persons,
+        t4_south_heads,
     ):
         add_seat(
             sid,
@@ -556,6 +558,9 @@ def build_c200_roi_config() -> dict[str, Any]:
             depth_rank=36,
             zone_group="left_table_4_south",
             anchor_mode="lower",
+            head_poly=h_poly,
+            head_ref_poly=left_far_ref_poly,
+            head_mode="mid_far_fg_head",
         )
 
     t4_north_persons = _interp_strip_polys((348, 88), (632, 62), (344, 114), (630, 84), t4_s_ts, pad_x=4)
@@ -664,8 +669,8 @@ def build_c200_roi_config() -> dict[str, Any]:
 
     # --- Table 1 (Ultra-Far blurry: ALL 12 seats 025..036 PARTIAL + tight head_poly) ---
     t1_ts = [0.0, 0.165, 0.330, 0.495, 0.660, 0.830, 1.0]
-    t1_south_polys = _interp_strip_polys((438, 34), (644, 17), (436, 43), (642, 26), t1_ts, pad_x=2)
-    t1_south_heads = _interp_strip_polys((440, 35), (644, 18), (438, 43), (642, 26), t1_ts, pad_x=-2)
+    t1_south_polys = _interp_strip_polys((438, 35), (642, 18), (436, 42), (640, 25), t1_ts, pad_x=2)
+    t1_south_heads = _interp_strip_polys((438, 36), (642, 19), (436, 42), (640, 25), t1_ts, pad_x=-2)
     for sid, p_poly, h_poly in zip(
         ["LC2-E-031", "LC2-E-032", "LC2-E-033", "LC2-E-034", "LC2-E-035", "LC2-E-036"],
         t1_south_polys,
@@ -684,8 +689,8 @@ def build_c200_roi_config() -> dict[str, Any]:
             head_mode="far_dark_head",
         )
 
-    t1_north_polys = _interp_strip_polys((444, 24), (646, 7), (440, 34), (644, 17), t1_ts, pad_x=2)
-    t1_north_heads = _interp_strip_polys((444, 24), (646, 7), (442, 33), (644, 16), t1_ts, pad_x=-2)
+    t1_north_polys = _interp_strip_polys((440, 26), (644, 8), (438, 35), (642, 17), t1_ts, pad_x=2)
+    t1_north_heads = _interp_strip_polys((440, 27), (644, 9), (438, 35), (642, 17), t1_ts, pad_x=-2)
     for sid, p_poly, h_poly in zip(
         ["LC2-E-030", "LC2-E-029", "LC2-E-028", "LC2-E-027", "LC2-E-026", "LC2-E-025"],
         t1_north_polys,

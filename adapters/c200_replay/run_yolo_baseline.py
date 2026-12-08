@@ -293,11 +293,14 @@ class FixedCameraResidualContext:
     """Stage-2 fixed-camera background-residual fusion (zero GT leakage).
 
     Calibrated strictly from empty-room reference frames (opening morning F001 +
-    closing night F175) to cover two objective COCO-YOLO11 boundaries:
+    closing night F175) to cover three objective COCO-YOLO11 boundaries:
     1) Pillar-backed high-partition peeking heads (`head_poly` + `head_ref_poly`,
        e.g., LC2-E-013 / LC2-E-021) where a bowed reader shows only a 10-20px
        crown of dark hair above the blue partition.
-    2) Unoccluded exposed desktops (`anchor_mode == 'lower'`, `depth_rank >= 50`)
+    2) Far-field / mid-far head zones (`far_dark_head` on far PARTIAL rows and
+       `mid_far_fg_head` on Table 4 North PARTIAL & South FULL, strictly 0 -> 1
+       rescue without overriding YOLO `ITEMS_ONLY` states).
+    3) Unoccluded exposed desktops (`anchor_mode == 'lower'`, `depth_rank >= 50`)
        where non-COCO items (flat iPads, notebooks, pencil cases, folded coats)
        sit on bare white wood desks, with detected person bboxes masked out.
     """
@@ -344,9 +347,9 @@ class FixedCameraResidualContext:
         self._desk_specs: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
 
         for sid, spec in roi_seats.items():
-            # 1) Pillar-backed high-partition & far-field head-crown masks
+            # 1) Pillar-backed high-partition & far-field / mid-far head-crown masks
             if (
-                spec.get("person_only")
+                (spec.get("person_only") or spec.get("head_mode") == "mid_far_fg_head")
                 and spec.get("head_poly")
                 and spec.get("head_ref_poly")
                 and self._bg_night_gray is not None
@@ -447,11 +450,13 @@ class FixedCameraResidualContext:
             return float(np.mean(lum_diff))
         dark_hit = ((ref_px - cur_gray_px) > 35.0) & (cur_gray_px < 95.0)
         if is_right_far and bg_lab is not None:
+            # Dark-on-dark jet-black clothing/hair rescue against dark cubicle backdrop (e.g. 003)
+            jet_black_hit = (cur_gray_px < 14.0) & ((ref_px - cur_gray_px) > 8.0)
             c_diff = np.hypot(
                 cur_lab[:, :, 1][clean_mask] - bg_lab[:, :, 1][clean_mask],
                 cur_lab[:, :, 2][clean_mask] - bg_lab[:, :, 2][clean_mask],
             )
-            fg = dark_hit | (c_diff > 24.0)
+            fg = dark_hit | jet_black_hit | (c_diff > 24.0)
             bright = ref_px >= 80.0
             if int(bright.sum()) >= 20:
                 return max(float(np.mean(fg)), float(np.mean(dark_hit[bright])))
