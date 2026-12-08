@@ -56,7 +56,10 @@
   - 前端布局或交互改动后，须亲自渲染并检查 PC 与移动端实际页面截图效果。
 
 ## 5. 部署、自进化闭环、安全与 Git 规范
-- **部署目标**：校内演示服务器 `10.116.1.99`（用户 `root`，目录 `/opt/library-agent`，服务 `library-agent.service`）。
+- **部署目标与唯一硬门禁部署入口（严禁绕过手敲裸 `rsync`）**：
+  - 部署目标：校内演示服务器 `10.116.1.99`（用户 `root`，目录 `/opt/library-agent`，服务 `library-agent.service`）。
+  - **强制门禁脚本**：所有向 `10.116.1.99` 的部署（**无论改动多小，哪怕仅改 1 行 CSS/文案**）必须且仅能通过 `.venv/bin/python scripts/deploy.py` 执行（视觉推理缓存有变动时附加 `--include-data-cleaned`），**严禁绕过脚本直接手敲裸 `rsync`/`scp` 发版**。
+  - `scripts/deploy.py` 在同步前物理强制执行两道门禁：① 扫描服务器双通道全部 `PENDING` 记录及 `/our` 中填写的 `internal_guidance`（旧记录即便 `trust_level=None`，只要含 `internal_guidance` 一律视为内部高可信指令），**只要 `PENDING > 0` 直接非 0 退出物理阻断部署**，绝不允许静默跳过；② 检查待同步路径无未提交的本地脏改动，防止误发在途代码。仅当用户本轮明确授权跳过时才允许显式传入 `--allow-pending-reason`。
 - **双通道系统自进化闭环、安全门控与全量防回归红线（通用版 + C200 演示版共用，云部署前必检，硬约束）**：
   - **通道 1（馆员工单误报驳回）**：馆员端每次点击「误报驳回」并填写原因（支持可选附带最多 4 张现场实拍/圈注截图）后，系统按服务器时间将工单上下文、驳回原因、**工单当时的单座证据原图快照**（`<stem>_evidence.jpg`）及馆员补充图片持久化存储至 `data/evolution/false_positive_reports/`（撤回误报驳回时联动删除 JSON、证据快照图与全部补充图片），暴露 `GET /api/evolution/false-positives`、`.../evidence.jpg`、`.../attachments/{index}`、`PUT .../guidance` 与 `POST .../resolve`（上述内部读写接口全部受后端内部口令鉴权保护）。
   - **通道 2（全局用户建议 / Bug 反馈）**：在全站顶部显眼位置（PC/移动端、`/staff` 与 `/reader` 均常驻可见）提供「提建议 / 报 Bug」按钮与弹窗，支持分类（`BUG` / `FEATURE` / `UX`）、角色与联系方式、详细描述、最多 4 张图片（点击/拖拽/`Ctrl/Cmd+V` 粘贴截图，自动压缩大图并经魔数验真拦截 SVG）及自动上下文快照，持久化写入 `data/evolution/user_feedback/`，暴露公开提交 `POST /api/evolution/feedback`，以及受内部口令鉴权保护的 `GET /api/evolution/feedback`、`.../attachments/{index}`、`PUT .../guidance`、`POST .../resolve` 与双通道汇总 `GET /api/evolution/summary`。
