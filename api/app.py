@@ -7,12 +7,20 @@ from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from adapters.weather_cache import WeatherSunlightCache
 from agent.orchestrator import SeatAgentOrchestrator
+from core.feedback_store import (
+    MAX_DATA_URL_LEN,
+    MAX_IMAGE_ATTACHMENTS,
+    ImageAttachmentInput,
+    UserFeedbackStore,
+    decode_image_data_url,
+    detect_image_format,
+)
 from core.replay_engine import (
     ABSENCE_MIN_BOUNDS,
     LibraryReplayEngine,
@@ -25,10 +33,73 @@ from tools.registry import AgentRole, ToolRegistry
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WEB_DIR = REPO_ROOT / "web"
 
+MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB hard guard (4 × 5MB base64 + JSON overhead)
+
+
+class _BodyTooLargeError(Exception):
+    pass
+
+
+class _BodySizeLimitMiddleware:
+    """Pure-ASGI request body size limiter protecting memory before JSON/Pydantic parsing."""
+
+    def __init__(self, inner_app: Any, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> None:
+        self.inner_app = inner_app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or scope.get("method") not in ("POST", "PUT", "PATCH"):
+            await self.inner_app(scope, receive, send)
+            return
+
+        for k, v in scope.get("headers") or ():
+            if k.lower() == b"content-length":
+                try:
+                    if int(v.decode("ascii")) > self.max_bytes:
+                        resp = JSONResponse(
+                            {"detail": "请求体过大，请减少图片数量或压缩图片后再试"},
+                            status_code=413,
+                        )
+                        await resp(scope, receive, send)
+                        return
+                except ValueError:
+                    pass
+
+        received_bytes = 0
+        response_started = False
+
+        async def guarded_receive() -> dict[str, Any]:
+            nonlocal received_bytes
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                body = msg.get("body") or b""
+                received_bytes += len(body)
+                if received_bytes > self.max_bytes:
+                    raise _BodyTooLargeError()
+            return msg
+
+        async def tracked_send(msg: dict[str, Any]) -> None:
+            nonlocal response_started
+            if msg.get("type") == "http.response.start":
+                response_started = True
+            await send(msg)
+
+        try:
+            await self.inner_app(scope, guarded_receive, tracked_send)
+        except _BodyTooLargeError:
+            if not response_started:
+                resp = JSONResponse(
+                    {"detail": "请求体过大，请减少图片数量或压缩图片后再试"},
+                    status_code=413,
+                )
+                await resp(scope, receive, send)
+
+
 app = FastAPI(
     title="SJTU Library Seat Smart Perception & Agent Demo",
     version="1.0.0",
 )
+app.add_middleware(_BodySizeLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -38,6 +109,7 @@ app.add_middleware(
 
 _lock = threading.RLock()
 _engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
+_user_feedback_store = UserFeedbackStore(REPO_ROOT / "data/evolution/user_feedback")
 _weather = WeatherSunlightCache()
 _registry = ToolRegistry(_engine, _weather, lock=_lock)
 _orchestrator = SeatAgentOrchestrator(_registry, repo_root=REPO_ROOT)
@@ -94,10 +166,18 @@ class RuleThresholdsRequest(BaseModel):
     )
 
 
+class ImageAttachmentPayload(BaseModel):
+    filename: str = Field(default="", max_length=120)
+    data_url: str = Field(..., min_length=16, max_length=MAX_DATA_URL_LEN)
+
+
 class TicketReviewRequest(BaseModel):
     decision: Literal["CONFIRMED", "IGNORED", "FALSE_POSITIVE"]
     note: str = Field(default="", max_length=1000)
     episode_id: str | None = None
+    attachments: list[ImageAttachmentPayload] = Field(
+        default_factory=list, max_length=MAX_IMAGE_ATTACHMENTS
+    )
 
 
 class TicketRevokeRequest(BaseModel):
@@ -108,6 +188,36 @@ class EvolutionResolveRequest(BaseModel):
     status: Literal["PENDING", "RESOLVED", "NEEDS_HUMAN", "REJECTED"]
     resolution: str = Field(default="", max_length=2000)
     report_file: str | None = Field(default=None, max_length=260)
+
+
+class UserFeedbackCreateRequest(BaseModel):
+    category: Literal["BUG", "FEATURE", "UX"] = "BUG"
+    title: str = Field(default="", max_length=120)
+    description: str = Field(..., min_length=1, max_length=2000)
+    reporter_role: Literal["reader", "librarian", "visitor"] = "visitor"
+    contact: str = Field(default="", max_length=120)
+    page_route: str = Field(default="", max_length=120)
+    active_view: str = Field(default="", max_length=60)
+    viewport: str = Field(default="", max_length=40)
+    attachments: list[ImageAttachmentPayload] = Field(
+        default_factory=list, max_length=MAX_IMAGE_ATTACHMENTS
+    )
+
+
+def _decode_attachment_payloads(
+    payloads: list[ImageAttachmentPayload],
+) -> list[ImageAttachmentInput]:
+    if len(payloads) > MAX_IMAGE_ATTACHMENTS:
+        raise HTTPException(
+            status_code=400, detail=f"单次最多附带 {MAX_IMAGE_ATTACHMENTS} 张图片"
+        )
+    decoded: list[ImageAttachmentInput] = []
+    for item in payloads:
+        try:
+            decoded.append(decode_image_data_url(item.data_url, item.filename))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return decoded
 
 
 class ChatMessage(BaseModel):
@@ -228,6 +338,11 @@ def get_seat_detail(seat_id: str, window_min: int = Query(default=180, ge=10, le
 
 @app.post("/api/tickets/{ticket_id}/review")
 def review_ticket(ticket_id: str, req: TicketReviewRequest) -> dict[str, Any]:
+    decoded_attachments = (
+        _decode_attachment_payloads(req.attachments)
+        if req.decision == "FALSE_POSITIVE" and req.attachments
+        else None
+    )
     with _lock:
         try:
             tk = _engine.review_ticket(
@@ -235,6 +350,7 @@ def review_ticket(ticket_id: str, req: TicketReviewRequest) -> dict[str, Any]:
                 req.decision,
                 req.note,
                 expected_episode_id=req.episode_id,
+                attachments=decoded_attachments,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -274,62 +390,184 @@ def list_false_positive_reports(
 ) -> dict[str, Any]:
     with _lock:
         store = _engine.feedback_store
-        if store is None:
-            return {"status_filter": status, "count": 0, "reports": []}
-        reports = store.list_reports(status=status)
-        return {"status_filter": status, "count": len(reports), "reports": reports}
+    if store is None:
+        return {"status_filter": status, "count": 0, "reports": []}
+    reports = store.list_reports(status=status)
+    return {"status_filter": status, "count": len(reports), "reports": reports}
 
 
 @app.get("/api/evolution/false-positives/{report_id}/evidence.jpg")
 def get_false_positive_evidence_image(report_id: str) -> Response:
     with _lock:
         store = _engine.feedback_store
-        if store is None:
-            raise HTTPException(status_code=503, detail="Feedback store not configured")
+    if store is None:
+        raise HTTPException(status_code=503, detail="Feedback store not configured")
+    try:
+        report, jpg_bytes = store.read_report_and_evidence(report_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    media_type = "image/jpeg"
+    if jpg_bytes is not None:
         try:
-            report, jpg_bytes = store.read_report_and_evidence(report_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        if jpg_bytes is None:
-            # Fallback for legacy records saved before photo snapshots were added
-            ticket = report.get("ticket") or {}
-            ctx = report.get("context") or {}
-            parsed = parse_evidence_ref(ticket.get("evidence_img_ref"))
-            if parsed is not None:
-                ev_frame_idx, ev_seat_id = parsed
-            else:
-                try:
-                    ev_frame_idx = int(ctx.get("frame_index") or 0)
-                except (TypeError, ValueError):
-                    ev_frame_idx = 0
-                ev_seat_id = str(ticket.get("seat_id") or "")
-            if not ev_frame_idx or not ev_seat_id:
-                raise HTTPException(status_code=404, detail="Evidence image not found")
+            _, media_type = detect_image_format(jpg_bytes)
+        except ValueError:
+            jpg_bytes = None
+
+    if jpg_bytes is None:
+        # Fallback for legacy records saved before photo snapshots were added
+        ticket = report.get("ticket") or {}
+        ctx = report.get("context") or {}
+        parsed = parse_evidence_ref(ticket.get("evidence_img_ref"))
+        if parsed is not None:
+            ev_frame_idx, ev_seat_id = parsed
+        else:
+            try:
+                ev_frame_idx = int(ctx.get("frame_index") or 0)
+            except (TypeError, ValueError):
+                ev_frame_idx = 0
+            ev_seat_id = str(ticket.get("seat_id") or "")
+        if not ev_frame_idx or not ev_seat_id:
+            raise HTTPException(status_code=404, detail="Evidence image not found")
+        with _lock:
             try:
                 jpg_bytes = _engine.crop_seat_evidence_jpg(ev_frame_idx, ev_seat_id)
             except (KeyError, FileNotFoundError, RuntimeError) as exc:
                 raise HTTPException(status_code=404, detail="Evidence image not found") from exc
-    return Response(content=jpg_bytes, media_type="image/jpeg")
+        media_type = "image/jpeg"
+    return Response(
+        content=jpg_bytes,
+        media_type=media_type,
+        headers={"X-Content-Type-Options": "nosniff", "Content-Disposition": "inline"},
+    )
+
+
+@app.get("/api/evolution/false-positives/{report_id}/attachments/{attachment_index}")
+def get_false_positive_attachment(report_id: str, attachment_index: int) -> Response:
+    if attachment_index < 1 or attachment_index > MAX_IMAGE_ATTACHMENTS:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    with _lock:
+        store = _engine.feedback_store
+    if store is None:
+        raise HTTPException(status_code=503, detail="Feedback store not configured")
+    try:
+        _, raw, mime = store.read_attachment(report_id, attachment_index)
+    except (KeyError, FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail="Attachment not found") from exc
+    return Response(
+        content=raw,
+        media_type=mime,
+        headers={"X-Content-Type-Options": "nosniff", "Content-Disposition": "inline"},
+    )
 
 
 @app.post("/api/evolution/false-positives/{report_id}/resolve")
 def resolve_false_positive_report(report_id: str, req: EvolutionResolveRequest) -> dict[str, Any]:
     with _lock:
         store = _engine.feedback_store
-        if store is None:
-            raise HTTPException(status_code=503, detail="Feedback store not configured")
-        try:
-            updated = store.update_evolution_status(
-                report_id,
-                req.status,
-                resolution=req.resolution,
-                report_file=req.report_file,
-            )
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"report": updated}
+    if store is None:
+        raise HTTPException(status_code=503, detail="Feedback store not configured")
+    try:
+        updated = store.update_evolution_status(
+            report_id,
+            req.status,
+            resolution=req.resolution,
+            report_file=req.report_file,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"report": updated}
+
+
+@app.post("/api/evolution/feedback")
+def create_user_feedback(req: UserFeedbackCreateRequest) -> dict[str, Any]:
+    decoded_attachments = _decode_attachment_payloads(req.attachments) if req.attachments else None
+    with _lock:
+        context = {
+            "zone": "主馆二楼 C200-东区（E）",
+            "page_route": req.page_route.strip()[:120],
+            "active_view": req.active_view.strip()[:60],
+            "viewport": req.viewport.strip()[:40],
+            "active_model": _engine.active_model,
+            "rule_thresholds": _engine.serialize_rule_thresholds(_engine.rule_config),
+            "replay_timestamp": _engine.current_frame["timestamp"],
+            "frame_index": int(_engine.current_frame["frame_index"]),
+        }
+        fb_store = _user_feedback_store
+    try:
+        record = fb_store.record_feedback(
+            category=req.category,
+            title=req.title,
+            description=req.description,
+            reporter_role=req.reporter_role,
+            contact=req.contact,
+            context=context,
+            attachments=decoded_attachments,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"feedback": record}
+
+
+@app.get("/api/evolution/feedback")
+def list_user_feedback(
+    status: Literal["PENDING", "RESOLVED", "NEEDS_HUMAN", "REJECTED", "ALL"] = Query(default="PENDING"),
+    category: Literal["BUG", "FEATURE", "UX", "ALL"] = Query(default="ALL"),
+) -> dict[str, Any]:
+    items = _user_feedback_store.list_feedback(status=status, category=category)
+    return {
+        "status_filter": status,
+        "category_filter": category,
+        "count": len(items),
+        "items": items,
+    }
+
+
+@app.get("/api/evolution/feedback/{feedback_id}/attachments/{attachment_index}")
+def get_user_feedback_attachment(feedback_id: str, attachment_index: int) -> Response:
+    if attachment_index < 1 or attachment_index > MAX_IMAGE_ATTACHMENTS:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    try:
+        _, raw, mime = _user_feedback_store.read_attachment(feedback_id, attachment_index)
+    except (KeyError, FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail="Attachment not found") from exc
+    return Response(
+        content=raw,
+        media_type=mime,
+        headers={"X-Content-Type-Options": "nosniff", "Content-Disposition": "inline"},
+    )
+
+
+@app.post("/api/evolution/feedback/{feedback_id}/resolve")
+def resolve_user_feedback(feedback_id: str, req: EvolutionResolveRequest) -> dict[str, Any]:
+    try:
+        updated = _user_feedback_store.update_evolution_status(
+            feedback_id,
+            req.status,
+            resolution=req.resolution,
+            report_file=req.report_file,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"feedback": updated}
+
+
+@app.get("/api/evolution/summary")
+def get_evolution_summary() -> dict[str, Any]:
+    with _lock:
+        fp_store = _engine.feedback_store
+        fb_store = _user_feedback_store
+    fp_counts = fp_store.count_summary() if fp_store else {"pending": 0, "total": 0}
+    fb_counts = fb_store.count_summary()
+    return {
+        "false_positives": fp_counts,
+        "user_feedback": fb_counts,
+        "total_pending": fp_counts["pending"] + fb_counts["pending"],
+    }
 
 
 @app.post("/api/agent/{role}/chat/stream")

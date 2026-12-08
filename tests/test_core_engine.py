@@ -1003,6 +1003,201 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
             self.assertEqual(list(store_dir.glob("*.jpg")), [])
             self.assertEqual(list(store_dir.glob("*.json")), [])
 
+    def test_user_feedback_store_and_image_attachments_lifecycle(self) -> None:
+        """Generic UserFeedbackStore + FP supplementary images validate magic bytes, persist, and clean up."""
+        import base64
+        import tempfile
+        from core.feedback_store import (
+            FalsePositiveFeedbackStore,
+            ImageAttachmentInput,
+            MAX_IMAGE_ATTACHMENTS,
+            UserFeedbackStore,
+            decode_image_data_url,
+        )
+
+        png_bytes = b"\x89PNG\r\n\x1a\nFAKE_PNG_BODY"
+        webp_bytes = b"RIFF\x12\x00\x00\x00WEBPFAKE_WEBP"
+        gif_bytes = b"GIF89aFAKE_GIF"
+        jpg_bytes = b"\xff\xd8\xff\xe0FAKE_JPG\xff\xd9"
+
+        png_data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+        decoded = decode_image_data_url(png_data_url, "../../evil/shot.png")
+        self.assertEqual(decoded.data, png_bytes)
+        self.assertEqual(decoded.original_name, "shot.png")
+
+        # Reject SVG and non-image bytes
+        svg_url = "data:image/svg+xml;base64," + base64.b64encode(b"<svg/>").decode("ascii")
+        with self.assertRaises(ValueError):
+            decode_image_data_url(svg_url, "x.svg")
+        bad_url = "data:image/png;base64," + base64.b64encode(b"NOT_AN_IMAGE").decode("ascii")
+        with self.assertRaises(ValueError):
+            decode_image_data_url(bad_url, "fake.png")
+
+        with tempfile.TemporaryDirectory() as td:
+            fp_dir = Path(td) / "fp"
+            fb_dir = Path(td) / "fb"
+
+            # 1) FalsePositiveFeedbackStore with supplementary images
+            fp_store = FalsePositiveFeedbackStore(fp_dir)
+            fp_rec = fp_store.record_false_positive(
+                ticket={"ticket_id": "TK-0099", "episode_id": "EP2-LC2-E-011-1", "seat_id": "LC2-E-011"},
+                reject_reason="现场实拍确认是固定支架",
+                active_model="yolo11x",
+                rule_thresholds={"t1_min": 10, "t2_min": 15, "t3_min": 45, "t4_min": 45},
+                replay_timestamp="2026-10-29T14:45:27",
+                frame_index=80,
+                evidence_image_bytes=jpg_bytes,
+                attachments=[
+                    ImageAttachmentInput(data=png_bytes, original_name="markup.png"),
+                    ImageAttachmentInput(data=webp_bytes, original_name="photo.webp"),
+                ],
+            )
+            self.assertEqual(len(fp_rec["attachments"]), 2)
+            _, raw1, mime1 = fp_store.read_attachment(fp_rec["report_id"], 1)
+            self.assertEqual(raw1, png_bytes)
+            self.assertEqual(mime1, "image/png")
+            _, raw2, mime2 = fp_store.read_attachment(fp_rec["report_id"], 2)
+            self.assertEqual(raw2, webp_bytes)
+            self.assertEqual(mime2, "image/webp")
+
+            # Deleting ticket removes evidence jpg AND both supplementary attachments
+            self.assertEqual(fp_store.delete_for_ticket(episode_id="EP2-LC2-E-011-1"), 1)
+            self.assertEqual(list(fp_dir.iterdir()), [])
+
+            # 2) UserFeedbackStore full lifecycle
+            fb_store = UserFeedbackStore(fb_dir)
+            with self.assertRaises(ValueError):
+                fb_store.record_feedback(category="BUG", description="   ")
+            with self.assertRaises(ValueError):
+                fb_store.record_feedback(
+                    category="BUG",
+                    description="too many images",
+                    attachments=[ImageAttachmentInput(data=png_bytes)] * (MAX_IMAGE_ATTACHMENTS + 1),
+                )
+
+            rec_bug = fb_store.record_feedback(
+                category="BUG",
+                description="移动端顶栏按钮偶发换行，请检查 390px 宽度。",
+                reporter_role="reader",
+                contact="张同学",
+                context={"page_route": "/reader", "viewport": "390x844"},
+                attachments=[
+                    ImageAttachmentInput(data=png_bytes, original_name="mobile_bug.png"),
+                    ImageAttachmentInput(data=gif_bytes, original_name="repro.gif"),
+                ],
+            )
+            self.assertTrue(rec_bug["feedback_id"].startswith("FB-"))
+            self.assertEqual(rec_bug["evolution_status"], "PENDING")
+            self.assertTrue(rec_bug["title"].startswith("移动端顶栏按钮偶发换行"))
+            self.assertEqual(len(rec_bug["attachments"]), 2)
+
+            rec_feat = fb_store.record_feedback(
+                category="FEATURE",
+                title="希望支持导出座位热力图",
+                description="馆员端希望能一键导出今日占座热力图。",
+                reporter_role="librarian",
+            )
+            self.assertEqual(len(fb_store.list_feedback(status="PENDING")), 2)
+            self.assertEqual(len(fb_store.list_feedback(status="PENDING", category="BUG")), 1)
+            self.assertEqual(len(fb_store.list_feedback(status="PENDING", category="FEATURE")), 1)
+
+            _, fraw, fmime = fb_store.read_attachment(rec_bug["feedback_id"], 1)
+            self.assertEqual(fraw, png_bytes)
+            self.assertEqual(fmime, "image/png")
+
+            upd = fb_store.update_evolution_status(
+                rec_feat["feedback_id"],
+                "NEEDS_HUMAN",
+                resolution="热力图导出涉及新增报表范围，交由人工确认是否纳入本期",
+                report_file="evolution_report_20261209.html",
+            )
+            self.assertEqual(upd["evolution_status"], "NEEDS_HUMAN")
+            self.assertEqual(len(fb_store.list_feedback(status="PENDING")), 1)
+            self.assertEqual(len(fb_store.list_feedback(status="NEEDS_HUMAN")), 1)
+
+            self.assertTrue(fb_store.delete_feedback(rec_bug["feedback_id"]))
+            self.assertIsNone(fb_store.get_feedback(rec_bug["feedback_id"]))
+            self.assertEqual(len(list(fb_dir.glob("*.png"))), 0)
+            self.assertEqual(len(list(fb_dir.glob("*.gif"))), 0)
+
+            # 3) Edge cases: uppercase DATA: scheme, oversized image, invalid base64,
+            # same timestamp collision safety, mid-write OSError rollback preserving old record
+            from unittest.mock import patch
+            from core.feedback_store import MAX_IMAGE_BYTES
+
+            upper_url = "DATA:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+            self.assertEqual(decode_image_data_url(upper_url, "u.png").data, png_bytes)
+            with self.assertRaises(ValueError):
+                decode_image_data_url("data:image/png;base64,!!!bad_b64!!!")
+            oversized = b"\x89PNG\r\n\x1a\n" + (b"0" * MAX_IMAGE_BYTES)
+            with self.assertRaises(ValueError):
+                fb_store.record_feedback(
+                    category="BUG",
+                    description="oversized",
+                    attachments=[ImageAttachmentInput(data=oversized)],
+                )
+
+            same_ts = datetime.fromisoformat("2026-10-29T15:00:00+08:00")
+            c1 = fb_store.record_feedback(category="UX", description="重复时间戳提交", submitted_at=same_ts)
+            c2 = fb_store.record_feedback(category="UX", description="重复时间戳提交", submitted_at=same_ts)
+            self.assertNotEqual(c1["feedback_id"], c2["feedback_id"])
+            self.assertEqual(fb_store.count_summary()["pending"], 2)
+
+            # Atomic FP overwrite: failed write preserves old record AND leaves no orphan files
+            fp_old = fp_store.record_false_positive(
+                ticket={"ticket_id": "TK-0100", "episode_id": "EP2-LC2-E-012-1", "seat_id": "LC2-E-012"},
+                reject_reason="初次误报",
+                active_model="yolo11x",
+                rule_thresholds={"t1_min": 10, "t2_min": 15, "t3_min": 45, "t4_min": 45},
+                replay_timestamp="2026-10-29T14:45:27",
+                frame_index=80,
+                evidence_image_bytes=jpg_bytes,
+                attachments=[ImageAttachmentInput(data=png_bytes, original_name="old.png")],
+            )
+            files_before_fail = sorted(p.name for p in fp_dir.iterdir())
+
+            import core.feedback_store as fs_mod
+
+            orig_write = fs_mod._atomic_write_bytes
+            call_count = {"n": 0}
+
+            def _fail_on_json(path: Path, data: bytes) -> None:
+                call_count["n"] += 1
+                if path.suffix == ".json":
+                    raise OSError("simulated disk full")
+                orig_write(path, data)
+
+            with patch.object(fs_mod, "_atomic_write_bytes", side_effect=_fail_on_json):
+                with self.assertRaises(OSError):
+                    fp_store.record_false_positive(
+                        ticket={"ticket_id": "TK-0100", "episode_id": "EP2-LC2-E-012-1", "seat_id": "LC2-E-012"},
+                        reject_reason="覆盖失败测试",
+                        active_model="yolo11x",
+                        rule_thresholds={"t1_min": 10, "t2_min": 15, "t3_min": 45, "t4_min": 45},
+                        replay_timestamp="2026-10-29T14:45:27",
+                        frame_index=80,
+                        evidence_image_bytes=jpg_bytes,
+                        attachments=[ImageAttachmentInput(data=webp_bytes, original_name="new.webp")],
+                    )
+            self.assertEqual(sorted(p.name for p in fp_dir.iterdir()), files_before_fail)
+            self.assertIsNotNone(fp_store.get_report(fp_old["report_id"]))
+
+            # Successful overwrite replaces old record AND deletes old supplementary attachment
+            fp_new = fp_store.record_false_positive(
+                ticket={"ticket_id": "TK-0100", "episode_id": "EP2-LC2-E-012-1", "seat_id": "LC2-E-012"},
+                reject_reason="覆盖成功测试",
+                active_model="yolo11x",
+                rule_thresholds={"t1_min": 10, "t2_min": 15, "t3_min": 45, "t4_min": 45},
+                replay_timestamp="2026-10-29T14:45:27",
+                frame_index=80,
+                evidence_image_bytes=jpg_bytes,
+                attachments=[ImageAttachmentInput(data=webp_bytes, original_name="new.webp")],
+            )
+            self.assertNotEqual(fp_old["report_id"], fp_new["report_id"])
+            self.assertEqual(len(list(fp_dir.glob("*.png"))), 0)
+            self.assertEqual(len(list(fp_dir.glob("*.webp"))), 1)
+            self.assertEqual(len(list(fp_dir.glob("*.json"))), 1)
+
     @unittest.skipUnless(
         (REPO_ROOT / "data/cleaned/c200_vision_yolo11x.json").exists(),
         "Real C200 cleaned vision files not present",
@@ -1021,6 +1216,19 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
             self.assertEqual(st_blind["vision_coverage"], "BLIND")
             self.assertEqual(st_blind["anomaly_code"], 0)
             self.assertEqual([t for t in snap46["tickets"] if t["seat_id"] == blind_sid], [])
+
+        # Table 4 North mid_far_fg_head rescue: 062 (F080) & 063 (F147) detect seated readers with no false ticket
+        snap80 = engine.jump_to(79)
+        st062 = next(s for s in snap80["seats"] if s["seat_id"] == "LC2-E-062")
+        self.assertEqual(st062["vision_state"], 1)
+        self.assertEqual(st062["anomaly_code"], 0)
+        self.assertEqual([t for t in snap80["tickets"] if t["seat_id"] == "LC2-E-062"], [])
+
+        snap147 = engine.jump_to(146)
+        st063 = next(s for s in snap147["seats"] if s["seat_id"] == "LC2-E-063")
+        self.assertEqual(st063["vision_state"], 1)
+        self.assertEqual(st063["anomaly_code"], 0)
+        self.assertEqual([t for t in snap147["tickets"] if t["seat_id"] == "LC2-E-063"], [])
 
         engine.switch_model("yolo11s")
         snap162 = engine.jump_to(161)

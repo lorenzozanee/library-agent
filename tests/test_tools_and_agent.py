@@ -392,6 +392,155 @@ class TestToolsAndAgent(unittest.TestCase):
                 api_app._engine._feedback_store = orig_store
                 api_app._engine.jump_to(orig_pos)
 
+    @unittest.skipUnless(
+        (REPO_ROOT / "data/cleaned/c200_vision_yolo11x.json").exists(),
+        "Real C200 cleaned vision files not present",
+    )
+    def test_api_user_feedback_and_fp_rejection_attachments(self) -> None:
+        import base64
+        import tempfile
+        from fastapi.testclient import TestClient
+        import api.app as api_app
+        from core.feedback_store import FalsePositiveFeedbackStore, UserFeedbackStore
+
+        png_bytes = b"\x89PNG\r\n\x1a\nAPI_TEST_SHOT"
+        png_data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+        svg_data_url = "data:image/svg+xml;base64," + base64.b64encode(b"<svg/>").decode("ascii")
+
+        client = TestClient(api_app.app)
+        orig_fp = api_app._engine._feedback_store
+        orig_fb = api_app._user_feedback_store
+        orig_pos = api_app._engine.current_pos
+
+        with tempfile.TemporaryDirectory() as td:
+            fp_dir = Path(td) / "fp"
+            fb_dir = Path(td) / "fb"
+            api_app._engine._feedback_store = FalsePositiveFeedbackStore(fp_dir)
+            api_app._user_feedback_store = UserFeedbackStore(fb_dir)
+            try:
+                # 1) User feedback API: reject SVG with 400
+                r_bad = client.post(
+                    "/api/evolution/feedback",
+                    json={
+                        "category": "BUG",
+                        "description": "SVG 拦截测试",
+                        "attachments": [{"filename": "x.svg", "data_url": svg_data_url}],
+                    },
+                )
+                self.assertEqual(r_bad.status_code, 400)
+
+                # Valid user feedback with screenshot
+                r_create = client.post(
+                    "/api/evolution/feedback",
+                    json={
+                        "category": "FEATURE",
+                        "title": "增加快捷键切帧",
+                        "description": "希望用键盘左右方向键直接切换时间轴上一帧/下一帧。",
+                        "reporter_role": "librarian",
+                        "contact": "李馆员",
+                        "page_route": "/staff",
+                        "active_view": "command",
+                        "viewport": "1440x900",
+                        "attachments": [{"filename": "shot.png", "data_url": png_data_url}],
+                    },
+                )
+                self.assertEqual(r_create.status_code, 200)
+                fb = r_create.json()["feedback"]
+                fb_id = fb["feedback_id"]
+                self.assertEqual(fb["evolution_status"], "PENDING")
+                self.assertEqual(fb["context"]["page_route"], "/staff")
+                self.assertEqual(len(fb["attachments"]), 1)
+
+                r_att = client.get(f"/api/evolution/feedback/{fb_id}/attachments/1")
+                self.assertEqual(r_att.status_code, 200)
+                self.assertEqual(r_att.headers.get("content-type"), "image/png")
+                self.assertEqual(r_att.headers.get("x-content-type-options"), "nosniff")
+                self.assertEqual(r_att.content, png_bytes)
+
+                # 2) Ticket FALSE_POSITIVE with supplementary screenshot
+                snap = client.post("/api/replay/jump", json={"pos": 79}).json()
+                open_tks = [t for t in snap["tickets"] if t["status"] == "PENDING_VERIFY"]
+                self.assertTrue(open_tks)
+                target = open_tks[0]
+
+                r_fp = client.post(
+                    f"/api/tickets/{target['ticket_id']}/review",
+                    json={
+                        "decision": "FALSE_POSITIVE",
+                        "note": "附现场圈注截图，确认为误检",
+                        "episode_id": target["episode_id"],
+                        "attachments": [{"filename": "現場.png", "data_url": png_data_url}],
+                    },
+                )
+                self.assertEqual(r_fp.status_code, 200)
+                fp_list = client.get("/api/evolution/false-positives?status=PENDING").json()
+                self.assertEqual(fp_list["count"], 1)
+                fp_id = fp_list["reports"][0]["report_id"]
+                self.assertEqual(len(fp_list["reports"][0]["attachments"]), 1)
+
+                r_fp_att = client.get(f"/api/evolution/false-positives/{fp_id}/attachments/1")
+                self.assertEqual(r_fp_att.status_code, 200)
+                self.assertEqual(r_fp_att.headers.get("content-type"), "image/png")
+                self.assertEqual(r_fp_att.content, png_bytes)
+
+                # Summary aggregates both channels
+                r_sum = client.get("/api/evolution/summary")
+                self.assertEqual(r_sum.status_code, 200)
+                self.assertEqual(r_sum.json()["false_positives"]["pending"], 1)
+                self.assertEqual(r_sum.json()["user_feedback"]["pending"], 1)
+                self.assertEqual(r_sum.json()["total_pending"], 2)
+
+                # Resolve feedback
+                r_res = client.post(
+                    f"/api/evolution/feedback/{fb_id}/resolve",
+                    json={"status": "RESOLVED", "resolution": "已实现方向键切帧"},
+                )
+                self.assertEqual(r_res.status_code, 200)
+                self.assertEqual(r_res.json()["feedback"]["evolution_status"], "RESOLVED")
+
+                # Edge checks: whitespace description (400), attachment out of range (404),
+                # resolve unknown id (404), feedback filter query, oversized Content-Length (413)
+                r_blank = client.post(
+                    "/api/evolution/feedback",
+                    json={"category": "BUG", "description": "   "},
+                )
+                self.assertEqual(r_blank.status_code, 400)
+                self.assertEqual(client.get(f"/api/evolution/feedback/{fb_id}/attachments/0").status_code, 404)
+                self.assertEqual(client.get(f"/api/evolution/feedback/{fb_id}/attachments/5").status_code, 404)
+                self.assertEqual(client.get(f"/api/evolution/feedback/{fb_id}/attachments/2").status_code, 404)
+                self.assertEqual(
+                    client.post(
+                        "/api/evolution/feedback/FB-NOT-EXIST/resolve",
+                        json={"status": "REJECTED", "resolution": "x"},
+                    ).status_code,
+                    404,
+                )
+                r_filter = client.get("/api/evolution/feedback?status=RESOLVED&category=FEATURE")
+                self.assertEqual(r_filter.status_code, 200)
+                self.assertEqual(r_filter.json()["count"], 1)
+                r_413 = client.post(
+                    "/api/evolution/feedback",
+                    content=b"{}",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Content-Length": str(api_app.MAX_REQUEST_BODY_BYTES + 1),
+                    },
+                )
+                self.assertEqual(r_413.status_code, 413)
+
+                # Revoking ticket removes supplementary screenshot too
+                r_rev = client.post(
+                    f"/api/tickets/{target['ticket_id']}/revoke",
+                    json={"episode_id": target["episode_id"]},
+                )
+                self.assertEqual(r_rev.status_code, 200)
+                self.assertEqual(client.get(f"/api/evolution/false-positives/{fp_id}/attachments/1").status_code, 404)
+                self.assertEqual(list(fp_dir.iterdir()), [])
+            finally:
+                api_app._engine._feedback_store = orig_fp
+                api_app._user_feedback_store = orig_fb
+                api_app._engine.jump_to(orig_pos)
+
 
 if __name__ == "__main__":
     unittest.main()

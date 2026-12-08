@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -14,7 +14,7 @@ from adapters.base import BookingAdapter
 from adapters.c200_replay.booking_adapter import C200ReplayBookingAdapter
 from core.config import RuleConfig
 from core.debouncer import SeatVisionDebouncer
-from core.feedback_store import FalsePositiveFeedbackStore
+from core.feedback_store import FalsePositiveFeedbackStore, ImageAttachmentInput
 from core.models import (
     AnomalyCode,
     BookingSnapshot,
@@ -403,6 +403,7 @@ class LibraryReplayEngine:
         decision: str,
         note: str = "",
         expected_episode_id: Optional[str] = None,
+        attachments: Optional[Sequence[ImageAttachmentInput]] = None,
     ) -> VerifyTicket:
         clean_note = (note or "").strip()
         if decision == "FALSE_POSITIVE" and not clean_note:
@@ -455,6 +456,7 @@ class LibraryReplayEngine:
                 frame_index=cur_frame_idx,
                 seat_snapshot=seat_snap_before,
                 evidence_image_bytes=evidence_bytes,
+                attachments=attachments,
             )
         elif (
             decision != "FALSE_POSITIVE"
