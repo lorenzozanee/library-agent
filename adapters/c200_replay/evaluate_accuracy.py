@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import argparse
 import json
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 ALL_MODELS = ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo11s_ft", "yolo11x_ft")
+VALID_IMAGE_SOURCES = ("clean", "ai_restore")
 
 
 def _compute_f1(tp: int, fp: int, fn: int) -> float:
@@ -14,8 +16,12 @@ def _compute_f1(tp: int, fp: int, fn: int) -> float:
 
 
 def evaluate_models_against_ground_truth(
-    cleaned_dir: Path, require_pro_audited: bool = True
+    cleaned_dir: Path,
+    require_pro_audited: bool = True,
+    image_source: str = "clean",
 ) -> dict[str, Any]:
+    if image_source not in VALID_IMAGE_SOURCES:
+        raise ValueError(f"Unsupported image_source={image_source!r}; expected one of {VALID_IMAGE_SOURCES}")
     # Prefer full 175-frame audited seat_gt when all manifest frames are present (and pro_audited);
     # otherwise fall back cleanly to the 15-frame benchmark batches.
     merged_gt: dict[str, dict[str, int]] = {}
@@ -99,7 +105,8 @@ def evaluate_models_against_ground_truth(
 
     models_report: dict[str, Any] = {}
     for m in ALL_MODELS:
-        vis_path = cleaned_dir / f"c200_vision_{m}.json"
+        vis_name = f"c200_vision_{m}.json" if image_source == "clean" else f"c200_vision_{image_source}_{m}.json"
+        vis_path = cleaned_dir / vis_name
         if not vis_path.exists():
             continue
         vis = json.loads(vis_path.read_text(encoding="utf-8"))
@@ -245,12 +252,18 @@ def evaluate_models_against_ground_truth(
         }
 
     out = {
+        "image_source": image_source,
         "benchmark_frames": gt_payload["benchmark_frames"],
         "total_labeled_frames": gt_payload["total_labeled_frames"],
         "total_seat_frame_samples": gt_payload["total_seat_frame_samples"],
         "models": models_report,
     }
-    (cleaned_dir / "c200_vision_accuracy.json").write_text(
+    acc_name = (
+        "c200_vision_accuracy.json"
+        if image_source == "clean"
+        else f"c200_vision_accuracy_{image_source}.json"
+    )
+    (cleaned_dir / acc_name).write_text(
         json.dumps(out, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
@@ -258,8 +271,16 @@ def evaluate_models_against_ground_truth(
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Evaluate C200 vision models against ground truth.")
+    parser.add_argument(
+        "--image-source",
+        choices=list(VALID_IMAGE_SOURCES),
+        default="clean",
+        help="Vision output source to evaluate (clean or ai_restore).",
+    )
+    args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
-    report = evaluate_models_against_ground_truth(root / "data/cleaned")
+    report = evaluate_models_against_ground_truth(root / "data/cleaned", image_source=args.image_source)
     compact = {
         m: {
             "accuracy": v["accuracy"],
