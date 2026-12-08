@@ -299,14 +299,19 @@ class TestToolsAndAgent(unittest.TestCase):
         ):
             api_app._engine._feedback_store = FalsePositiveFeedbackStore(Path(td))
             try:
-                # Root path redirects to /staff; /staff and /reader serve HTML
+                # Root path redirects to /staff; /staff, /reader, and /our serve HTML
                 r_root = client.get("/", follow_redirects=False)
                 self.assertEqual(r_root.status_code, 302)
                 self.assertEqual(r_root.headers.get("location"), "/staff")
-                for route in ("/staff", "/reader"):
+                for route in ("/staff", "/reader", "/our", "/our/"):
                     r = client.get(route)
                     self.assertEqual(r.status_code, 200)
                     self.assertIn("text/html", r.headers.get("content-type", ""))
+                    if route.startswith("/our"):
+                        self.assertEqual(r.headers.get("cache-control"), "no-store")
+                        self.assertIn("自进化内部工作台", r.text)
+                    elif route == "/staff":
+                        self.assertIn('href="/our"', r.text)
 
                 # Reader query includes suggested_slot for booking map
                 recs = api_app._registry.execute(
