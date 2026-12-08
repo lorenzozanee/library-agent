@@ -323,10 +323,11 @@ class ToolRegistry:
                     "near_pillar": prof["near_pillar"],
                     "vision_coverage": prof["vision_coverage"],
                     "vision_state": st.vision_state.value if st.vision_state is not None else None,
+                    "suggested_slot": f"{req_start.strftime('%H:%M')}-{req_end.strftime('%H:%M')}",
                     "available_window": f"{req_start.strftime('%H:%M')}-{free_until.strftime('%H:%M')}",
                     "continuous_free_hours": continuous_hours,
                     "tags": tags[:5],
-                    "booking_portal_hint": f"前往交我办预约 C200东区 {sid}（一期仅智能推荐，不代下单）",
+                    "booking_portal_hint": f"前往交我办预约 C200东区 {sid}（建议时段 {req_start.strftime('%H:%M')}-{req_end.strftime('%H:%M')}）",
                 }
             )
 

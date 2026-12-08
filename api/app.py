@@ -61,6 +61,10 @@ HIGHLIGHTS = [
     {"id": "eve_peak", "label": "20:00 晚间满座", "desc": "87%上座率与馆员空间问答", "pos": _find_pos_near("20:00:00")},
 ]
 
+# Boot directly to afternoon busy peak (14:45) so clients read live server state
+# without ever hijacking each other's clock when opening /staff or /reader.
+_engine.jump_to(HIGHLIGHTS[3]["pos"])
+
 
 class JumpRequest(BaseModel):
     pos: int = Field(..., ge=0)
@@ -91,8 +95,18 @@ class RuleThresholdsRequest(BaseModel):
 
 class TicketReviewRequest(BaseModel):
     decision: Literal["CONFIRMED", "IGNORED", "FALSE_POSITIVE"]
-    note: str = ""
+    note: str = Field(default="", max_length=1000)
     episode_id: str | None = None
+
+
+class TicketRevokeRequest(BaseModel):
+    episode_id: str | None = None
+
+
+class EvolutionResolveRequest(BaseModel):
+    status: Literal["PENDING", "RESOLVED", "NEEDS_HUMAN", "REJECTED"]
+    resolution: str = Field(default="", max_length=2000)
+    report_file: str | None = Field(default=None, max_length=260)
 
 
 class ChatMessage(BaseModel):
@@ -230,6 +244,61 @@ def review_ticket(ticket_id: str, req: TicketReviewRequest) -> dict[str, Any]:
         return {"ticket": tk.to_dict(), "snapshot": _engine.get_snapshot()}
 
 
+@app.post("/api/tickets/{ticket_id}/revoke")
+def revoke_ticket_review(
+    ticket_id: str, req: TicketRevokeRequest | None = None
+) -> dict[str, Any]:
+    with _lock:
+        try:
+            tk, deleted_reports = _engine.revoke_ticket_review(
+                ticket_id,
+                expected_episode_id=req.episode_id if req else None,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            msg = str(exc)
+            status_code = 409 if ("cannot be revoked" in msg or "episode mismatch" in msg) else 400
+            raise HTTPException(status_code=status_code, detail=msg) from exc
+        return {
+            "ticket": tk.to_dict(),
+            "deleted_false_positive_reports": deleted_reports,
+            "snapshot": _engine.get_snapshot(),
+        }
+
+
+@app.get("/api/evolution/false-positives")
+def list_false_positive_reports(
+    status: Literal["PENDING", "RESOLVED", "NEEDS_HUMAN", "REJECTED", "ALL"] = Query(default="PENDING"),
+) -> dict[str, Any]:
+    with _lock:
+        store = _engine.feedback_store
+        if store is None:
+            return {"status_filter": status, "count": 0, "reports": []}
+        reports = store.list_reports(status=status)
+        return {"status_filter": status, "count": len(reports), "reports": reports}
+
+
+@app.post("/api/evolution/false-positives/{report_id}/resolve")
+def resolve_false_positive_report(report_id: str, req: EvolutionResolveRequest) -> dict[str, Any]:
+    with _lock:
+        store = _engine.feedback_store
+        if store is None:
+            raise HTTPException(status_code=503, detail="Feedback store not configured")
+        try:
+            updated = store.update_evolution_status(
+                report_id,
+                req.status,
+                resolution=req.resolution,
+                report_file=req.report_file,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"report": updated}
+
+
 @app.post("/api/agent/{role}/chat/stream")
 def stream_agent_chat(role: Literal["reader", "librarian"], req: AgentChatRequest) -> StreamingResponse:
     agent_role: AgentRole = role
@@ -257,6 +326,24 @@ def stream_agent_chat(role: Literal["reader", "librarian"], req: AgentChatReques
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.get("/staff", include_in_schema=False)
+@app.get("/staff/", include_in_schema=False)
+def staff_page() -> FileResponse:
+    index_path = WEB_DIR / "index.html"
+    if not index_path.exists():
+        raise HTTPException(status_code=404, detail="Frontend not found")
+    return FileResponse(str(index_path), media_type="text/html")
+
+
+@app.get("/reader", include_in_schema=False)
+@app.get("/reader/", include_in_schema=False)
+def reader_page() -> FileResponse:
+    index_path = WEB_DIR / "index.html"
+    if not index_path.exists():
+        raise HTTPException(status_code=404, detail="Frontend not found")
+    return FileResponse(str(index_path), media_type="text/html")
 
 
 if WEB_DIR.exists():

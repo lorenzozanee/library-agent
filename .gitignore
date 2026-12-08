@@ -2,6 +2,7 @@
 test_cloud_server/
 test_yolo/
 data/
+reports/evolution/
 
 # OS & editor
 .DS_Store
