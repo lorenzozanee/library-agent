@@ -209,7 +209,7 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         snap_end = engine.jump_to(174)
         self.assertEqual(snap_end["frame_index"], 175)
         self.assertEqual(snap_end["summary"]["total_seats"], 108)
-        self.assertEqual(snap_end["summary"]["monitored_seats"], 104)
+        self.assertEqual(snap_end["summary"]["monitored_seats"], 103)
         bc = snap_end["summary"]["booking_counts"]
         self.assertEqual(bc["FREE"] + bc["RESERVED_UNCHECKED"] + bc["CHECKED_IN"] + bc["TEMP_LEAVE"], 108)
         self.assertGreater(snap_end["summary"]["total_reminders_sent"], 0)
@@ -230,6 +230,8 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         # Out-of-ROI blind / no-camera seats must raise KeyError (never expose full-room frame)
         with self.assertRaises(KeyError):
             engine.crop_seat_evidence_jpg(41, "LC2-E-001")
+        with self.assertRaises(KeyError):
+            engine.crop_seat_evidence_jpg(41, "LC2-E-005")
         with self.assertRaises(KeyError):
             engine.crop_seat_evidence_jpg(41, "LC2-E-103")
 
@@ -876,12 +878,137 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
             self.assertEqual(deleted, 1)
             self.assertEqual(len(store.list_reports(status="ALL")), 0)
 
+    def test_feedback_store_evidence_photo_lifecycle_and_evolution_report(self) -> None:
+        """Evidence photo snapshot persists with FP record, cleans up on delete, and embeds in HTML + opens Chrome."""
+        import tempfile
+        from unittest.mock import patch
+        from core.evolution_report import EvolutionReportItem, open_html_in_chrome, write_evolution_report
+        from core.feedback_store import FalsePositiveFeedbackStore
+
+        fake_jpg_1 = b"\xff\xd8\xff\xe0MOCK_JPEG_BEFORE\xff\xd9"
+        fake_jpg_2 = b"\xff\xd8\xff\xe0MOCK_JPEG_AFTER\xff\xd9"
+        with tempfile.TemporaryDirectory() as td:
+            store_dir = Path(td) / "fp"
+            report_dir = Path(td) / "reports"
+            store = FalsePositiveFeedbackStore(store_dir)
+            rec = store.record_false_positive(
+                ticket={"ticket_id": "TK-0001", "episode_id": "EP3-LC2-E-009-1", "seat_id": "LC2-E-009"},
+                reject_reason="ROI <偏左> 需要重标",
+                active_model="yolo11x",
+                rule_thresholds={"t1_min": 10, "t2_min": 15, "t3_min": 45, "t4_min": 45},
+                replay_timestamp="2026-10-29T09:06:09",
+                frame_index=13,
+                evidence_image_bytes=fake_jpg_1,
+            )
+            self.assertTrue(rec["evidence_image_file"].endswith("_evidence.jpg"))
+            self.assertEqual(store.read_evidence_image_bytes(rec["report_id"]), fake_jpg_1)
+            self.assertEqual(len(list(store_dir.glob("*.jpg"))), 1)
+
+            # Overwriting same (model, thresholds, episode_id) deletes old photo (no orphan .jpg)
+            rec2 = store.record_false_positive(
+                ticket={"ticket_id": "TK-0001", "episode_id": "EP3-LC2-E-009-1", "seat_id": "LC2-E-009"},
+                reject_reason="ROI <偏左> 需要重标（二次提交）",
+                active_model="yolo11x",
+                rule_thresholds={"t1_min": 10, "t2_min": 15, "t3_min": 45, "t4_min": 45},
+                replay_timestamp="2026-10-29T09:06:09",
+                frame_index=13,
+                evidence_image_bytes=fake_jpg_2,
+            )
+            self.assertEqual(len(list(store_dir.glob("*.jpg"))), 1)
+            self.assertEqual(store.read_evidence_image_bytes(rec2["report_id"]), fake_jpg_2)
+
+            from core.evolution_report import EvolutionKpi
+
+            item = EvolutionReportItem(
+                ticket_id="TK-0001",
+                report_id=rec2["report_id"],
+                seat_id="LC2-E-009",
+                frame_index=13,
+                replay_timestamp="2026-10-29T09:06:09",
+                reject_reason=rec2["reject_reason"],
+                status="RESOLVED",
+                root_cause_and_fix="已右移 ROI 框",
+                verification_lines=["vs=1", "ticket=NONE"],
+                evidence_image_bytes=fake_jpg_1,
+                after_image_bytes=b"\x89PNG\r\n\x1a\nMOCK_PNG",
+            )
+            item_no_photo = EvolutionReportItem(
+                ticket_id="TK-0002",
+                report_id="FP-NO-IMG",
+                seat_id="LC2-E-010",
+                frame_index=14,
+                replay_timestamp="2026-10-29T09:11:08",
+                reject_reason="无图占位测试",
+                status="NEEDS_HUMAN",
+                root_cause_and_fix="待人工确认",
+            )
+            with patch("core.evolution_report.open_html_in_chrome", return_value=True) as mock_open:
+                out_html = write_evolution_report(
+                    title="自进化测试报告",
+                    items=[item, item_no_photo],
+                    kpis=[EvolutionKpi("unsafe", "1", color="red;background:url(x)")],
+                    report_dir=report_dir,
+                    auto_open=True,
+                )
+                mock_open.assert_called_once_with(out_html, browser="Google Chrome")
+
+            with patch("core.evolution_report.open_html_in_chrome", return_value=True) as mock_no_open:
+                write_evolution_report(
+                    title="不自动打开测试",
+                    items=[item_no_photo],
+                    report_dir=report_dir,
+                    output_path=report_dir / "no_open.html",
+                    auto_open=False,
+                )
+                mock_no_open.assert_not_called()
+
+            html_text = out_html.read_text(encoding="utf-8")
+            self.assertIn("data:image/jpeg;base64,", html_text)
+            self.assertIn("data:image/png;base64,", html_text)
+            self.assertIn("无工单照片", html_text)
+            self.assertNotIn("background:url", html_text)
+            self.assertIn("ROI &lt;偏左&gt; 需要重标", html_text)
+
+            # macOS primary Chrome path
+            with patch("core.evolution_report.sys.platform", "darwin"), patch(
+                "core.evolution_report.subprocess.run"
+            ) as mock_run:
+                mock_run.return_value.returncode = 0
+                self.assertTrue(open_html_in_chrome(out_html))
+                cmd = mock_run.call_args[0][0]
+                self.assertEqual(cmd[:3], ["open", "-a", "Google Chrome"])
+                self.assertEqual(cmd[3], str(out_html.resolve()))
+
+            # macOS Chrome failure falls back to default `open`
+            with patch("core.evolution_report.sys.platform", "darwin"), patch(
+                "core.evolution_report.subprocess.run"
+            ) as mock_run:
+                mock_run.side_effect = [
+                    type("R", (), {"returncode": 1})(),
+                    type("R", (), {"returncode": 0})(),
+                ]
+                self.assertTrue(open_html_in_chrome(out_html))
+                self.assertEqual(mock_run.call_count, 2)
+                self.assertEqual(mock_run.call_args_list[1][0][0], ["open", str(out_html.resolve())])
+
+            # Non-macOS falls back to webbrowser.open
+            with patch("core.evolution_report.sys.platform", "linux"), patch(
+                "core.evolution_report.webbrowser.open", return_value=True
+            ) as mock_wb:
+                self.assertTrue(open_html_in_chrome(out_html))
+                mock_wb.assert_called_once_with(out_html.resolve().as_uri())
+
+            deleted = store.delete_for_ticket(episode_id="EP3-LC2-E-009-1")
+            self.assertEqual(deleted, 1)
+            self.assertEqual(list(store_dir.glob("*.jpg")), [])
+            self.assertEqual(list(store_dir.glob("*.json")), [])
+
     @unittest.skipUnless(
         (REPO_ROOT / "data/cleaned/c200_vision_yolo11x.json").exists(),
         "Real C200 cleaned vision files not present",
     )
     def test_seat_007_lamp_no_false_positive_and_far_absence_enabled(self) -> None:
-        """Req 1 & 2: LC2-E-007 lamp has no false ticket; LC2-E-006 is BLIND; far seats still trigger anomaly 3."""
+        """Req 1 & 2: LC2-E-007 lamp has no false ticket; LC2-E-005/006 are BLIND; far seats still trigger anomaly 3."""
         engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
         snap46 = engine.jump_to(45)
         st007 = next(s for s in snap46["seats"] if s["seat_id"] == "LC2-E-007")
@@ -889,9 +1016,11 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         self.assertEqual(st007["anomaly_code"], 0)
         self.assertEqual([t for t in snap46["tickets"] if t["seat_id"] == "LC2-E-007"], [])
 
-        st006 = next(s for s in snap46["seats"] if s["seat_id"] == "LC2-E-006")
-        self.assertEqual(st006["vision_coverage"], "BLIND")
-        self.assertEqual(st006["anomaly_code"], 0)
+        for blind_sid in ("LC2-E-005", "LC2-E-006"):
+            st_blind = next(s for s in snap46["seats"] if s["seat_id"] == blind_sid)
+            self.assertEqual(st_blind["vision_coverage"], "BLIND")
+            self.assertEqual(st_blind["anomaly_code"], 0)
+            self.assertEqual([t for t in snap46["tickets"] if t["seat_id"] == blind_sid], [])
 
         engine.switch_model("yolo11s")
         snap162 = engine.jump_to(161)

@@ -57,12 +57,15 @@
 ## 5. 部署、自进化闭环、安全与 Git 规范
 - **部署目标**：校内演示服务器 `10.116.1.99`（用户 `root`，目录 `/opt/library-agent`，服务 `library-agent.service`）。
 - **系统自进化闭环（云部署前必检，硬约束）**：
-  - 馆员端每次点击「误报驳回」并填写原因后，系统按服务器时间将工单上下文与驳回原因持久化存储至 `data/evolution/false_positive_reports/`（撤回误报驳回时自动删除对应文件）。
+  - 馆员端每次点击「误报驳回」并填写原因后，系统按服务器时间将工单上下文、驳回原因与**工单当时的单座证据原图快照**（`<stem>_evidence.jpg`）持久化存储至 `data/evolution/false_positive_reports/`（撤回误报驳回时联动删除 JSON 与对应快照图），并暴露 `GET /api/evolution/false-positives/{report_id}/evidence.jpg` 读取证据原图。
   - **在每次云部署至 `10.116.1.99:/opt/library-agent` 之前，Agent 必须先通过 SSH/API 检查服务器上所有未处理（`evolution_status == "PENDING"`）的馆员误报驳回工单**：
     1. **合理且可直接优化修复**：定位根因并优化系统/修复 Bug，跑回归验证后在服务器标记为 `RESOLVED`；
     2. **合理但无法自动拍板**：先部署已完成优化的部分，将待人工决策的误报详情拉回本地并标记为 `NEEDS_HUMAN` 交由人工判断；
     3. **不合理/误操作**：在报告中列出客观依据说明不合理原因并标记为 `REJECTED`。
-  - 每次自进化检查若存在待处理记录，必须在本地 `reports/evolution/evolution_report_YYYYMMDD_HHMMSS.html` 生成**按时间命名的 HTML 报告**并在回复中向用户展示；`reports/evolution/` 与 `data/evolution/` 已纳入 `.gitignore`，**严禁使用 git 提交 HTML 报告**；部署同步时必须保护服务器 `data/evolution/` 目录不被覆盖删除。
+  - 每次自进化检查若存在待处理记录，必须在本地 `reports/evolution/evolution_report_YYYYMMDD_HHMMSS.html` 生成**按时间命名的独立 HTML 报告**（推荐使用 `core/evolution_report.py`）：
+    - **每条工单信息必须内嵌附上对应的工单证据照片**（`data:image/jpeg;base64,...` 离线可读、支持点击放大；若调整了 ROI/覆盖，建议并列附修改前/后对比图）；
+    - **生成后必须自动使用 Google Chrome 在本地打开**（macOS 执行 `open -a "Google Chrome" "<绝对路径>"`），不要让用户自行查找文件；
+    - `reports/evolution/` 与 `data/evolution/` 已纳入 `.gitignore`，**严禁使用 git 提交 HTML 报告**；部署同步时必须保护服务器 `data/evolution/` 目录不被覆盖删除。
 - **审核后自动提交与部署（项目级默认授权）**：每个独立小功能完成实现、独立审核优化与聚焦验证（涉及前端含 PC/移动端截图核验）后，**立即执行一次本地 `git commit`**；当次任务的全部小功能提交完毕并完成设计书同步（且完成上述部署前误报自进化检查）后，自动部署至 `10.116.1.99:/opt/library-agent`（重启 `library-agent.service` 并校验 `/api/health`），无需每次再次确认。
 - **凭据安全（硬约束）**：**严禁在代码、配置或任何 Git 追踪文件中硬编码密码、API Key 或敏感凭据**；环境变量统一通过本地 `.env`（已忽略）配置，仓库仅提交不含密钥的 `.env.example`；服务器认证使用 `~/.ssh/config`。
 - **Git 规范（单功能原子提交，硬约束）**：**严格按「一个小功能提交一次」执行，严禁攒齐多项改动后一次性全部提交（禁止无脑 `git add -A` 一把梭）**。多模块任务必须按小功能拆分推进，每完成并验证一个功能即刻单独提交；若工作区同时存在多项改动，须按功能边界精准分批 `git add` 拆成多次独立 commit，保证每条提交职责单一、可独立回滚。提交信息使用清晰中文说明（如 `feat: 实现异常规则状态机与单测`）；自动提交仅限本地 `git commit`，未经明确要求仍不执行 `git push` 或 `git pull`。
