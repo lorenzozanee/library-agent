@@ -341,8 +341,6 @@ class FixedCameraResidualContext:
                         is_right_far = zg.startswith("right_")
                         if zg == "right_cluster_1_front":
                             thr = 0.15
-                        elif zg == "right_cluster_2_back":
-                            thr = 0.14
                         elif is_right_far:
                             thr = 0.20
                         elif int(spec.get("depth_rank", 0)) <= 8:
@@ -746,7 +744,7 @@ def run_model_baseline(
                 roi_seats,
                 seat_states,
                 dets,
-                title=f"{model_name} v7-104seats | #{frame['frame_index']:03d} {frame['timestamp']}",
+                title=f"{model_name} v7-{len(roi_seats)}seats | #{frame['frame_index']:03d} {frame['timestamp']}",
                 output_path=cleaned_dir / f"yolo_qa_v7_{frame['frame_index']:03d}_{model_name}.jpg",
             )
 
@@ -841,7 +839,7 @@ def remap_existing_model(
                 roi_seats,
                 seat_states,
                 dets,
-                title=f"{model_name} v7-104seats | #{frame['frame_index']:03d} {frame['timestamp']}",
+                title=f"{model_name} v7-{len(roi_seats)}seats | #{frame['frame_index']:03d} {frame['timestamp']}",
                 output_path=cleaned_dir / f"yolo_qa_v7_{frame['frame_index']:03d}_{model_name}.jpg",
             )
 

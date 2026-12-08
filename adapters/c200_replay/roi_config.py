@@ -74,8 +74,8 @@ def _shrink_quad(
 def build_c200_roi_config() -> dict[str, Any]:
     """Zoom-calibrated v7 compact non-bleeding composite ROI for C201 SE camera (1280x720).
 
-    Covers 104 / 108 visible seats (43 FULL + 61 PARTIAL; 001/002 top-edge BLIND,
-    006 occluded/conflicting with 004 -> BLIND, and 103 left-clipped NO_CAMERA excluded):
+    Covers 103 / 108 visible seats (43 FULL + 60 PARTIAL; 001/002 top-edge BLIND,
+    005/006 occluded far back row -> BLIND, and 103 left-clipped NO_CAMERA excluded):
     - Every region (Right Clusters 1..6 and Left Tables 1..7) is individually calibrated
       on 2.2x-6.0x zoomed coordinate grids against physical desk corners, divider posts,
       chairs, and multi-frame occupied readers.
@@ -321,7 +321,7 @@ def build_c200_roi_config() -> dict[str, Any]:
         head_mode="far_dark_head",
     )
 
-    # Cluster 2 (007/008 front FULL facing camera, 005/006 back PARTIAL head-only)
+    # Cluster 2 (007/008 front FULL facing camera, 005/006 back BLIND)
     add_seat(
         "LC2-E-008",
         VisionCoverage.FULL,
@@ -346,22 +346,9 @@ def build_c200_roi_config() -> dict[str, Any]:
         zone_group="right_cluster_2_front",
         anchor_mode="center",
     )
-    # Cluster 2 back: 006 conflicts with 004 in the same top-edge gap -> BLIND (keep only 004);
-    # 005 remains PARTIAL head-only.
-    add_seat(
-        "LC2-E-005",
-        VisionCoverage.PARTIAL,
-        person_polys=[[[768, 8], [826, 7], [826, 20], [768, 21]]],
-        desk_polys=[],
-        depth_rank=20,
-        zone_group="right_cluster_2_back",
-        anchor_mode="upper",
-        head_poly=[[772, 10], [822, 9], [822, 19], [772, 20]],
-        head_ref_poly=right_far_ref_poly,
-        head_mode="far_dark_head",
-    )
+    # Cluster 2 back: 005 & 006 are severely occluded in the far top-edge gap -> BLIND.
 
-    # Cluster 1 front (003/004 head-only at top edge; 001/002 above y=0 & 006 BLIND)
+    # Cluster 1 front (003/004 head-only at top edge; 001/002 above y=0 & 005/006 BLIND)
     add_seat(
         "LC2-E-004",
         VisionCoverage.PARTIAL,
@@ -726,7 +713,7 @@ def build_c200_roi_config() -> dict[str, Any]:
         if len(spec["person_polys"]) > 1:
             spec["person_polys"][1] = spec["desk_polys"][0]
 
-    # Coverage map for all 108 seats (104 monitored + 3 BLIND 001/002/006 + 1 left-clipped NO_CAMERA 103)
+    # Coverage map for all 108 seats (103 monitored + 4 BLIND 001/002/005/006 + 1 left-clipped NO_CAMERA 103)
     all_coverages: dict[str, str] = {}
     no_camera_seats = {"LC2-E-103"}
     for i in range(1, 109):
@@ -743,7 +730,7 @@ def build_c200_roi_config() -> dict[str, Any]:
         "zone": "C200-东区（E）",
         "image_width": 1280,
         "image_height": 720,
-        "roi_version": "v7_zoom_calibrated_104seats",
+        "roi_version": "v7_zoom_calibrated_103seats",
         "summary": {
             "total_zone_seats": 108,
             "monitored_seats": len(seats),
