@@ -222,6 +222,7 @@ class ReaderReminderMessage:
     title: str
     content: str
     sent_at: datetime
+    message_kind: str = "REMINDER"  # "REMINDER" | "APOLOGY"
     grace_deadline: Optional[datetime] = None
     auto_resolved_at: Optional[datetime] = None
     auto_resolve_reason: Optional[str] = None
@@ -236,6 +237,7 @@ class ReaderReminderMessage:
             "recipient_user_hash": self.recipient_user_hash,
             "recipient_role": self.recipient_role,
             "channel": self.channel,
+            "message_kind": self.message_kind,
             "title": self.title,
             "content": self.content,
             "sent_at": self.sent_at.isoformat(),

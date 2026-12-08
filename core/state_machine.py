@@ -49,6 +49,7 @@ class AnomalyStateMachine:
         self._last_legit_end: dict[str, datetime] = {}
         self._messages: list[ReaderReminderMessage] = []
         self._reminded_episodes: set[str] = set()
+        self._apologized_episodes: set[str] = set()
         self._booking_reminder_counts: dict[str, int] = {}
         self._anomaly5_cooldown_until: dict[str, datetime] = {}
         self._pending_anomaly5: dict[str, _PendingAnomaly5] = {}
@@ -63,6 +64,7 @@ class AnomalyStateMachine:
         self._last_legit_end.clear()
         self._messages.clear()
         self._reminded_episodes.clear()
+        self._apologized_episodes.clear()
         self._booking_reminder_counts.clear()
         self._anomaly5_cooldown_until.clear()
         self._pending_anomaly5.clear()
@@ -156,6 +158,7 @@ class AnomalyStateMachine:
             recipient_user_hash=recipient_user_hash,
             recipient_role=recipient_role,
             channel="JWB_INFO_CENTER_READONLY",
+            message_kind="REMINDER",
             title=title,
             content=content,
             sent_at=sent_at,
@@ -163,6 +166,64 @@ class AnomalyStateMachine:
         )
         self._messages.append(msg)
         return msg
+
+    def _send_false_positive_apology(
+        self,
+        *,
+        ticket: VerifyTicket,
+        sent_at: datetime,
+    ) -> list[ReaderReminderMessage]:
+        """Send idempotent apology notices to readers who received a reminder for a false-positive ticket."""
+        sent_reminders = [
+            m
+            for m in self._messages
+            if m.episode_id == ticket.episode_id and m.message_kind == "REMINDER"
+        ]
+        if not sent_reminders:
+            return []
+
+        apologies: list[ReaderReminderMessage] = []
+        seen_recipients: set[tuple[str, str]] = set()
+        for rem in sent_reminders:
+            if rem.auto_resolved_at is None:
+                rem.auto_resolved_at = sent_at
+                rem.auto_resolve_reason = "经馆员人工核验为系统误报，已撤销并发送致歉通知"
+            rkey = (rem.recipient_token, rem.recipient_role)
+            if rkey in seen_recipients:
+                continue
+            seen_recipients.add(rkey)
+            dedup_key = f"{ticket.episode_id}:{rem.recipient_role}:APOLOGY"
+            if dedup_key in self._apologized_episodes:
+                continue
+            self._apologized_episodes.add(dedup_key)
+            if rem.recipient_role == "NEW_READER":
+                content = (
+                    f"非常抱歉打扰您！经馆员人工核验，此前关于座位 {ticket.seat_id} 桌面遗留物品的提示属于系统误判，"
+                    "您可放心正常入座。当前座位智能感知系统正处于开发和试运营阶段，我们已记录本次误报并持续优化，感谢您的理解与支持！"
+                )
+            else:
+                content = (
+                    f"非常抱歉打扰您！经馆员人工核验，此前关于您预约座位 {ticket.seat_id} 的异常状态提醒属于系统误判，"
+                    "相关记录已立即撤销，不会对您的预约与信用产生任何影响。当前座位智能感知系统正处于开发和试运营阶段，"
+                    "我们已记录本次误报并持续优化，感谢您的理解与支持！"
+                )
+            apology = ReaderReminderMessage(
+                message_id=self._next_msg_id(),
+                episode_id=ticket.episode_id,
+                seat_id=ticket.seat_id,
+                anomaly_code=ticket.anomaly_code,
+                recipient_token=rem.recipient_token,
+                recipient_user_hash=rem.recipient_user_hash,
+                recipient_role=rem.recipient_role,
+                channel="JWB_INFO_CENTER_READONLY",
+                message_kind="APOLOGY",
+                title=f"【致歉通知】{ticket.seat_id} 误报提醒说明",
+                content=content,
+                sent_at=sent_at,
+            )
+            self._messages.append(apology)
+            apologies.append(apology)
+        return apologies
 
     def _get_active_ticket(self, seat_id: str) -> Optional[VerifyTicket]:
         st = self._states.get(seat_id)
@@ -647,10 +708,8 @@ class AnomalyStateMachine:
             )
             or (a5_cooldown_until is not None and at < a5_cooldown_until)
         )
-        squatter_conf_ok = depth_rank >= 30 or vision.confidence >= 0.35
         if (
             not in_a5_items_cooldown
-            and squatter_conf_ok
             and booking.booking_status == BookingStatus.RESERVED_UNCHECKED
             and vision.vision_state in allowed_squatter_states
             and booking.reservation_created_at is not None
@@ -789,9 +848,7 @@ class AnomalyStateMachine:
 
         # ---------------------------------------------------------------------
         # 6) Anomaly 3 (checked-in empty) & Anomaly 4 (checked-in items leave)
-        #    Gated by `allow_absence_alert` so ultra-far low-pixel seats (<18px heads)
-        #    still report live occupancy & positive Anomaly 1 without spamming false
-        #    "checked-in empty" tickets.
+        #    Evaluated uniformly across all monitored seats when `allow_absence_alert` is True.
         # ---------------------------------------------------------------------
         if booking.booking_status == BookingStatus.CHECKED_IN and allow_absence_alert:
             if vision.vision_state in (VisionState.EMPTY, VisionState.ITEMS_ONLY):
@@ -899,7 +956,234 @@ class AnomalyStateMachine:
         if st and st.active_ticket_id == ticket_id:
             st.active_ticket_id = None
             st.anomaly_code = AnomalyCode.NORMAL
+        if decision == "FALSE_POSITIVE":
+            self._send_false_positive_apology(ticket=tk, sent_at=now)
         return tk
+
+    def revoke_ticket_review(
+        self,
+        ticket_id: str,
+        *,
+        at: datetime,
+        frame_index: int,
+        coverage: VisionCoverage,
+        booking: BookingSnapshot,
+        vision: Optional[DebouncedVisionSnapshot],
+        allow_absence_alert: bool = True,
+        resolved_in_between_reason: Optional[str] = None,
+    ) -> VerifyTicket:
+        """Revoke a manual librarian decision (CONFIRMED | IGNORED | FALSE_POSITIVE)
+        and re-evaluate the ticket strictly against the live seat state at `at`.
+        """
+        if ticket_id not in self._tickets:
+            raise KeyError(f"Unknown ticket_id: {ticket_id}")
+        tk = self._tickets[ticket_id]
+        if tk.status not in (
+            TicketStatus.CONFIRMED,
+            TicketStatus.IGNORED,
+            TicketStatus.FALSE_POSITIVE,
+        ):
+            raise ValueError(
+                f"Ticket {ticket_id} cannot be revoked in status {tk.status.value}"
+            )
+
+        was_false_positive = tk.status == TicketStatus.FALSE_POSITIVE
+        seat_id = tk.seat_id
+        st = self._states.get(seat_id)
+        existing_active = self._get_active_ticket(seat_id)
+
+        def _archive_resolved(reason: str) -> VerifyTicket:
+            tk.status = TicketStatus.AUTO_RESOLVED
+            tk.reviewer_decision = None
+            tk.reviewer_note = reason
+            tk.updated_at = at
+            tk.closed_at = at
+            if was_false_positive:
+                for m in self._messages:
+                    if (
+                        m.episode_id == tk.episode_id
+                        and m.message_kind == "REMINDER"
+                        and m.auto_resolve_reason
+                        and "误报" in m.auto_resolve_reason
+                    ):
+                        m.auto_resolved_at = at
+                        m.auto_resolve_reason = reason
+            return tk
+
+        def _restore_active(new_status: TicketStatus) -> VerifyTicket:
+            tk.status = new_status
+            tk.reviewer_decision = None
+            tk.reviewer_note = ""
+            tk.closed_at = None
+            tk.updated_at = at
+            if st is not None:
+                st.active_ticket_id = tk.ticket_id
+                st.anomaly_code = tk.anomaly_code
+            if was_false_positive:
+                for m in self._messages:
+                    if (
+                        m.episode_id == tk.episode_id
+                        and m.message_kind == "REMINDER"
+                        and m.auto_resolve_reason
+                        and "误报" in m.auto_resolve_reason
+                    ):
+                        m.auto_resolved_at = None
+                        m.auto_resolve_reason = None
+            return tk
+
+        if resolved_in_between_reason:
+            return _archive_resolved(resolved_in_between_reason)
+
+        if existing_active is not None and existing_active.ticket_id != ticket_id:
+            return _archive_resolved("撤回人工终审后按当前时刻复核：该座已存在更新的活跃工单，旧单自动归档")
+
+        if coverage in (VisionCoverage.BLIND, VisionCoverage.NO_CAMERA) or vision is None:
+            return _archive_resolved("撤回人工终审后按当前时刻复核：当前座位无有效视觉监控，自动消警")
+
+        token_changed = bool(
+            tk.reservation_token and booking.reservation_token != tk.reservation_token
+        )
+
+        # UNCERTAIN / health_alert frame: honor booking-side resolution, otherwise keep active
+        if vision.vision_state == VisionState.UNCERTAIN or vision.health_alert:
+            if tk.anomaly_code in (
+                AnomalyCode.CHECKED_IN_EMPTY,
+                AnomalyCode.CHECKED_IN_LONG_LEAVE,
+            ) and (booking.booking_status != BookingStatus.CHECKED_IN or token_changed):
+                return _archive_resolved(
+                    f"撤回人工终审后按当前时刻复核：预约状态已变更为 {booking.booking_status.value}，自动消警"
+                )
+            if tk.anomaly_code in (
+                AnomalyCode.UNRESERVED_ITEMS,
+                AnomalyCode.LEFT_WITHOUT_TEMP_LEAVE,
+            ) and booking.booking_status in (BookingStatus.CHECKED_IN, BookingStatus.TEMP_LEAVE):
+                return _archive_resolved("撤回人工终审后按当前时刻复核：座位已被签到或暂离，自动消警")
+            if tk.anomaly_code == AnomalyCode.UNRESERVED_PERSON and (
+                booking.booking_status
+                in (BookingStatus.CHECKED_IN, BookingStatus.TEMP_LEAVE, BookingStatus.FREE)
+                or token_changed
+            ):
+                return _archive_resolved("撤回人工终审后按当前时刻复核：占座冲突已解除或预约已变更，自动消警")
+            still_in_grace = (
+                tk.reminder_sent_at is not None
+                and tk.anomaly_code in (AnomalyCode.CHECKED_IN_EMPTY, AnomalyCode.CHECKED_IN_LONG_LEAVE)
+                and not self._reached(
+                    max(0.0, (at - tk.reminder_sent_at).total_seconds()),
+                    self._config.grace_period_min,
+                )
+            )
+            target_st = TicketStatus.IN_GRACE if still_in_grace else TicketStatus.PENDING_VERIFY
+            tk.status = target_st
+            if tk.anomaly_code in (AnomalyCode.CHECKED_IN_EMPTY, AnomalyCode.CHECKED_IN_LONG_LEAVE):
+                tk.summary = self._format_ep34_summary(tk)
+            return _restore_active(target_st)
+
+        # Evaluate real live state at revocation time `at`
+        if tk.anomaly_code in (AnomalyCode.CHECKED_IN_EMPTY, AnomalyCode.CHECKED_IN_LONG_LEAVE):
+            rechecked_in = bool(
+                booking.booking_status_since is not None
+                and booking.booking_status_since > tk.created_at
+            )
+            returned = vision.vision_state == VisionState.OCCUPIED and vision.confidence >= 0.35
+            if (
+                not allow_absence_alert
+                or returned
+                or booking.booking_status != BookingStatus.CHECKED_IN
+                or token_changed
+                or rechecked_in
+            ):
+                reason = (
+                    "撤回人工终审后按当前时刻复核：视觉检出读者已在座，自动消警"
+                    if returned
+                    else (
+                        "撤回人工终审后按当前时刻复核：预约已切换或重新签到，自动消警"
+                        if (token_changed or rechecked_in)
+                        else f"撤回人工终审后按当前时刻复核：预约状态已变更为 {booking.booking_status.value}，自动消警"
+                    )
+                )
+                return _archive_resolved(reason)
+
+            still_in_grace = (
+                tk.reminder_sent_at is not None
+                and not self._reached(
+                    max(0.0, (at - tk.reminder_sent_at).total_seconds()),
+                    self._config.grace_period_min,
+                )
+            )
+            target_status = TicketStatus.IN_GRACE if still_in_grace else TicketStatus.PENDING_VERIFY
+            if vision.vision_state in (VisionState.EMPTY, VisionState.ITEMS_ONLY):
+                _, elapsed, live_code, _, live_title, _ = self._compute_ep34_metrics(
+                    seat_id, coverage, booking, vision, at
+                )
+                if tk.anomaly_started_at is not None:
+                    elapsed = max(elapsed, max(0.0, (at - tk.anomaly_started_at).total_seconds()))
+                tk.anomaly_code = live_code
+                tk.anomaly_title = live_title
+                tk.duration_min = max(tk.duration_min, elapsed / 60.0)
+                tk.confidence = vision.confidence
+                tk.frame_index = frame_index
+                tk.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
+            tk.status = target_status
+            tk.summary = self._format_ep34_summary(tk)
+            return _restore_active(target_status)
+
+        if tk.anomaly_code == AnomalyCode.UNRESERVED_ITEMS:
+            if (
+                coverage != VisionCoverage.FULL
+                or vision.vision_state != VisionState.ITEMS_ONLY
+                or booking.booking_status in (BookingStatus.CHECKED_IN, BookingStatus.TEMP_LEAVE)
+            ):
+                return _archive_resolved("撤回人工终审后按当前时刻复核：桌面物品已清理或座位状态已变更，自动消警")
+            eff_start = tk.anomaly_started_at or vision.vision_state_since
+            dur_min = max(0.0, (at - eff_start).total_seconds() / 60.0)
+            tk.duration_min = dur_min
+            tk.summary = self._format_ep2_summary(dur_min, booking.booking_status)
+            tk.frame_index = frame_index
+            tk.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
+            tk.confidence = vision.confidence
+            return _restore_active(TicketStatus.PENDING_VERIFY)
+
+        if tk.anomaly_code == AnomalyCode.UNRESERVED_PERSON:
+            allowed_states = (
+                (VisionState.OCCUPIED,)
+                if coverage == VisionCoverage.PARTIAL
+                else (VisionState.OCCUPIED, VisionState.ITEMS_ONLY)
+            )
+            if (
+                booking.booking_status != BookingStatus.RESERVED_UNCHECKED
+                or token_changed
+                or vision.vision_state not in allowed_states
+            ):
+                return _archive_resolved("撤回人工终审后按当前时刻复核：占座冲突已解除或预约已变更，自动消警")
+            eff_start = tk.anomaly_started_at or vision.vision_state_since
+            dur_min = max(0.0, (at - eff_start).total_seconds() / 60.0)
+            tk.duration_min = dur_min
+            tk.summary = self._format_ep1c_summary(dur_min)
+            tk.frame_index = frame_index
+            tk.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
+            tk.confidence = vision.confidence
+            return _restore_active(TicketStatus.PENDING_VERIFY)
+
+        if tk.anomaly_code == AnomalyCode.LEFT_WITHOUT_TEMP_LEAVE:
+            if (
+                coverage != VisionCoverage.FULL
+                or vision.vision_state == VisionState.EMPTY
+                or booking.booking_status in (BookingStatus.CHECKED_IN, BookingStatus.TEMP_LEAVE)
+            ):
+                reason = (
+                    "撤回人工终审后按当前时刻复核：桌面遗留物品已取走，座位恢复空置"
+                    if vision.vision_state == VisionState.EMPTY
+                    else "撤回人工终审后按当前时刻复核：座位已被签到或暂离，自动消警"
+                )
+                return _archive_resolved(reason)
+            eff_start = tk.anomaly_started_at or tk.created_at
+            tk.duration_min = max(0.0, (at - eff_start).total_seconds() / 60.0)
+            tk.frame_index = frame_index
+            tk.evidence_img_ref = self._evidence_ref(frame_index, seat_id)
+            tk.confidence = vision.confidence
+            return _restore_active(TicketStatus.PENDING_VERIFY)
+
+        return _archive_resolved("撤回人工终审后按当前时刻复核：当前已无对应异常，自动消警")
 
     @property
     def realtime_states(self) -> dict[str, SeatRealtimeState]:

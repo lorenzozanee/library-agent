@@ -13,7 +13,12 @@ from adapters.base import BookingAdapter
 from adapters.c200_replay.booking_adapter import C200ReplayBookingAdapter
 from core.config import RuleConfig
 from core.debouncer import SeatVisionDebouncer
+from core.feedback_store import FalsePositiveFeedbackStore
 from core.models import (
+    AnomalyCode,
+    BookingSnapshot,
+    BookingStatus,
+    DebouncedVisionSnapshot,
     SeatRealtimeState,
     TicketStatus,
     VerifyTicket,
@@ -60,6 +65,7 @@ class LibraryReplayEngine:
         rule_config: RuleConfig,
         default_model: str = "yolo11s",
         accuracy_report: dict[str, Any] | None = None,
+        feedback_store: Optional[FalsePositiveFeedbackStore] = None,
     ) -> None:
         self._repo_root = repo_root
         self._booking_adapter = booking_adapter
@@ -71,6 +77,7 @@ class LibraryReplayEngine:
         self._default_rule_config = rule_config
         self._rule_config = rule_config
         self._accuracy_report = accuracy_report or {}
+        self._feedback_store = feedback_store
 
         self._active_model = default_model if default_model in vision_models else next(iter(vision_models))
         self._debouncer = SeatVisionDebouncer(rule_config)
@@ -78,6 +85,8 @@ class LibraryReplayEngine:
 
         self._current_pos = -1  # 0-based index into frames list
         self._seat_history: dict[str, list[FrameHistoryEntry]] = {sid: [] for sid in self._seat_ids}
+        self._last_debounced: dict[str, Optional[DebouncedVisionSnapshot]] = {}
+        self._last_bookings: dict[str, BookingSnapshot] = {}
         # Persist human librarian reviews causally by (model, threshold_sig, episode_id) -> (decision, note, frame_index, reviewed_at)
         self._saved_reviews: dict[
             tuple[str, tuple[int, int, int, int], str], tuple[str, str, int, datetime]
@@ -119,6 +128,9 @@ class LibraryReplayEngine:
             rule_config=RuleConfig.c200_5min_replay(),
             default_model=default_m,
             accuracy_report=accuracy_report,
+            feedback_store=FalsePositiveFeedbackStore(
+                repo_root / "data/evolution/false_positive_reports"
+            ),
         )
 
     @property
@@ -185,6 +197,10 @@ class LibraryReplayEngine:
     def state_machine(self) -> AnomalyStateMachine:
         return self._sm
 
+    @property
+    def feedback_store(self) -> Optional[FalsePositiveFeedbackStore]:
+        return self._feedback_store
+
     def _apply_frame(self, pos: int) -> None:
         frame = self.frames[pos]
         at = datetime.fromisoformat(frame["timestamp"])
@@ -211,7 +227,12 @@ class LibraryReplayEngine:
 
             roi_spec = self._roi_seats.get(sid)
             depth_rank = int(roi_spec.get("depth_rank", 0)) if roi_spec else 0
-            allow_absence_alert = bool(roi_spec and depth_rank >= 44)
+            # All 105 monitored seats (FULL: -1/0/1/2, PARTIAL: -1/0/1) follow unified rules
+            allow_absence_alert = bool(
+                roi_spec and cov in (VisionCoverage.FULL, VisionCoverage.PARTIAL)
+            )
+            self._last_debounced[sid] = debounced
+            self._last_bookings[sid] = booking
             st = self._sm.step_seat(
                 seat_id=sid,
                 at=at,
@@ -247,11 +268,18 @@ class LibraryReplayEngine:
                     and tk.status in (TicketStatus.PENDING_VERIFY, TicketStatus.IN_GRACE)
                 ):
                     self._sm.review_ticket(tk.ticket_id, saved[0], saved[1], reviewed_at=saved[3])
+                    hist = self._seat_history.get(tk.seat_id)
+                    if hist and hist[-1].frame_index == frame_index:
+                        st_after = self._sm.realtime_states.get(tk.seat_id)
+                        if st_after is not None:
+                            hist[-1].anomaly_code = st_after.anomaly_code.value
 
     def reset(self) -> None:
         self._debouncer.reset()
         self._sm.reset()
         self._seat_history = {sid: [] for sid in self._seat_ids}
+        self._last_debounced.clear()
+        self._last_bookings.clear()
         self._current_pos = -1
 
     def jump_to(self, target_pos: int) -> dict[str, Any]:
@@ -315,6 +343,48 @@ class LibraryReplayEngine:
         self._current_pos = -1
         return self.jump_to(pos)
 
+    def _check_resolved_between_frames(
+        self, tk: VerifyTicket, start_frame: int, end_frame: int
+    ) -> Optional[str]:
+        """Inspect seat history strictly after `start_frame` up to `end_frame` so
+        cross-frame revocation matches causal replay if the episode resolved in between.
+        """
+        if end_frame <= start_frame:
+            return None
+        hist = self._seat_history.get(tk.seat_id, [])
+        for entry in hist:
+            if entry.frame_index <= start_frame or entry.frame_index > end_frame:
+                continue
+            token_changed = bool(
+                tk.reservation_token and entry.reservation_token != tk.reservation_token
+            )
+            if tk.anomaly_code in (AnomalyCode.CHECKED_IN_EMPTY, AnomalyCode.CHECKED_IN_LONG_LEAVE):
+                if entry.vision_state == VisionState.OCCUPIED.value and entry.confidence >= 0.35:
+                    return f"撤回人工终审后复核：期间（#{entry.frame_index:03d}）视觉已检出读者回座，自动消警"
+                if entry.booking_status != BookingStatus.CHECKED_IN.value or token_changed:
+                    return f"撤回人工终审后复核：期间（#{entry.frame_index:03d}）预约已变更或释放，自动消警"
+            elif tk.anomaly_code == AnomalyCode.UNRESERVED_ITEMS:
+                if (
+                    entry.vision_state not in (VisionState.ITEMS_ONLY.value, VisionState.UNCERTAIN.value)
+                    or entry.booking_status in (BookingStatus.CHECKED_IN.value, BookingStatus.TEMP_LEAVE.value)
+                ):
+                    return f"撤回人工终审后复核：期间（#{entry.frame_index:03d}）桌面物品已清理或座位已签入，自动消警"
+            elif tk.anomaly_code == AnomalyCode.UNRESERVED_PERSON:
+                if (
+                    entry.vision_state == VisionState.EMPTY.value
+                    or entry.booking_status
+                    in (BookingStatus.CHECKED_IN.value, BookingStatus.TEMP_LEAVE.value, BookingStatus.FREE.value)
+                    or token_changed
+                ):
+                    return f"撤回人工终审后复核：期间（#{entry.frame_index:03d}）占座冲突已解除或预约变更，自动消警"
+            elif tk.anomaly_code == AnomalyCode.LEFT_WITHOUT_TEMP_LEAVE:
+                if (
+                    entry.vision_state == VisionState.EMPTY.value
+                    or entry.booking_status in (BookingStatus.CHECKED_IN.value, BookingStatus.TEMP_LEAVE.value)
+                ):
+                    return f"撤回人工终审后复核：期间（#{entry.frame_index:03d}）遗留物品已清理或座位已签入，自动消警"
+        return None
+
     def review_ticket(
         self,
         ticket_id: str,
@@ -322,24 +392,130 @@ class LibraryReplayEngine:
         note: str = "",
         expected_episode_id: Optional[str] = None,
     ) -> VerifyTicket:
-        if expected_episode_id is not None:
-            matched = next((t for t in self._sm.tickets if t.ticket_id == ticket_id), None)
-            if matched is None:
-                raise KeyError(f"Unknown ticket_id: {ticket_id}")
-            if matched.episode_id != expected_episode_id:
-                raise ValueError(
-                    f"Ticket {ticket_id} episode mismatch (stale ticket after replay/rule update)"
-                )
+        clean_note = (note or "").strip()
+        if decision == "FALSE_POSITIVE" and not clean_note:
+            raise ValueError("误报驳回必须填写驳回原因")
+        matched = next((t for t in self._sm.tickets if t.ticket_id == ticket_id), None)
+        if matched is None:
+            raise KeyError(f"Unknown ticket_id: {ticket_id}")
+        if expected_episode_id is not None and matched.episode_id != expected_episode_id:
+            raise ValueError(
+                f"Ticket {ticket_id} episode mismatch (stale ticket after replay/rule update)"
+            )
+        if matched.status not in (TicketStatus.IN_GRACE, TicketStatus.PENDING_VERIFY):
+            raise ValueError(
+                f"Ticket {ticket_id} is already closed with status {matched.status.value}"
+            )
+        if decision not in ("CONFIRMED", "IGNORED", "FALSE_POSITIVE"):
+            raise ValueError(
+                f"Invalid decision {decision}; expected one of ['CONFIRMED', 'IGNORED', 'FALSE_POSITIVE']"
+            )
+
         cur_frame_idx = int(self.current_frame["frame_index"])
         cur_time = self.current_time
-        tk = self._sm.review_ticket(ticket_id, decision, note, reviewed_at=cur_time)
-        self._saved_reviews[(self._active_model, self._rule_threshold_sig(), tk.episode_id)] = (
+        review_key = (self._active_model, self._rule_threshold_sig(), matched.episode_id)
+        prev_saved = self._saved_reviews.get(review_key)
+
+        st_before = self._sm.realtime_states.get(matched.seat_id)
+        seat_snap_before = st_before.to_dict() if st_before is not None else {}
+
+        # Persist false-positive report BEFORE mutating in-memory ticket/apology state
+        if decision == "FALSE_POSITIVE" and self._feedback_store is not None:
+            ticket_payload = matched.to_dict()
+            ticket_payload["status"] = TicketStatus.FALSE_POSITIVE.value
+            ticket_payload["reviewer_decision"] = "FALSE_POSITIVE"
+            ticket_payload["reviewer_note"] = clean_note
+            ticket_payload["updated_at"] = cur_time.isoformat()
+            ticket_payload["closed_at"] = cur_time.isoformat()
+            self._feedback_store.record_false_positive(
+                ticket=ticket_payload,
+                reject_reason=clean_note,
+                active_model=self._active_model,
+                rule_thresholds=self.serialize_rule_thresholds(self._rule_config),
+                replay_timestamp=self.current_frame["timestamp"],
+                frame_index=cur_frame_idx,
+                seat_snapshot=seat_snap_before,
+            )
+        elif (
+            decision != "FALSE_POSITIVE"
+            and prev_saved is not None
+            and prev_saved[0] == "FALSE_POSITIVE"
+            and self._feedback_store is not None
+        ):
+            self._feedback_store.delete_for_ticket(
+                episode_id=matched.episode_id,
+                active_model=self._active_model,
+                rule_thresholds=self.serialize_rule_thresholds(self._rule_config),
+            )
+
+        tk = self._sm.review_ticket(ticket_id, decision, clean_note, reviewed_at=cur_time)
+        self._saved_reviews[review_key] = (
             decision,
-            note,
+            clean_note,
             cur_frame_idx,
             cur_time,
         )
+        hist = self._seat_history.get(tk.seat_id)
+        if hist and hist[-1].frame_index == cur_frame_idx:
+            st_after = self._sm.realtime_states.get(tk.seat_id)
+            if st_after is not None:
+                hist[-1].anomaly_code = st_after.anomaly_code.value
         return tk
+
+    def revoke_ticket_review(
+        self,
+        ticket_id: str,
+        expected_episode_id: Optional[str] = None,
+    ) -> tuple[VerifyTicket, int]:
+        matched = next((t for t in self._sm.tickets if t.ticket_id == ticket_id), None)
+        if matched is None:
+            raise KeyError(f"Unknown ticket_id: {ticket_id}")
+        if expected_episode_id is not None and matched.episode_id != expected_episode_id:
+            raise ValueError(
+                f"Ticket {ticket_id} episode mismatch (stale ticket after replay/rule update)"
+            )
+        was_false_positive = matched.status == TicketStatus.FALSE_POSITIVE
+        sid = matched.seat_id
+        prof = self._seat_profiles[sid]
+        cov = VisionCoverage(prof["vision_coverage"])
+        roi_spec = self._roi_seats.get(sid)
+        allow_absence_alert = bool(
+            roi_spec and cov in (VisionCoverage.FULL, VisionCoverage.PARTIAL)
+        )
+        cur_frame_idx = int(self.current_frame["frame_index"])
+        cur_time = self.current_time
+        booking = self._last_bookings.get(sid) or self._booking_adapter.get_all_booking_states(cur_time)[sid]
+        debounced = self._last_debounced.get(sid)
+
+        review_key = (self._active_model, self._rule_threshold_sig(), matched.episode_id)
+        prev_saved = self._saved_reviews.get(review_key)
+        reviewed_fidx = prev_saved[2] if prev_saved is not None else matched.frame_index
+        in_between_reason = self._check_resolved_between_frames(matched, reviewed_fidx, cur_frame_idx)
+
+        tk = self._sm.revoke_ticket_review(
+            ticket_id,
+            at=cur_time,
+            frame_index=cur_frame_idx,
+            coverage=cov,
+            booking=booking,
+            vision=debounced,
+            allow_absence_alert=allow_absence_alert,
+            resolved_in_between_reason=in_between_reason,
+        )
+        self._saved_reviews.pop(review_key, None)
+        deleted_reports = 0
+        if was_false_positive and self._feedback_store is not None:
+            deleted_reports = self._feedback_store.delete_for_ticket(
+                episode_id=tk.episode_id,
+                active_model=self._active_model,
+                rule_thresholds=self.serialize_rule_thresholds(self._rule_config),
+            )
+        hist = self._seat_history.get(sid)
+        if hist and hist[-1].frame_index == cur_frame_idx:
+            st_after = self._sm.realtime_states.get(sid)
+            if st_after is not None:
+                hist[-1].anomaly_code = st_after.anomaly_code.value
+        return tk, deleted_reports
 
     def get_seat_history(self, seat_id: str, window_min: int = 120) -> list[dict[str, Any]]:
         entries = self._seat_history.get(seat_id, [])
