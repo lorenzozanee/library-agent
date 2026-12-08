@@ -258,6 +258,10 @@ class ModelSwitchRequest(BaseModel):
     model: Literal["yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo11s_ft", "yolo11x_ft"]
 
 
+class ImageSourceSwitchRequest(BaseModel):
+    image_source: Literal["clean", "ai_restore"]
+
+
 class RuleThresholdsRequest(BaseModel):
     t1_min: int = Field(
         ..., ge=T1_MIN_BOUNDS[0], le=T1_MIN_BOUNDS[1], description="人占座（无约坐人）阈值（分钟）"
@@ -342,6 +346,8 @@ def health() -> dict[str, Any]:
     with _lock:
         return {
             "status": "ok",
+            "active_image_source": _engine.active_image_source,
+            "available_image_sources": _engine.available_image_sources,
             "active_model": _engine.active_model,
             "available_models": _engine.available_models,
             "total_frames": _engine.total_frames,
@@ -355,6 +361,8 @@ def get_meta() -> dict[str, Any]:
             "zone": "主馆二楼 C200-东区（E）",
             "date": "2026-10-29",
             "total_frames": _engine.total_frames,
+            "active_image_source": _engine.active_image_source,
+            "available_image_sources": _engine.available_image_sources,
             "available_models": _engine.available_models,
             "roi_config": _engine.roi_config,
             "rule_thresholds": _engine.serialize_rule_thresholds(_engine.rule_config),
@@ -394,6 +402,15 @@ def switch_vision_model(req: ModelSwitchRequest) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.post("/api/replay/image-source")
+def switch_vision_image_source(req: ImageSourceSwitchRequest) -> dict[str, Any]:
+    with _lock:
+        try:
+            return _engine.switch_image_source(req.image_source)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/replay/rules")
 def update_replay_rules(req: RuleThresholdsRequest) -> dict[str, Any]:
     with _lock:
@@ -408,26 +425,34 @@ def update_replay_rules(req: RuleThresholdsRequest) -> dict[str, Any]:
 
 
 @app.get("/api/frames/{frame_index}.jpg")
-def get_clean_frame(frame_index: int) -> FileResponse:
+def get_clean_frame(
+    frame_index: int,
+    source: Literal["clean", "ai_restore"] | None = Query(default=None),
+) -> FileResponse:
     with _lock:
-        if frame_index < 1 or frame_index > _engine.total_frames:
-            raise HTTPException(status_code=404, detail="Frame index out of range")
-        frame = _engine.frames[frame_index - 1]
-    cf = Path(frame["clean_file"])
-    img_path = cf if cf.is_absolute() else (REPO_ROOT / cf)
+        try:
+            img_path = _engine.get_frame_image_path(frame_index, image_source=source)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
     if not img_path.exists():
         raise HTTPException(status_code=404, detail="Frame image file not found")
-    return FileResponse(str(img_path), media_type="image/jpeg")
+    headers = {"Cache-Control": "no-store"} if source is None else None
+    return FileResponse(str(img_path), media_type="image/jpeg", headers=headers)
 
 
 @app.get("/api/evidence/{frame_index}/{seat_id}.jpg")
-def get_evidence_crop(frame_index: int, seat_id: str) -> Response:
+def get_evidence_crop(
+    frame_index: int,
+    seat_id: str,
+    source: Literal["clean", "ai_restore"] | None = Query(default=None),
+) -> Response:
     with _lock:
         try:
-            jpg_bytes = _engine.crop_seat_evidence_jpg(frame_index, seat_id)
+            jpg_bytes = _engine.crop_seat_evidence_jpg(frame_index, seat_id, image_source=source)
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail="Evidence image not found") from exc
-    return Response(content=jpg_bytes, media_type="image/jpeg")
+    headers = {"Cache-Control": "no-store"} if source is None else None
+    return Response(content=jpg_bytes, media_type="image/jpeg", headers=headers)
 
 
 @app.get("/api/seats/{seat_id}")
@@ -537,8 +562,13 @@ def get_false_positive_evidence_image(report_id: str) -> Response:
         if not ev_frame_idx or not ev_seat_id:
             raise HTTPException(status_code=404, detail="Evidence image not found")
         with _lock:
+            ev_source = ctx.get("image_source") or "clean"
+            if ev_source not in _engine.available_image_sources:
+                ev_source = None
             try:
-                jpg_bytes = _engine.crop_seat_evidence_jpg(ev_frame_idx, ev_seat_id)
+                jpg_bytes = _engine.crop_seat_evidence_jpg(
+                    ev_frame_idx, ev_seat_id, image_source=ev_source
+                )
             except (KeyError, FileNotFoundError, RuntimeError) as exc:
                 raise HTTPException(status_code=404, detail="Evidence image not found") from exc
         media_type = "image/jpeg"
@@ -605,6 +635,7 @@ def create_user_feedback(req: UserFeedbackCreateRequest, request: Request) -> di
             "page_route": req.page_route.strip()[:120],
             "active_view": req.active_view.strip()[:60],
             "viewport": req.viewport.strip()[:40],
+            "active_image_source": _engine.active_image_source,
             "active_model": _engine.active_model,
             "rule_thresholds": _engine.serialize_rule_thresholds(_engine.rule_config),
             "replay_timestamp": _engine.current_frame["timestamp"],

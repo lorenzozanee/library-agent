@@ -34,7 +34,14 @@ T1_MIN_BOUNDS = (5, 120)
 T2_MIN_BOUNDS = (5, 120)
 ABSENCE_MIN_BOUNDS = (5, 240)
 
-_EVIDENCE_REF_RE = re.compile(r"^/api/evidence/(\d+)/([A-Za-z0-9_-]+)\.jpg$")
+IMAGE_SOURCE_LABELS: dict[str, str] = {
+    "clean": "原始去水印",
+    "ai_restore": "AI 修复版",
+}
+
+_EVIDENCE_REF_RE = re.compile(
+    r"^/api/evidence/(\d+)/([A-Za-z0-9_-]+)\.jpg(?:\?source=(clean|ai_restore))?$"
+)
 
 
 def parse_evidence_ref(ref: Optional[str]) -> Optional[tuple[int, str]]:
@@ -77,6 +84,9 @@ class LibraryReplayEngine:
         rule_config: RuleConfig,
         default_model: str = "yolo11s",
         accuracy_report: dict[str, Any] | None = None,
+        vision_sources: dict[str, dict[str, dict[str, Any]]] | None = None,
+        accuracy_reports: dict[str, dict[str, Any]] | None = None,
+        default_image_source: str = "clean",
         feedback_store: Optional[FalsePositiveFeedbackStore] = None,
     ) -> None:
         self._repo_root = repo_root
@@ -85,13 +95,32 @@ class LibraryReplayEngine:
         self._seat_ids = sorted(self._seat_profiles.keys())
         self._roi_config = roi_config
         self._roi_seats = roi_config["seats"]
-        self._vision_models = vision_models
+        if vision_sources:
+            self._vision_sources = {
+                src: dict(models) for src, models in vision_sources.items() if models
+            }
+        else:
+            self._vision_sources = {"clean": dict(vision_models)}
+        self._active_image_source = (
+            default_image_source
+            if default_image_source in self._vision_sources
+            else next(iter(self._vision_sources))
+        )
+        self._vision_models = self._vision_sources[self._active_image_source]
         self._default_rule_config = rule_config
         self._rule_config = rule_config
-        self._accuracy_report = accuracy_report or {}
+        if accuracy_reports is not None:
+            self._accuracy_reports = {k: (v or {}) for k, v in accuracy_reports.items()}
+        else:
+            self._accuracy_reports = {self._active_image_source: accuracy_report or {}}
+        self._accuracy_report = self._accuracy_reports.get(self._active_image_source, {})
         self._feedback_store = feedback_store
 
-        self._active_model = default_model if default_model in vision_models else next(iter(vision_models))
+        self._active_model = (
+            default_model
+            if default_model in self._vision_models
+            else next(iter(self._vision_models))
+        )
         self._debouncer = SeatVisionDebouncer(rule_config)
         self._sm = AnomalyStateMachine(rule_config)
 
@@ -99,9 +128,9 @@ class LibraryReplayEngine:
         self._seat_history: dict[str, list[FrameHistoryEntry]] = {sid: [] for sid in self._seat_ids}
         self._last_debounced: dict[str, Optional[DebouncedVisionSnapshot]] = {}
         self._last_bookings: dict[str, BookingSnapshot] = {}
-        # Persist human librarian reviews causally by (model, threshold_sig, episode_id) -> (decision, note, frame_index, reviewed_at)
+        # Persist human librarian reviews causally by (image_source, model, threshold_sig, episode_id) -> (decision, note, frame_index, reviewed_at)
         self._saved_reviews: dict[
-            tuple[str, tuple[int, int, int, int], str], tuple[str, str, int, datetime]
+            tuple[str, str, tuple[int, int, int, int], str], tuple[str, str, int, datetime]
         ] = {}
 
         # Bootstrap at frame 0 (first frame of the day)
@@ -114,36 +143,65 @@ class LibraryReplayEngine:
         seat_profiles = json.loads((cleaned_dir / "c200_seat_profiles.json").read_text(encoding="utf-8"))
         roi_config = json.loads((cleaned_dir / "c200_roi_config.json").read_text(encoding="utf-8"))
 
-        vision_models: dict[str, dict[str, Any]] = {}
-        for m in ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo11s_ft", "yolo11x_ft"):
+        model_names = ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo11s_ft", "yolo11x_ft")
+        vision_sources: dict[str, dict[str, dict[str, Any]]] = {}
+        accuracy_reports: dict[str, dict[str, Any]] = {}
+
+        clean_models: dict[str, dict[str, Any]] = {}
+        for m in model_names:
             p = cleaned_dir / f"c200_vision_{m}.json"
             if p.exists():
-                vision_models[m] = json.loads(p.read_text(encoding="utf-8"))
-        if not vision_models:
+                clean_models[m] = json.loads(p.read_text(encoding="utf-8"))
+        if clean_models:
+            vision_sources["clean"] = clean_models
+            acc_path = cleaned_dir / "c200_vision_accuracy.json"
+            accuracy_reports["clean"] = json.loads(acc_path.read_text(encoding="utf-8")) if acc_path.exists() else {}
+
+        ai_models: dict[str, dict[str, Any]] = {}
+        for m in model_names:
+            p = cleaned_dir / f"c200_vision_ai_restore_{m}.json"
+            if p.exists():
+                ai_models[m] = json.loads(p.read_text(encoding="utf-8"))
+        if ai_models:
+            vision_sources["ai_restore"] = ai_models
+            ai_acc_path = cleaned_dir / "c200_vision_accuracy_ai_restore.json"
+            accuracy_reports["ai_restore"] = (
+                json.loads(ai_acc_path.read_text(encoding="utf-8")) if ai_acc_path.exists() else {}
+            )
+
+        if not vision_sources:
             raise FileNotFoundError(f"No c200_vision_*.json found in {cleaned_dir}")
 
-        accuracy_report: dict[str, Any] = {}
-        acc_path = cleaned_dir / "c200_vision_accuracy.json"
-        if acc_path.exists():
-            accuracy_report = json.loads(acc_path.read_text(encoding="utf-8"))
-
+        default_src = "clean" if "clean" in vision_sources else next(iter(vision_sources))
+        default_models = vision_sources[default_src]
         default_m = next(
-            (m for m in ("yolo11x_ft", "yolo11x", "yolo11s_ft", "yolo11s") if m in vision_models),
-            next(iter(vision_models)),
+            (m for m in ("yolo11x_ft", "yolo11x", "yolo11s_ft", "yolo11s") if m in default_models),
+            next(iter(default_models)),
         )
         return cls(
             repo_root=repo_root,
             booking_adapter=booking_adapter,
             seat_profiles=seat_profiles,
             roi_config=roi_config,
-            vision_models=vision_models,
+            vision_models=default_models,
+            vision_sources=vision_sources,
+            accuracy_reports=accuracy_reports,
+            default_image_source=default_src,
             rule_config=RuleConfig.c200_5min_replay(),
             default_model=default_m,
-            accuracy_report=accuracy_report,
+            accuracy_report=accuracy_reports.get(default_src),
             feedback_store=FalsePositiveFeedbackStore(
                 repo_root / "data/evolution/false_positive_reports"
             ),
         )
+
+    @property
+    def active_image_source(self) -> str:
+        return self._active_image_source
+
+    @property
+    def available_image_sources(self) -> list[str]:
+        return list(self._vision_sources.keys())
 
     @property
     def active_model(self) -> str:
@@ -273,7 +331,9 @@ class LibraryReplayEngine:
         if self._saved_reviews:
             rule_sig = self._rule_threshold_sig()
             for tk in self._sm.tickets:
-                saved = self._saved_reviews.get((self._active_model, rule_sig, tk.episode_id))
+                saved = self._saved_reviews.get(
+                    (self._active_image_source, self._active_model, rule_sig, tk.episode_id)
+                )
                 if (
                     saved
                     and frame_index >= saved[2]
@@ -315,6 +375,25 @@ class LibraryReplayEngine:
             return self.get_snapshot()
         pos = max(0, self._current_pos)
         self._active_model = model_name
+        self.reset()
+        return self.jump_to(pos)
+
+    def switch_image_source(self, source_name: str) -> dict[str, Any]:
+        if source_name not in self._vision_sources:
+            raise ValueError(
+                f"Unsupported image_source {source_name}; available={self.available_image_sources}"
+            )
+        if source_name == self._active_image_source:
+            return self.get_snapshot()
+        pos = max(0, self._current_pos)
+        self._active_image_source = source_name
+        self._vision_models = self._vision_sources[source_name]
+        self._accuracy_report = self._accuracy_reports.get(source_name, {})
+        if self._active_model not in self._vision_models:
+            self._active_model = next(
+                (m for m in ("yolo11x_ft", "yolo11x", "yolo11s_ft", "yolo11s") if m in self._vision_models),
+                next(iter(self._vision_models)),
+            )
         self.reset()
         return self.jump_to(pos)
 
@@ -426,7 +505,12 @@ class LibraryReplayEngine:
 
         cur_frame_idx = int(self.current_frame["frame_index"])
         cur_time = self.current_time
-        review_key = (self._active_model, self._rule_threshold_sig(), matched.episode_id)
+        review_key = (
+            self._active_image_source,
+            self._active_model,
+            self._rule_threshold_sig(),
+            matched.episode_id,
+        )
         prev_saved = self._saved_reviews.get(review_key)
 
         st_before = self._sm.realtime_states.get(matched.seat_id)
@@ -444,13 +528,16 @@ class LibraryReplayEngine:
             ev_frame_idx, ev_seat_id = parsed_ev if parsed_ev is not None else (cur_frame_idx, matched.seat_id)
             evidence_bytes: Optional[bytes] = None
             try:
-                evidence_bytes = self.crop_seat_evidence_jpg(ev_frame_idx, ev_seat_id)
+                evidence_bytes = self.crop_seat_evidence_jpg(
+                    ev_frame_idx, ev_seat_id, image_source=self._active_image_source
+                )
             except (KeyError, FileNotFoundError, RuntimeError):
                 evidence_bytes = None
             self._feedback_store.record_false_positive(
                 ticket=ticket_payload,
                 reject_reason=clean_note,
                 active_model=self._active_model,
+                image_source=self._active_image_source,
                 rule_thresholds=self.serialize_rule_thresholds(self._rule_config),
                 replay_timestamp=self.current_frame["timestamp"],
                 frame_index=cur_frame_idx,
@@ -467,6 +554,7 @@ class LibraryReplayEngine:
             self._feedback_store.delete_for_ticket(
                 episode_id=matched.episode_id,
                 active_model=self._active_model,
+                image_source=self._active_image_source,
                 rule_thresholds=self.serialize_rule_thresholds(self._rule_config),
             )
 
@@ -509,7 +597,12 @@ class LibraryReplayEngine:
         booking = self._last_bookings.get(sid) or self._booking_adapter.get_all_booking_states(cur_time)[sid]
         debounced = self._last_debounced.get(sid)
 
-        review_key = (self._active_model, self._rule_threshold_sig(), matched.episode_id)
+        review_key = (
+            self._active_image_source,
+            self._active_model,
+            self._rule_threshold_sig(),
+            matched.episode_id,
+        )
         prev_saved = self._saved_reviews.get(review_key)
         reviewed_fidx = prev_saved[2] if prev_saved is not None else matched.frame_index
         in_between_reason = self._check_resolved_between_frames(matched, reviewed_fidx, cur_frame_idx)
@@ -530,6 +623,7 @@ class LibraryReplayEngine:
             deleted_reports = self._feedback_store.delete_for_ticket(
                 episode_id=tk.episode_id,
                 active_model=self._active_model,
+                image_source=self._active_image_source,
                 rule_thresholds=self.serialize_rule_thresholds(self._rule_config),
             )
         hist = self._seat_history.get(sid)
@@ -561,21 +655,33 @@ class LibraryReplayEngine:
                 )
         return out
 
-    def crop_seat_evidence_jpg(self, frame_index: int, seat_id: str) -> bytes:
+    def get_frame_image_path(
+        self, frame_index: int, image_source: Optional[str] = None
+    ) -> Path:
+        src = image_source or self._active_image_source
+        if src not in self._vision_sources:
+            raise KeyError(f"Unsupported image_source: {src}")
+        src_models = self._vision_sources[src]
+        model_key = self._active_model if self._active_model in src_models else next(iter(src_models))
+        frames = src_models[model_key]["frames"]
+        if frame_index < 1 or frame_index > len(frames):
+            raise KeyError(f"Frame index out of range: {frame_index}")
+        cf = Path(frames[frame_index - 1]["clean_file"])
+        return cf if cf.is_absolute() else (self._repo_root / cf)
+
+    def crop_seat_evidence_jpg(
+        self, frame_index: int, seat_id: str, image_source: Optional[str] = None
+    ) -> bytes:
         """Crop unmasked single-seat evidence image around ROI polygon (no blur).
 
         Strictly rejects out-of-range frame indices or non-monitored seat IDs so
         full-room surveillance images are never exposed as seat evidence.
         """
-        if frame_index < 1 or frame_index > self.total_frames:
-            raise KeyError(f"Frame index out of range: {frame_index}")
         spec = self._roi_seats.get(seat_id)
         if spec is None:
             raise KeyError(f"Seat has no monitored camera ROI: {seat_id}")
 
-        frame = self.frames[frame_index - 1]
-        cf = Path(frame["clean_file"])
-        img_path = cf if cf.is_absolute() else (self._repo_root / cf)
+        img_path = self.get_frame_image_path(frame_index, image_source=image_source)
         img = cv2.imread(str(img_path))
         if img is None:
             raise FileNotFoundError(f"Frame image not found: {img_path}")
@@ -639,7 +745,13 @@ class LibraryReplayEngine:
             }
             seats_list.append(merged)
 
-        tickets = [t.to_dict() for t in reversed(self._sm.tickets)]
+        tickets = []
+        for t in reversed(self._sm.tickets):
+            td = t.to_dict()
+            ref = td.get("evidence_img_ref")
+            if isinstance(ref, str) and ref.startswith("/api/evidence/") and "?source=" not in ref:
+                td["evidence_img_ref"] = f"{ref}?source={self._active_image_source}"
+            tickets.append(td)
         pending_verify_count = sum(1 for t in self._sm.tickets if t.status == TicketStatus.PENDING_VERIFY)
         in_grace_count = sum(1 for t in self._sm.tickets if t.status == TicketStatus.IN_GRACE)
 
@@ -649,6 +761,11 @@ class LibraryReplayEngine:
             frame_acc = model_acc["per_frame"][str(frame["frame_index"])]
 
         return {
+            "active_image_source": self._active_image_source,
+            "available_image_sources": self.available_image_sources,
+            "image_source_labels": {
+                src: IMAGE_SOURCE_LABELS.get(src, src) for src in self.available_image_sources
+            },
             "active_model": self._active_model,
             "available_models": self.available_models,
             "model_avg_ms": self._vision_models[self._active_model].get("avg_ms_per_frame"),
@@ -669,7 +786,7 @@ class LibraryReplayEngine:
             "total_frames": self.total_frames,
             "frame_index": frame["frame_index"],
             "timestamp": frame["timestamp"],
-            "image_url": f"/api/frames/{frame['frame_index']}.jpg",
+            "image_url": f"/api/frames/{frame['frame_index']}.jpg?source={self._active_image_source}",
             "rule_thresholds": self.serialize_rule_thresholds(self._rule_config),
             "default_rule_thresholds": self.serialize_rule_thresholds(self._default_rule_config),
             "detections": frame["detections"],
