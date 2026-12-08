@@ -59,7 +59,7 @@
     const mSig = (snap.messages || [])
       .map((m) => `${m.message_id}:${m.auto_resolved_at || ""}`)
       .join("|");
-    return `${snap.pos}|${snap.active_model}|${th.t1_min}-${th.t2_min}-${th.absence_min}|${tSig}|${mSig}`;
+    return `${snap.pos}|${snap.active_image_source || "clean"}|${snap.active_model}|${th.t1_min}-${th.t2_min}-${th.absence_min}|${tSig}|${mSig}`;
   }
 
   // Serialize state-mutating replay requests so server `_lock` always observes exact client order
@@ -289,6 +289,19 @@
     $("frameSlider").value = String(snap.pos);
 
     renderModelSwitch(snap.available_models, snap.active_model);
+    renderImageSourceSwitch(
+      snap.available_image_sources,
+      snap.active_image_source,
+      snap.image_source_labels
+    );
+    const activeSourceLabel =
+      (snap.image_source_labels && snap.image_source_labels[snap.active_image_source]) ||
+      IMAGE_SOURCE_LABEL[snap.active_image_source] ||
+      "原始去水印";
+    const camMeta = $("cameraMetaText");
+    if (camMeta) {
+      camMeta.textContent = `${activeSourceLabel} · 实时叠加 ROI 与检测框`;
+    }
 
     document.querySelectorAll("#highlightsStrip .hl-chip").forEach((chip) => {
       chip.classList.toggle("active", Number(chip.dataset.pos) === snap.pos);
@@ -759,8 +772,7 @@
         const canReview = tk.status === "PENDING_VERIFY" || tk.status === "IN_GRACE";
         const canRevoke = ["CONFIRMED", "IGNORED", "FALSE_POSITIVE"].includes(tk.status);
         const safeRef =
-          typeof tk.evidence_img_ref === "string" &&
-          /^\/api\/evidence\/\d+\/[A-Za-z0-9_-]+\.jpg$/.test(tk.evidence_img_ref)
+          typeof tk.evidence_img_ref === "string" && EVIDENCE_REF_RE.test(tk.evidence_img_ref)
             ? escapeHtml(tk.evidence_img_ref)
             : "";
         const safeSeat = escapeHtml(tk.seat_id);
@@ -2400,6 +2412,35 @@
         }
       } catch (err) {
         console.error("Model switch failed:", err);
+      }
+    });
+  }
+
+  function switchImageSource(sourceName) {
+    if (!sourceName) return;
+    stopPlay();
+    const seq = ++state.reqSeq;
+    enqueueReplayMutation(async () => {
+      if (seq !== state.reqSeq) return;
+      try {
+        const snap = await apiJson("/api/replay/image-source", {
+          method: "POST",
+          body: JSON.stringify({ image_source: sourceName }),
+        });
+        if (seq !== state.reqSeq) return;
+        state.snap = snap;
+        renderAll();
+        if (state.modalOpen && state.highlightedSeat) {
+          openSeatModal(state.highlightedSeat);
+        }
+        const lbl =
+          (snap.image_source_labels && snap.image_source_labels[snap.active_image_source]) ||
+          IMAGE_SOURCE_LABEL[snap.active_image_source] ||
+          sourceName;
+        showToast(`已切换至「${lbl}」画面与识别结果`);
+      } catch (err) {
+        console.error("Image source switch failed:", err);
+        showToast("画面版本切换失败，请稍后重试", 4000);
       }
     });
   }
