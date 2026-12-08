@@ -277,6 +277,90 @@ class TestToolsAndAgent(unittest.TestCase):
             )
             self.assertEqual(r_restore.status_code, 200)
 
+    @unittest.skipUnless(
+        (REPO_ROOT / "data/cleaned/c200_vision_yolo11x.json").exists(),
+        "Real C200 cleaned vision files not present",
+    )
+    def test_api_false_positive_reason_revoke_evolution_and_portal_routes(self) -> None:
+        import tempfile
+        from fastapi.testclient import TestClient
+        import api.app as api_app
+        from core.feedback_store import FalsePositiveFeedbackStore
+
+        client = TestClient(api_app.app)
+        orig_store = api_app._engine._feedback_store
+        orig_pos = api_app._engine.current_pos
+        with tempfile.TemporaryDirectory() as td:
+            api_app._engine._feedback_store = FalsePositiveFeedbackStore(Path(td))
+            try:
+                # Portal routes /staff and /reader
+                for route in ("/staff", "/reader"):
+                    r = client.get(route)
+                    self.assertEqual(r.status_code, 200)
+                    self.assertIn("text/html", r.headers.get("content-type", ""))
+
+                # Reader query includes suggested_slot for booking map
+                recs = api_app._registry.execute(
+                    "reader",
+                    "query_available_seats",
+                    {"start_time": "14:45", "duration_hours": 3.0, "limit": 3},
+                )
+                self.assertTrue(recs["recommendations"])
+                self.assertIn("suggested_slot", recs["recommendations"][0])
+
+                # Jump to 14:45 peak and test FALSE_POSITIVE reason requirement + persistence + revoke deletion
+                snap = client.post("/api/replay/jump", json={"pos": 79}).json()
+                open_tks = [t for t in snap["tickets"] if t["status"] == "PENDING_VERIFY"]
+                self.assertTrue(open_tks)
+                target = open_tks[0]
+
+                # Empty reason must fail 400
+                r_empty = client.post(
+                    f"/api/tickets/{target['ticket_id']}/review",
+                    json={"decision": "FALSE_POSITIVE", "note": "   ", "episode_id": target["episode_id"]},
+                )
+                self.assertEqual(r_empty.status_code, 400)
+
+                # Valid FALSE_POSITIVE stores report in server evolution queue
+                r_fp = client.post(
+                    f"/api/tickets/{target['ticket_id']}/review",
+                    json={
+                        "decision": "FALSE_POSITIVE",
+                        "note": "馆员现场核验为固定设施误检",
+                        "episode_id": target["episode_id"],
+                    },
+                )
+                self.assertEqual(r_fp.status_code, 200)
+                self.assertEqual(r_fp.json()["ticket"]["status"], "FALSE_POSITIVE")
+
+                r_list = client.get("/api/evolution/false-positives?status=PENDING")
+                self.assertEqual(r_list.status_code, 200)
+                self.assertEqual(r_list.json()["count"], 1)
+                report_id = r_list.json()["reports"][0]["report_id"]
+
+                # Resolve endpoint works
+                r_res = client.post(
+                    f"/api/evolution/false-positives/{report_id}/resolve",
+                    json={"status": "RESOLVED", "resolution": "已优化"},
+                )
+                self.assertEqual(r_res.status_code, 200)
+                self.assertEqual(r_res.json()["report"]["evolution_status"], "RESOLVED")
+
+                # Revoking FALSE_POSITIVE restores ticket at current frame AND deletes persisted report
+                r_rev = client.post(
+                    f"/api/tickets/{target['ticket_id']}/revoke",
+                    json={"episode_id": target["episode_id"]},
+                )
+                self.assertEqual(r_rev.status_code, 200)
+                self.assertEqual(r_rev.json()["deleted_false_positive_reports"], 1)
+                self.assertEqual(r_rev.json()["ticket"]["status"], "PENDING_VERIFY")
+
+                r_list_after = client.get("/api/evolution/false-positives?status=ALL")
+                self.assertEqual(r_list_after.json()["count"], 0)
+            finally:
+                api_app._engine._feedback_store = orig_store
+                api_app._engine.jump_to(orig_pos)
+
 
 if __name__ == "__main__":
     unittest.main()

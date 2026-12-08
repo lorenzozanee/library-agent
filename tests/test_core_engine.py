@@ -729,6 +729,231 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
                 )
                 self.assertEqual(st.anomaly_code, exp)
 
+    def test_false_positive_sends_idempotent_apology_only_when_reminded(self) -> None:
+        """Req 6: False-positive rejection sends apology mentioning trial/dev stage iff reader was reminded."""
+        cfg = RuleConfig.c200_5min_replay()
+        db = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+        t0 = datetime(2026, 10, 29, 10, 0, 0)
+
+        # Case A: EP34 reminded -> IN_GRACE -> PENDING_VERIFY -> FALSE_POSITIVE -> apology sent
+        for mins, fidx in ((0, 1), (45, 10), (55, 12)):
+            tm = t0 + timedelta(minutes=mins)
+            v = db.update(VisionSample("S_AP1", tm, VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+            sm.step_seat(
+                seat_id="S_AP1", at=tm, frame_index=fidx, coverage=VisionCoverage.FULL,
+                booking=BookingSnapshot("S_AP1", tm, BookingStatus.CHECKED_IN, t0, "R_AP1", "U_AP1"),
+                vision=v,
+            )
+        tk_ep34 = sm.tickets[0]
+        self.assertEqual(tk_ep34.status, TicketStatus.PENDING_VERIFY)
+        self.assertEqual(len(sm.messages), 1)
+        self.assertEqual(sm.messages[0].message_kind, "REMINDER")
+
+        t_rev = t0 + timedelta(minutes=56)
+        sm.review_ticket(tk_ep34.ticket_id, "FALSE_POSITIVE", "读者低头伏案被隔板遮挡", reviewed_at=t_rev)
+        apologies = [m for m in sm.messages if m.message_kind == "APOLOGY"]
+        self.assertEqual(len(apologies), 1)
+        self.assertEqual(apologies[0].recipient_token, "R_AP1")
+        self.assertIn("开发和试运营阶段", apologies[0].content)
+        self.assertIn("致歉", apologies[0].title)
+        self.assertIsNotNone(sm.messages[0].auto_resolved_at)
+
+        # Revoke and re-reject FALSE_POSITIVE -> apology must remain idempotent (still 1)
+        v_still = db.update(VisionSample("S_AP1", t_rev, VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+        sm.revoke_ticket_review(
+            tk_ep34.ticket_id,
+            at=t_rev,
+            frame_index=12,
+            coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S_AP1", t_rev, BookingStatus.CHECKED_IN, t0, "R_AP1", "U_AP1"),
+            vision=v_still,
+        )
+        self.assertEqual(tk_ep34.status, TicketStatus.PENDING_VERIFY)
+        sm.review_ticket(tk_ep34.ticket_id, "FALSE_POSITIVE", "再次确认误报", reviewed_at=t_rev + timedelta(minutes=1))
+        self.assertEqual(len([m for m in sm.messages if m.message_kind == "APOLOGY"]), 1)
+
+        # Case B: EP2 (unreserved items) never reminded a student -> FALSE_POSITIVE sends NO apology
+        for mins, fidx in ((0, 1), (15, 4)):
+            tm = t0 + timedelta(minutes=mins)
+            v = db.update(VisionSample("S_AP2", tm, VisionState.ITEMS_ONLY, 0.8), VisionCoverage.FULL)
+            sm.step_seat(
+                seat_id="S_AP2", at=tm, frame_index=fidx, coverage=VisionCoverage.FULL,
+                booking=BookingSnapshot("S_AP2", tm, BookingStatus.FREE),
+                vision=v,
+            )
+        tk_ep2 = [t for t in sm.tickets if t.seat_id == "S_AP2"][0]
+        msg_cnt_before = len(sm.messages)
+        sm.review_ticket(tk_ep2.ticket_id, "FALSE_POSITIVE", "桌面固定灯具误检", reviewed_at=t0 + timedelta(minutes=16))
+        self.assertEqual(len(sm.messages), msg_cnt_before)
+
+    def test_revoke_ticket_review_evaluates_live_state_active_vs_resolved(self) -> None:
+        """Req 5: Revoking CONFIRMED/IGNORED/FALSE_POSITIVE checks live state at revoke time."""
+        cfg = RuleConfig.c200_5min_replay()
+        db = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+        t0 = datetime(2026, 10, 29, 10, 0, 0)
+
+        # Open an EP34 ticket on S_REV1
+        for mins, fidx in ((0, 1), (45, 10), (55, 12)):
+            tm = t0 + timedelta(minutes=mins)
+            v = db.update(VisionSample("S_REV1", tm, VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+            sm.step_seat(
+                seat_id="S_REV1", at=tm, frame_index=fidx, coverage=VisionCoverage.FULL,
+                booking=BookingSnapshot("S_REV1", tm, BookingStatus.CHECKED_IN, t0, "R_REV1", "U_REV1"),
+                vision=v,
+            )
+        tk = sm.tickets[0]
+        sm.review_ticket(tk.ticket_id, "CONFIRMED", "已处置", reviewed_at=t0 + timedelta(minutes=55))
+        self.assertEqual(tk.status, TicketStatus.CONFIRMED)
+        self.assertEqual(sm.realtime_states["S_REV1"].anomaly_code, AnomalyCode.NORMAL)
+
+        # Revoke at +60m while seat is STILL empty -> restored to PENDING_VERIFY with updated duration/frame
+        t60 = t0 + timedelta(minutes=60)
+        v60 = db.update(VisionSample("S_REV1", t60, VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+        b60 = BookingSnapshot("S_REV1", t60, BookingStatus.CHECKED_IN, t0, "R_REV1", "U_REV1")
+        sm.step_seat(seat_id="S_REV1", at=t60, frame_index=13, coverage=VisionCoverage.FULL, booking=b60, vision=v60)
+        rev1 = sm.revoke_ticket_review(
+            tk.ticket_id, at=t60, frame_index=13, coverage=VisionCoverage.FULL, booking=b60, vision=v60
+        )
+        self.assertEqual(rev1.status, TicketStatus.PENDING_VERIFY)
+        self.assertEqual(rev1.frame_index, 13)
+        self.assertAlmostEqual(rev1.duration_min, 60.0, delta=0.5)
+        self.assertEqual(sm.realtime_states["S_REV1"].active_ticket_id, tk.ticket_id)
+        self.assertEqual(sm.realtime_states["S_REV1"].anomaly_code, AnomalyCode.CHECKED_IN_EMPTY)
+
+        # Ignore it, then reader returns at +65m -> revoke must transition to AUTO_RESOLVED (not false PENDING_VERIFY)
+        sm.review_ticket(tk.ticket_id, "IGNORED", "暂不处理", reviewed_at=t60)
+        t65 = t0 + timedelta(minutes=65)
+        v65 = db.update(VisionSample("S_REV1", t65, VisionState.OCCUPIED, 0.92), VisionCoverage.FULL)
+        b65 = BookingSnapshot("S_REV1", t65, BookingStatus.CHECKED_IN, t0, "R_REV1", "U_REV1")
+        sm.step_seat(seat_id="S_REV1", at=t65, frame_index=14, coverage=VisionCoverage.FULL, booking=b65, vision=v65)
+        rev2 = sm.revoke_ticket_review(
+            tk.ticket_id, at=t65, frame_index=14, coverage=VisionCoverage.FULL, booking=b65, vision=v65
+        )
+        self.assertEqual(rev2.status, TicketStatus.AUTO_RESOLVED)
+        self.assertIsNone(sm.realtime_states["S_REV1"].active_ticket_id)
+        self.assertEqual(sm.realtime_states["S_REV1"].anomaly_code, AnomalyCode.NORMAL)
+
+        # AUTO_RESOLVED ticket cannot be revoked
+        with self.assertRaises(ValueError):
+            sm.revoke_ticket_review(
+                tk.ticket_id, at=t65, frame_index=14, coverage=VisionCoverage.FULL, booking=b65, vision=v65
+            )
+
+    def test_feedback_store_record_delete_and_resolve(self) -> None:
+        """Req 4 & 5: Persistent server false-positive store records, lists, resolves, and deletes on revoke."""
+        import tempfile
+        from core.feedback_store import FalsePositiveFeedbackStore
+
+        with tempfile.TemporaryDirectory() as td:
+            store = FalsePositiveFeedbackStore(Path(td))
+            rec = store.record_false_positive(
+                ticket={"ticket_id": "TK-0003", "episode_id": "EP2-LC2-E-007-1", "seat_id": "LC2-E-007"},
+                reject_reason="007 桌面发光条是固定桌面照灯，不是物品",
+                active_model="yolo11x",
+                rule_thresholds={"t1_min": 10, "t2_min": 15, "t3_min": 45, "t4_min": 45},
+                replay_timestamp="2026-10-29T11:53:18",
+                frame_index=46,
+            )
+            self.assertEqual(rec["evolution_status"], "PENDING")
+            pending = store.list_reports(status="PENDING")
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["reject_reason"], "007 桌面发光条是固定桌面照灯，不是物品")
+
+            updated = store.update_evolution_status(
+                rec["report_id"], "RESOLVED", resolution="已剔除 suitcase 灯条误检类", report_file="evolution_report_20261209.html"
+            )
+            self.assertEqual(updated["evolution_status"], "RESOLVED")
+            self.assertEqual(len(store.list_reports(status="PENDING")), 0)
+            self.assertEqual(len(store.list_reports(status="RESOLVED")), 1)
+
+            deleted = store.delete_for_ticket(
+                episode_id="EP2-LC2-E-007-1",
+                active_model="yolo11x",
+                rule_thresholds={"t1_min": 10, "t2_min": 15, "t3_min": 45, "t4_min": 45},
+            )
+            self.assertEqual(deleted, 1)
+            self.assertEqual(len(store.list_reports(status="ALL")), 0)
+
+    @unittest.skipUnless(
+        (REPO_ROOT / "data/cleaned/c200_vision_yolo11x.json").exists(),
+        "Real C200 cleaned vision files not present",
+    )
+    def test_seat_007_lamp_no_false_positive_and_seat_028_far_absence_enabled(self) -> None:
+        """Req 1 & 2: LC2-E-007 desk lamp produces no false item ticket; far seat LC2-E-028 triggers anomaly 3."""
+        engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
+        snap46 = engine.jump_to(45)
+        st007 = next(s for s in snap46["seats"] if s["seat_id"] == "LC2-E-007")
+        self.assertEqual(st007["vision_state"], 0)
+        self.assertEqual(st007["anomaly_code"], 0)
+        self.assertEqual([t for t in snap46["tickets"] if t["seat_id"] == "LC2-E-007"], [])
+
+        engine.switch_model("yolo11s")
+        snap162 = engine.jump_to(161)
+        st028 = next(s for s in snap162["seats"] if s["seat_id"] == "LC2-E-028")
+        self.assertEqual(st028["booking_status"], "CHECKED_IN")
+        self.assertEqual(st028["vision_state"], 0)
+        self.assertEqual(st028["anomaly_code"], AnomalyCode.CHECKED_IN_EMPTY.value)
+
+    def test_anomaly5_false_positive_apologizes_to_both_readers_idempotently(self) -> None:
+        """Req 6 (Anomaly 5): False-positive rejection apologizes to both original and new readers."""
+        cfg = RuleConfig.c200_5min_replay()
+        db = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+        t0 = datetime(2026, 10, 29, 11, 20, 0)
+        v0 = db.update(VisionSample("S_A5", t0, VisionState.OCCUPIED, 0.9), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="S_A5", at=t0, frame_index=1, coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S_A5", t0, BookingStatus.CHECKED_IN, t0, "R_OLD", "U_OLD"),
+            vision=v0,
+        )
+        t1 = t0 + timedelta(minutes=5)
+        v1 = db.update(VisionSample("S_A5", t1, VisionState.ITEMS_ONLY, 0.9), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="S_A5", at=t1, frame_index=2, coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot("S_A5", t1, BookingStatus.RESERVED_UNCHECKED, t1, "R_NEW", "U_NEW", t1),
+            vision=v1,
+        )
+        self.assertEqual(len(sm.tickets), 1)
+        self.assertEqual(len(sm.messages), 2)
+        sm.review_ticket(sm.tickets[0].ticket_id, "FALSE_POSITIVE", "桌面无遗留物", reviewed_at=t1)
+        apologies = [m for m in sm.messages if m.message_kind == "APOLOGY"]
+        self.assertEqual(len(apologies), 2)
+        self.assertEqual({m.recipient_role for m in apologies}, {"ORIGINAL_READER", "NEW_READER"})
+        for ap in apologies:
+            self.assertIn("开发和试运营阶段", ap.content)
+
+    def test_cross_frame_revoke_detects_intermediate_resolution(self) -> None:
+        """P1-1 fix: Revoking a reviewed ticket after an intermediate return frame auto-resolves it."""
+        cfg = RuleConfig.c200_5min_replay()
+        db = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+        t0 = datetime(2026, 10, 29, 10, 0, 0)
+        for mins, fidx in ((0, 1), (45, 10), (55, 12)):
+            tm = t0 + timedelta(minutes=mins)
+            v = db.update(VisionSample("S_MID", tm, VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+            sm.step_seat(
+                seat_id="S_MID", at=tm, frame_index=fidx, coverage=VisionCoverage.FULL,
+                booking=BookingSnapshot("S_MID", tm, BookingStatus.CHECKED_IN, t0, "R_MID", "U_MID"),
+                vision=v,
+            )
+        tk = sm.tickets[0]
+        sm.review_ticket(tk.ticket_id, "IGNORED", "暂不处置", reviewed_at=t0 + timedelta(minutes=55))
+        t65 = t0 + timedelta(minutes=65)
+        v65 = db.update(VisionSample("S_MID", t65, VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+        b65 = BookingSnapshot("S_MID", t65, BookingStatus.CHECKED_IN, t0, "R_MID", "U_MID")
+        res = sm.revoke_ticket_review(
+            tk.ticket_id,
+            at=t65,
+            frame_index=14,
+            coverage=VisionCoverage.FULL,
+            booking=b65,
+            vision=v65,
+            resolved_in_between_reason="撤回人工终审后复核：期间（#013）视觉已检出读者回座，自动消警",
+        )
+        self.assertEqual(res.status, TicketStatus.AUTO_RESOLVED)
+
 
 if __name__ == "__main__":
     unittest.main()
