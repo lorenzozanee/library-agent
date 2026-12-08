@@ -152,6 +152,10 @@ html, body {
   white-space: nowrap;
 }
 
+.seg-btn.is-ft {
+  color: var(--emerald);
+}
+
 .seg-btn.active {
   background: #fff;
   color: var(--sjtu);
@@ -308,8 +312,13 @@ html, body {
   padding-top: 8px;
   border-top: 1px dashed var(--border);
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(126px, 1fr));
   gap: 6px;
+}
+
+.bench-pill.is-ft {
+  border-color: #a7f3d0;
+  background: #f0fdf4;
 }
 
 .bench-pill {

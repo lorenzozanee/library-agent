@@ -132,6 +132,49 @@
     return out.join("");
   }
 
+  const MODEL_ORDER = ["yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo11s_ft", "yolo11x_ft"];
+  const MODEL_SHORT = {
+    yolo11n: "11n",
+    yolo11s: "11s",
+    yolo11m: "11m",
+    yolo11l: "11l",
+    yolo11x: "11x",
+    yolo11s_ft: "11s-FT",
+    yolo11x_ft: "11x-FT",
+  };
+  const MODEL_DISPLAY = {
+    yolo11n: "YOLO11N",
+    yolo11s: "YOLO11S",
+    yolo11m: "YOLO11M",
+    yolo11l: "YOLO11L",
+    yolo11x: "YOLO11X",
+    yolo11s_ft: "YOLO11S-FT",
+    yolo11x_ft: "YOLO11X-FT",
+  };
+
+  function renderModelSwitch(availableModels, activeModel) {
+    const sw = $("modelSwitch");
+    if (!sw) return;
+    const avail = Array.isArray(availableModels) && availableModels.length ? availableModels : [];
+    const ordered = MODEL_ORDER.filter((m) => avail.includes(m));
+    const key = ordered.join(",");
+    if (sw.dataset.renderedModels !== key) {
+      sw.dataset.renderedModels = key;
+      sw.innerHTML = ordered
+        .map((m) => {
+          const isFt = m.endsWith("_ft");
+          return `<button class="seg-btn${isFt ? " is-ft" : ""}" data-model="${escapeHtml(m)}">${escapeHtml(MODEL_SHORT[m] || m)}</button>`;
+        })
+        .join("");
+      sw.querySelectorAll(".seg-btn").forEach((btn) => {
+        btn.addEventListener("click", () => switchVisionModel(btn.dataset.model));
+      });
+    }
+    sw.querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.model === activeModel);
+    });
+  }
+
   // ==================== Render Header & KPIs ====================
   function renderHeaderAndKpi() {
     const snap = state.snap;
@@ -141,9 +184,7 @@
     $("welcomeClock").textContent = snap.timestamp.slice(11, 16);
     $("frameSlider").value = String(snap.pos);
 
-    document.querySelectorAll("#modelSwitch .seg-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.model === snap.active_model);
-    });
+    renderModelSwitch(snap.available_models, snap.active_model);
 
     document.querySelectorAll("#highlightsStrip .hl-chip").forEach((chip) => {
       chip.classList.toggle("active", Number(chip.dataset.pos) === snap.pos);
@@ -177,25 +218,29 @@
     $("kpiPending").textContent = String(sum.pending_verify_tickets);
     $("kpiGrace").textContent = `宽限观察中 ${sum.in_grace_tickets} · 绝不自动扣分`;
     $("kpiReminders").textContent = String(sum.total_reminders_sent);
-    $("kpiModelSpeed").textContent = `单次幂等 · ${snap.active_model.toUpperCase()} (${snap.model_avg_ms || "--"}ms/帧)`;
+    const activeLabel = MODEL_DISPLAY[snap.active_model] || snap.active_model.toUpperCase();
+    $("kpiModelSpeed").textContent = `单次幂等 · ${activeLabel} (${snap.model_avg_ms || "--"}ms/帧)`;
 
     $("ticketCountBadge").textContent = String(sum.pending_verify_tickets);
     $("inboxCountBadge").textContent = String(sum.total_reminders_sent);
 
-    // Render 5-model accuracy comparison strip
+    // Render multi-model accuracy comparison strip (5 baselines + fine-tuned models side-by-side)
     const bench = $("modelBenchStrip");
     if (bench && snap.all_models_accuracy) {
-      const order = ["yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x"];
-      bench.innerHTML = order
+      bench.innerHTML = MODEL_ORDER
         .filter((m) => (snap.available_models || []).includes(m))
         .map((m) => {
           const info = snap.all_models_accuracy[m] || {};
           const accText = typeof info.accuracy === "number" ? `${(info.accuracy * 100).toFixed(1)}%` : "--";
+          const valText = typeof info.val_accuracy === "number" ? `留出${(info.val_accuracy * 100).toFixed(0)}%` : "";
           const coreText = typeof info.core_accuracy === "number" ? `核心${(info.core_accuracy * 100).toFixed(0)}%` : "";
+          const subTag = valText || coreText;
           const msText = info.avg_ms_per_frame ? `${info.avg_ms_per_frame}ms` : "--";
-          return `<button class="bench-pill ${m === snap.active_model ? "active" : ""}" data-switch-model="${m}">
-            <strong>${m.toUpperCase()} · ${accText}</strong>
-            <span>${coreText ? coreText + " · " : ""}${msText}</span>
+          const isFt = m.endsWith("_ft");
+          const disp = MODEL_DISPLAY[m] || m.toUpperCase();
+          return `<button class="bench-pill ${m === snap.active_model ? "active" : ""} ${isFt ? "is-ft" : ""}" data-switch-model="${escapeHtml(m)}">
+            <strong>${escapeHtml(disp)} · ${escapeHtml(accText)}</strong>
+            <span>${subTag ? escapeHtml(subTag) + " · " : ""}${escapeHtml(msText)}</span>
           </button>`;
         })
         .join("");

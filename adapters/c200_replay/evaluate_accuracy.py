@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-ALL_MODELS = ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x")
+ALL_MODELS = ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo11s_ft", "yolo11x_ft")
 
 
 def _compute_f1(tp: int, fp: int, fn: int) -> float:

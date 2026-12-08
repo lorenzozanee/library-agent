@@ -66,7 +66,7 @@ class StepRequest(BaseModel):
 
 
 class ModelSwitchRequest(BaseModel):
-    model: Literal["yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x"]
+    model: Literal["yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo11s_ft", "yolo11x_ft"]
 
 
 class TicketReviewRequest(BaseModel):

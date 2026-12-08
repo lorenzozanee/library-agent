@@ -14,7 +14,8 @@ import numpy as np
 from adapters.c200_replay.booking_adapter import C200ReplayBookingAdapter
 from core.models import BookingStatus, VisionState
 
-ALL_YOLO11_MODELS = ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x")
+ALL_YOLO11_MODELS = ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo11s_ft", "yolo11x_ft")
+BASELINE_YOLO11_MODELS = ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x")
 
 PERSON_CLASS_ID = 0
 ITEM_CLASS_IDS = {
@@ -460,7 +461,14 @@ class FixedCameraResidualContext:
         return seat_states
 
 
-def _extract_preds(preds_obj: Any, ox: int = 0, oy: int = 0) -> list[dict[str, Any]]:
+def _is_custom_two_class_model(model: Any) -> bool:
+    names = getattr(model, "names", None) or {}
+    if isinstance(names, list):
+        names = {i: n for i, n in enumerate(names)}
+    return len(names) == 2 and str(names.get(0, "")).lower() == "person"
+
+
+def _extract_preds(preds_obj: Any, ox: int = 0, oy: int = 0, is_two_class: bool = False) -> list[dict[str, Any]]:
     dets: list[dict[str, Any]] = []
     if preds_obj.boxes is None or len(preds_obj.boxes) == 0:
         return dets
@@ -470,6 +478,8 @@ def _extract_preds(preds_obj: Any, ox: int = 0, oy: int = 0) -> list[dict[str, A
     for box, cf, cl in zip(xyxy, confs, clss):
         if cl == PERSON_CLASS_ID:
             cat, lbl = "person", "person"
+        elif is_two_class:
+            cat, lbl = "personal_item", "personal_item"
         else:
             cat, lbl = "personal_item", ITEM_CLASS_IDS.get(int(cl), str(cl))
         dets.append(
@@ -534,17 +544,19 @@ def run_model_baseline(
     imgsz: int = 1280,
     device: str = "mps",
     use_tiles: bool = True,
+    use_residual: bool = True,
     residual_ctx: FixedCameraResidualContext | None = None,
 ) -> dict[str, Any]:
     from ultralytics import YOLO
 
     model = YOLO(str(weights_path))
+    is_two_class = _is_custom_two_class_model(model)
     roi_seats = roi_cfg["seats"]
     if residual_ctx is None:
         residual_ctx = FixedCameraResidualContext(manifest, roi_seats, repo_root)
     else:
         residual_ctx._f0_dirty_seats.clear()
-    target_classes = [PERSON_CLASS_ID, *ITEM_CLASS_IDS.keys()]
+    target_classes = [0, 1] if is_two_class else [PERSON_CLASS_ID, *ITEM_CLASS_IDS.keys()]
 
     frames_out: list[dict[str, Any]] = []
     state_counter: Counter[int] = Counter()
@@ -568,7 +580,7 @@ def run_model_baseline(
             device=device,
             verbose=False,
         )[0]
-        dets = _extract_preds(full_pred, 0, 0)
+        dets = _extract_preds(full_pred, 0, 0, is_two_class=is_two_class)
 
         # 2) Multi-scale overlapping high-res tiles for edge & far-field small heads/items
         if use_tiles:
@@ -582,13 +594,14 @@ def run_model_baseline(
                     device=device,
                     verbose=False,
                 )[0]
-                dets.extend(_extract_preds(tile_pred, tx1, ty1))
+                dets.extend(_extract_preds(tile_pred, tx1, ty1, is_two_class=is_two_class))
             dets = _merge_detections_nms(dets, iou_thresh=0.50)
 
         if frame["frame_index"] == 1:
             residual_ctx.register_opening_detections(dets, roi_seats)
         seat_states = map_detections_to_seats(dets, roi_seats)
-        seat_states = residual_ctx.refine_seat_states(img_bgr, dets, seat_states)
+        if use_residual:
+            seat_states = residual_ctx.refine_seat_states(img_bgr, dets, seat_states)
         for res in seat_states.values():
             state_counter[res["vision_state"]] += 1
 
@@ -616,7 +629,7 @@ def run_model_baseline(
             }
         )
 
-        if frame["frame_index"] in (41, 80, 102, 145) and model_name in ("yolo11s", "yolo11x"):
+        if frame["frame_index"] in (41, 80, 102, 145) and model_name in ("yolo11s", "yolo11x", "yolo11s_ft", "yolo11x_ft"):
             render_vision_qa(
                 img_path,
                 roi_seats,
@@ -669,6 +682,7 @@ def remap_existing_model(
     repo_root: Path,
     cleaned_dir: Path,
     residual_ctx: FixedCameraResidualContext,
+    use_residual: bool = True,
 ) -> dict[str, Any]:
     """Re-map saved raw YOLO detections onto updated ROI + Stage-2 fixed-camera residuals."""
     vis_path = cleaned_dir / f"c200_vision_{model_name}.json"
@@ -688,7 +702,7 @@ def remap_existing_model(
         img_bgr = cv2.imread(str(img_path))
         dets = frame["detections"]
         seat_states = map_detections_to_seats(dets, roi_seats)
-        if img_bgr is not None:
+        if use_residual and img_bgr is not None:
             seat_states = residual_ctx.refine_seat_states(img_bgr, dets, seat_states)
         frame["seat_states"] = seat_states
         for res in seat_states.values():
@@ -708,7 +722,7 @@ def remap_existing_model(
                 if vs in (0, 2):
                     free_non_person += 1
 
-        if frame["frame_index"] in (41, 80, 102, 145) and model_name in ("yolo11s", "yolo11x"):
+        if frame["frame_index"] in (41, 80, 102, 145) and model_name in ("yolo11s", "yolo11x", "yolo11s_ft", "yolo11x_ft"):
             render_vision_qa(
                 img_path,
                 roi_seats,
@@ -718,9 +732,9 @@ def remap_existing_model(
                 output_path=cleaned_dir / f"yolo_qa_v6_{frame['frame_index']:03d}_{model_name}.jpg",
             )
 
-    vis["roi_version"] = roi_cfg.get("roi_version", "v5")
+    vis["roi_version"] = roi_cfg.get("roi_version", "v6")
     vis["monitored_seats"] = len(roi_seats)
-    vis["stage2_residual_fusion"] = True
+    vis["stage2_residual_fusion"] = use_residual
     vis_path.write_text(json.dumps(vis, ensure_ascii=False), encoding="utf-8")
     return {
         "model_name": model_name,
@@ -734,15 +748,22 @@ def remap_existing_model(
 
 def main() -> None:
     root = Path(__file__).resolve().parents[2]
-    parser = argparse.ArgumentParser(description="Run or remap yolo11 n/s/m/l/x on 175 C200 frames.")
+    parser = argparse.ArgumentParser(description="Run or remap yolo11 n/s/m/l/x + fine-tuned models on 175 C200 frames.")
     parser.add_argument("--imgsz", type=int, default=1280)
-    parser.add_argument("--models", nargs="+", default=list(ALL_YOLO11_MODELS))
+    parser.add_argument("--models", nargs="+", default=None)
     parser.add_argument("--no-tiles", action="store_true")
+    parser.add_argument("--no-residual", action="store_true", help="Disable Stage-2 fixed-camera residual fusion.")
     parser.add_argument("--remap-only", action="store_true", help="Remap saved raw detections onto current ROI + Stage-2 residuals.")
     args = parser.parse_args()
 
     cleaned_dir = root / "data/cleaned"
     weights_dir = root / "test_yolo/weights"
+
+    if args.models is None:
+        if args.remap_only:
+            args.models = [m for m in ALL_YOLO11_MODELS if (cleaned_dir / f"c200_vision_{m}.json").exists()]
+        else:
+            args.models = [m for m in ALL_YOLO11_MODELS if (weights_dir / f"{m}.pt").exists()] or list(BASELINE_YOLO11_MODELS)
 
     manifest = json.loads((cleaned_dir / "c200_frames_manifest.json").read_text(encoding="utf-8"))
     roi_cfg = json.loads((cleaned_dir / "c200_roi_config.json").read_text(encoding="utf-8"))
@@ -760,6 +781,7 @@ def main() -> None:
                 repo_root=root,
                 cleaned_dir=cleaned_dir,
                 residual_ctx=residual_ctx,
+                use_residual=not args.no_residual,
             )
             report[model_name] = summary
             print(f"Remapped {model_name}: {json.dumps(summary, ensure_ascii=False)}")
@@ -782,6 +804,7 @@ def main() -> None:
                 imgsz=args.imgsz,
                 device=device,
                 use_tiles=not args.no_tiles,
+                use_residual=not args.no_residual,
                 residual_ctx=residual_ctx,
             )
             report[model_name] = summary

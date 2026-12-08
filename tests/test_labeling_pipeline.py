@@ -10,10 +10,12 @@ import numpy as np
 
 from adapters.c200_replay.labeling._io import validate_and_clamp_bbox
 from adapters.c200_replay.labeling.apply_audit_patch import apply_audit_patch
+from adapters.c200_replay.labeling.build_finetune_dataset import build_finetune_dataset, crop_boxes_to_tile
 from adapters.c200_replay.labeling.commit_frame_label import _dedup_boxes, commit_frame_label
 from adapters.c200_replay.labeling.merge_and_eval_all_gt import _is_val_frame, merge_and_finalize
 from adapters.c200_replay.labeling.prepare_audit_kit import prepare_audit_kit
 from adapters.c200_replay.labeling.prepare_frame_kit import ZOOM_REGIONS, _poly_in_rect, prepare_frame_kit
+from adapters.c200_replay.run_yolo_baseline import _extract_preds, _is_custom_two_class_model
 
 
 class TestLabelingPipelineGuards(unittest.TestCase):
@@ -175,6 +177,53 @@ class TestLabelingPipelineGuards(unittest.TestCase):
             self.assertEqual(msum["unaudited_frames"], 0)
             yaml_txt = (root / "data/pic_clean_labeled/data.yaml").read_text(encoding="utf-8")
             self.assertNotIn("path:", yaml_txt)
+
+            # Build tile-augmented fine-tuning dataset (1 train -> 1 full + 4 tiles = 5 images, 0 val leakage)
+            ft_sum = build_finetune_dataset(repo_root=root, include_train_tiles=True, pack_tar=False)
+            self.assertEqual(ft_sum["train_full_images"], 1)
+            self.assertEqual(ft_sum["train_tile_images"], 4)
+            self.assertEqual(ft_sum["train_total_images"], 5)
+            self.assertEqual(ft_sum["val_full_images"], 0)
+            ft_yaml = (root / "data/pic_clean_finetune/data.yaml").read_text(encoding="utf-8")
+            self.assertIn("train: images/train", ft_yaml)
+            self.assertNotIn("path:", ft_yaml)
+
+    def test_crop_boxes_to_tile_and_two_class_inference_extract(self) -> None:
+        # Box 0 fully inside tile, Box 1 mostly clipped (<30% visible -> dropped), Box 2 outside
+        boxes = [
+            (0, 100.0, 200.0, 180.0, 320.0),
+            (1, 610.0, 200.0, 710.0, 260.0),  # only 20% inside x<=630
+            (0, 900.0, 200.0, 960.0, 300.0),
+        ]
+        cropped = crop_boxes_to_tile(boxes, 0, 180, 630, 680, min_visible_frac=0.30)
+        self.assertEqual(len(cropped), 1)
+        self.assertEqual(cropped[0], (0, 100.0, 20.0, 180.0, 140.0))
+
+        # Verify custom 2-class model detection & prediction extraction
+        class _DummyModel:
+            names = {0: "person", 1: "personal_item"}
+
+        class _DummyArr:
+            def __init__(self, arr):
+                self._arr = np.array(arr)
+            def cpu(self): return self
+            def numpy(self): return self._arr
+
+        class _DummyBoxes:
+            def __init__(self):
+                self.xyxy = _DummyArr([[10.0, 20.0, 50.0, 80.0], [100.0, 110.0, 140.0, 150.0]])
+                self.conf = _DummyArr([0.91, 0.77])
+                self.cls = _DummyArr([0, 1])
+            def __len__(self): return 2
+
+        class _DummyPred:
+            boxes = _DummyBoxes()
+
+        self.assertTrue(_is_custom_two_class_model(_DummyModel()))
+        dets = _extract_preds(_DummyPred(), ox=10, oy=20, is_two_class=True)
+        self.assertEqual([d["category"] for d in dets], ["person", "personal_item"])
+        self.assertEqual([d["label"] for d in dets], ["person", "personal_item"])
+        self.assertEqual(dets[0]["bbox"], [20.0, 40.0, 60.0, 100.0])
 
 
 if __name__ == "__main__":

@@ -84,7 +84,7 @@ class LibraryReplayEngine:
         roi_config = json.loads((cleaned_dir / "c200_roi_config.json").read_text(encoding="utf-8"))
 
         vision_models: dict[str, dict[str, Any]] = {}
-        for m in ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x"):
+        for m in ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo11s_ft", "yolo11x_ft"):
             p = cleaned_dir / f"c200_vision_{m}.json"
             if p.exists():
                 vision_models[m] = json.loads(p.read_text(encoding="utf-8"))
@@ -96,7 +96,10 @@ class LibraryReplayEngine:
         if acc_path.exists():
             accuracy_report = json.loads(acc_path.read_text(encoding="utf-8"))
 
-        default_m = "yolo11x" if "yolo11x" in vision_models else ("yolo11s" if "yolo11s" in vision_models else next(iter(vision_models)))
+        default_m = next(
+            (m for m in ("yolo11x_ft", "yolo11x", "yolo11s_ft", "yolo11s") if m in vision_models),
+            next(iter(vision_models)),
+        )
         return cls(
             repo_root=repo_root,
             booking_adapter=booking_adapter,
@@ -369,6 +372,7 @@ class LibraryReplayEngine:
             "all_models_accuracy": {
                 m: {
                     "accuracy": v.get("accuracy"),
+                    "val_accuracy": v.get("val_accuracy"),
                     "core_accuracy": v.get("core_accuracy"),
                     "macro_f1": v.get("macro_f1"),
                     "person_recall": v.get("person_recall"),
