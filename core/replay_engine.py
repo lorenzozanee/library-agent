@@ -14,7 +14,7 @@ from adapters.base import BookingAdapter
 from adapters.c200_replay.booking_adapter import C200ReplayBookingAdapter
 from core.config import RuleConfig
 from core.debouncer import SeatVisionDebouncer
-from core.feedback_store import FalsePositiveFeedbackStore, ImageAttachmentInput
+from core.feedback_store import FalsePositiveFeedbackStore, ImageAttachmentInput, TrustLevel
 from core.models import (
     AnomalyCode,
     BookingSnapshot,
@@ -483,6 +483,7 @@ class LibraryReplayEngine:
         note: str = "",
         expected_episode_id: Optional[str] = None,
         attachments: Optional[Sequence[ImageAttachmentInput]] = None,
+        trust_level: TrustLevel = "EXTERNAL",
     ) -> VerifyTicket:
         clean_note = (note or "").strip()
         if decision == "FALSE_POSITIVE" and not clean_note:
@@ -544,6 +545,7 @@ class LibraryReplayEngine:
                 seat_snapshot=seat_snap_before,
                 evidence_image_bytes=evidence_bytes,
                 attachments=attachments,
+                trust_level=trust_level,
             )
         elif (
             decision != "FALSE_POSITIVE"

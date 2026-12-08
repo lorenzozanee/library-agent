@@ -1,18 +1,22 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import math
+import os
 import threading
 import time
 from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Literal
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from adapters.weather_cache import WeatherSunlightCache
 from agent.orchestrator import SeatAgentOrchestrator
@@ -20,6 +24,7 @@ from core.feedback_store import (
     MAX_DATA_URL_LEN,
     MAX_IMAGE_ATTACHMENTS,
     ImageAttachmentInput,
+    TrustLevel,
     UserFeedbackStore,
     decode_image_data_url,
     detect_image_format,
@@ -35,6 +40,7 @@ from tools.registry import AgentRole, ToolRegistry
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WEB_DIR = REPO_ROOT / "web"
+load_dotenv(REPO_ROOT / ".env", override=False)
 
 MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB hard guard (4 × 5MB base64 + JSON overhead)
 FEEDBACK_RATE_WINDOW_SEC = 600  # 10 minutes
@@ -140,6 +146,34 @@ def _extract_client_ip(request: Request) -> str:
             if parts:
                 return parts[-1][:64]
     return host[:64]
+
+
+def _resolve_trust_level(provided_token: str) -> TrustLevel:
+    """Constant-time check against fixed EVOLUTION_INTERNAL_TOKEN in .env.
+
+    Empty or mismatched tokens NEVER block submission — they downgrade to
+    EXTERNAL so untrusted callers still complete submission and enter full
+    multi-layer triage & anti-abuse gates.
+    """
+    expected = os.environ.get("EVOLUTION_INTERNAL_TOKEN", "").strip()
+    given = (provided_token or "").strip()
+    if not expected or not given:
+        return "EXTERNAL"
+    exp_digest = hashlib.sha256(expected.encode("utf-8")).digest()
+    giv_digest = hashlib.sha256(given.encode("utf-8")).digest()
+    if hmac.compare_digest(exp_digest, giv_digest):
+        return "INTERNAL"
+    return "EXTERNAL"
+
+
+def _coerce_internal_token(value: Any) -> str:
+    """Normalize malformed/oversized internal_token to '' so Pydantic never 422-blocks or echoes it."""
+    if not isinstance(value, str):
+        return ""
+    trimmed = value.strip()
+    if len(trimmed) > 256:
+        return ""
+    return trimmed
 
 
 class _BodyTooLargeError(Exception):
@@ -289,6 +323,12 @@ class TicketReviewRequest(BaseModel):
     attachments: list[ImageAttachmentPayload] = Field(
         default_factory=list, max_length=MAX_IMAGE_ATTACHMENTS
     )
+    internal_token: str = Field(default="")
+
+    @field_validator("internal_token", mode="before")
+    @classmethod
+    def _validate_internal_token(cls, v: Any) -> str:
+        return _coerce_internal_token(v)
 
 
 class TicketRevokeRequest(BaseModel):
@@ -313,6 +353,12 @@ class UserFeedbackCreateRequest(BaseModel):
     attachments: list[ImageAttachmentPayload] = Field(
         default_factory=list, max_length=MAX_IMAGE_ATTACHMENTS
     )
+    internal_token: str = Field(default="")
+
+    @field_validator("internal_token", mode="before")
+    @classmethod
+    def _validate_internal_token(cls, v: Any) -> str:
+        return _coerce_internal_token(v)
 
 
 def _decode_attachment_payloads(
@@ -470,6 +516,11 @@ def get_seat_detail(seat_id: str, window_min: int = Query(default=180, ge=10, le
 
 @app.post("/api/tickets/{ticket_id}/review")
 def review_ticket(ticket_id: str, req: TicketReviewRequest) -> dict[str, Any]:
+    trust_level: TrustLevel = (
+        _resolve_trust_level(req.internal_token)
+        if req.decision == "FALSE_POSITIVE"
+        else "EXTERNAL"
+    )
     decoded_attachments = (
         _decode_attachment_payloads(req.attachments)
         if req.decision == "FALSE_POSITIVE" and req.attachments
@@ -483,6 +534,7 @@ def review_ticket(ticket_id: str, req: TicketReviewRequest) -> dict[str, Any]:
                 req.note,
                 expected_episode_id=req.episode_id,
                 attachments=decoded_attachments,
+                trust_level=trust_level,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -490,7 +542,10 @@ def review_ticket(ticket_id: str, req: TicketReviewRequest) -> dict[str, Any]:
             msg = str(exc)
             status_code = 409 if ("already closed" in msg or "episode mismatch" in msg) else 400
             raise HTTPException(status_code=status_code, detail=msg) from exc
-        return {"ticket": tk.to_dict(), "snapshot": _engine.get_snapshot()}
+        resp: dict[str, Any] = {"ticket": tk.to_dict(), "snapshot": _engine.get_snapshot()}
+        if req.decision == "FALSE_POSITIVE":
+            resp["trust_level"] = trust_level
+        return resp
 
 
 @app.post("/api/tickets/{ticket_id}/revoke")
@@ -620,14 +675,17 @@ def resolve_false_positive_report(report_id: str, req: EvolutionResolveRequest) 
 
 @app.post("/api/evolution/feedback")
 def create_user_feedback(req: UserFeedbackCreateRequest, request: Request) -> dict[str, Any]:
+    trust_level = _resolve_trust_level(req.internal_token)
     client_ip = _extract_client_ip(request)
-    hit_ts = _feedback_rate_limiter.check_and_record(client_ip)
-    if _user_feedback_store.count_summary()["pending"] >= FEEDBACK_MAX_PENDING_QUEUE:
-        _feedback_rate_limiter.unrecord(client_ip, hit_ts)
-        raise HTTPException(
-            status_code=429,
-            detail="当前待排查反馈队列已满，请等待管理员完成本轮处理后再提交",
-        )
+    hit_ts: float | None = None
+    if trust_level == "EXTERNAL":
+        hit_ts = _feedback_rate_limiter.check_and_record(client_ip)
+        if _user_feedback_store.count_summary()["pending"] >= FEEDBACK_MAX_PENDING_QUEUE:
+            _feedback_rate_limiter.unrecord(client_ip, hit_ts)
+            raise HTTPException(
+                status_code=429,
+                detail="当前待排查反馈队列已满，请等待管理员完成本轮处理后再提交",
+            )
     decoded_attachments = _decode_attachment_payloads(req.attachments) if req.attachments else None
     with _lock:
         context = {
@@ -651,10 +709,12 @@ def create_user_feedback(req: UserFeedbackCreateRequest, request: Request) -> di
             contact=req.contact,
             context=context,
             attachments=decoded_attachments,
-            max_pending=FEEDBACK_MAX_PENDING_QUEUE,
+            trust_level=trust_level,
+            max_pending=FEEDBACK_MAX_PENDING_QUEUE if trust_level == "EXTERNAL" else None,
         )
     except OverflowError as exc:
-        _feedback_rate_limiter.unrecord(client_ip, hit_ts)
+        if hit_ts is not None:
+            _feedback_rate_limiter.unrecord(client_ip, hit_ts)
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

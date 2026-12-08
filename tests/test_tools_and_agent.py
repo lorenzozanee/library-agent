@@ -603,6 +603,140 @@ class TestToolsAndAgent(unittest.TestCase):
                 lim.check_and_record("ip3", now_ts=260.0)
                 self.assertLessEqual(len(lim._hits), 2)
 
+                # Internal fixed token checks:
+                # 1) Fake token STILL succeeds (200 OK), tagged EXTERNAL, subject to rate limit, never stored on disk
+                # 2) Valid token succeeds (200 OK), tagged INTERNAL, bypasses rate limit & queue cap, never stored on disk
+                # 3) Unset env token treats any provided token as EXTERNAL
+                import json
+                import os
+                from unittest.mock import patch
+
+                secret_tok = "zagent_fixed_test_secret_token_2026"
+                with patch.dict(os.environ, {"EVOLUTION_INTERNAL_TOKEN": secret_tok}):
+                    api_app._feedback_rate_limiter.reset()
+                    r_fake = client.post(
+                        "/api/evolution/feedback",
+                        json={
+                            "category": "FEATURE",
+                            "description": "输入假口令也应正常完成提交并走多层审核",
+                            "internal_token": "fake-wrong-token",
+                        },
+                    )
+                    self.assertEqual(r_fake.status_code, 200)
+                    fake_rec = r_fake.json()["feedback"]
+                    self.assertEqual(fake_rec["trust_level"], "EXTERNAL")
+                    self.assertNotIn("fake-wrong-token", json.dumps(fake_rec, ensure_ascii=False))
+
+                    # Oversized (>256 chars) & null fake token must NOT 422-block or echo plaintext
+                    huge_fake = "x" * 320
+                    r_huge_fake = client.post(
+                        "/api/evolution/feedback",
+                        json={
+                            "category": "UX",
+                            "description": "超长假口令不阻断且不回显",
+                            "internal_token": huge_fake,
+                        },
+                    )
+                    self.assertEqual(r_huge_fake.status_code, 200)
+                    self.assertEqual(r_huge_fake.json()["feedback"]["trust_level"], "EXTERNAL")
+                    self.assertNotIn(huge_fake, r_huge_fake.text)
+
+                    r_null_tok = client.post(
+                        "/api/evolution/feedback",
+                        json={
+                            "category": "UX",
+                            "description": "null 口令正常降级",
+                            "internal_token": None,
+                        },
+                    )
+                    self.assertEqual(r_null_tok.status_code, 200)
+                    self.assertEqual(r_null_tok.json()["feedback"]["trust_level"], "EXTERNAL")
+
+                    # Exhaust remaining public rate limit + set tiny queue cap, then verify INTERNAL token still passes
+                    for idx in range(api_app.FEEDBACK_MAX_PER_WINDOW - 3):
+                        self.assertEqual(
+                            client.post(
+                                "/api/evolution/feedback",
+                                json={"category": "UX", "description": f"占满配额 {idx}"},
+                            ).status_code,
+                            200,
+                        )
+                    self.assertEqual(
+                        client.post(
+                            "/api/evolution/feedback",
+                            json={"category": "UX", "description": "假口令仍受限流", "internal_token": "wrong"},
+                        ).status_code,
+                        429,
+                    )
+                    orig_cap2 = api_app.FEEDBACK_MAX_PENDING_QUEUE
+                    try:
+                        api_app.FEEDBACK_MAX_PENDING_QUEUE = 1
+                        r_int = client.post(
+                            "/api/evolution/feedback",
+                            json={
+                                "category": "FEATURE",
+                                "description": "内部成员提交直通（含首尾空白容错）",
+                                "internal_token": f"  {secret_tok}  ",
+                            },
+                        )
+                        self.assertEqual(r_int.status_code, 200)
+                        int_rec = r_int.json()["feedback"]
+                        self.assertEqual(int_rec["trust_level"], "INTERNAL")
+                        self.assertNotIn(secret_tok, json.dumps(int_rec, ensure_ascii=False))
+                    finally:
+                        api_app.FEEDBACK_MAX_PENDING_QUEUE = orig_cap2
+
+                    # Ticket FALSE_POSITIVE with fake token still succeeds as EXTERNAL, then valid token marks INTERNAL
+                    r_rev_pre = client.post(
+                        f"/api/tickets/{target['ticket_id']}/revoke",
+                        json={"episode_id": target["episode_id"]},
+                    )
+                    self.assertEqual(r_rev_pre.status_code, 200)
+                    r_fp_fake = client.post(
+                        f"/api/tickets/{target['ticket_id']}/review",
+                        json={
+                            "decision": "FALSE_POSITIVE",
+                            "note": "外部访客输入假口令仍照常提交",
+                            "episode_id": target["episode_id"],
+                            "internal_token": "fake-fp-token",
+                        },
+                    )
+                    self.assertEqual(r_fp_fake.status_code, 200)
+                    self.assertEqual(r_fp_fake.json().get("trust_level"), "EXTERNAL")
+                    fp_fake_rec = client.get("/api/evolution/false-positives?status=PENDING").json()["reports"][0]
+                    self.assertEqual(fp_fake_rec["trust_level"], "EXTERNAL")
+                    self.assertNotIn("fake-fp-token", json.dumps(fp_fake_rec, ensure_ascii=False))
+
+                    self.assertEqual(
+                        client.post(
+                            f"/api/tickets/{target['ticket_id']}/revoke",
+                            json={"episode_id": target["episode_id"]},
+                        ).status_code,
+                        200,
+                    )
+                    r_fp_int = client.post(
+                        f"/api/tickets/{target['ticket_id']}/review",
+                        json={
+                            "decision": "FALSE_POSITIVE",
+                            "note": "内部成员标定误报",
+                            "episode_id": target["episode_id"],
+                            "internal_token": secret_tok,
+                        },
+                    )
+                    self.assertEqual(r_fp_int.status_code, 200)
+                    self.assertEqual(r_fp_int.json().get("trust_level"), "INTERNAL")
+                    fp_int_rec = client.get("/api/evolution/false-positives?status=PENDING").json()["reports"][0]
+                    self.assertEqual(fp_int_rec["trust_level"], "INTERNAL")
+                    self.assertNotIn(secret_tok, json.dumps(fp_int_rec, ensure_ascii=False))
+                    fp_id = fp_int_rec["report_id"]
+
+                # Unset or empty env var safely downgrades any provided token to EXTERNAL
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("EVOLUTION_INTERNAL_TOKEN", None)
+                    self.assertEqual(api_app._resolve_trust_level(secret_tok), "EXTERNAL")
+                with patch.dict(os.environ, {"EVOLUTION_INTERNAL_TOKEN": ""}):
+                    self.assertEqual(api_app._resolve_trust_level(secret_tok), "EXTERNAL")
+
                 # Revoking ticket removes supplementary screenshot too
                 r_rev = client.post(
                     f"/api/tickets/{target['ticket_id']}/revoke",

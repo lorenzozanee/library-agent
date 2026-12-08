@@ -1219,6 +1219,7 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
                         root_cause_and_fix="已微调 ROI",
                         evidence_image_bytes=jpg_bytes,
                         extra_images=[(webp_bytes, "馆员实拍图")],
+                        trust_level="INTERNAL",
                     )
                 ],
                 feedback_items=[
@@ -1236,11 +1237,14 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
                         verification_lines=["pytest 35/35", "PC/Mobile 截图通过"],
                         attachments=[(png_bytes, "桌面截图"), (gif_bytes, "录屏动图"), (b"<svg/>", "恶意SVG应过滤")],
                         after_images=[(jpg_bytes, "实现后效果图")],
+                        trust_level="EXTERNAL",
                     )
                 ],
             )
             self.assertIn("一、馆员工单误报驳回排查", dual_html)
             self.assertIn("二、用户建议 / Bug 反馈排查", dual_html)
+            self.assertIn("内部通道", dual_html)
+            self.assertIn("外部访客", dual_html)
             self.assertIn("馆员实拍图", dual_html)
             self.assertIn("实现后效果图", dual_html)
             self.assertIn("pytest 35/35", dual_html)

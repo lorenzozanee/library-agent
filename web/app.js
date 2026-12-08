@@ -31,13 +31,59 @@
     toastTimer: null,
   };
 
+  const $ = (id) => document.getElementById(id);
+
   const MAX_IMAGE_ATTACHMENTS = 4;
   const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
   const MAX_RAW_UPLOAD_BYTES = 25 * 1024 * 1024;
   const ALLOWED_IMAGE_MIME = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
   const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(jpeg|png|webp|gif);base64,/i;
+  const INTERNAL_TOKEN_STORAGE_KEY = "zagent_evo_internal_token";
 
-  const $ = (id) => document.getElementById(id);
+  function loadSavedInternalToken() {
+    try {
+      return (window.localStorage?.getItem(INTERNAL_TOKEN_STORAGE_KEY) || "").trim();
+    } catch {
+      return "";
+    }
+  }
+
+  function persistInternalToken(token, remember) {
+    try {
+      if (remember && token) {
+        window.localStorage?.setItem(INTERNAL_TOKEN_STORAGE_KEY, token);
+      } else {
+        window.localStorage?.removeItem(INTERNAL_TOKEN_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage quota / private mode restrictions
+    }
+  }
+
+  function hydrateInternalTokenBox(inputId, checkId, tagId, boxId) {
+    const saved = loadSavedInternalToken();
+    const inp = $(inputId);
+    const chk = $(checkId);
+    const tag = $(tagId);
+    const box = $(boxId);
+    if (inp) inp.value = saved;
+    if (chk) chk.checked = Boolean(saved);
+    if (tag) tag.classList.toggle("hidden", !saved);
+    if (box) box.open = false;
+  }
+
+  function clearInternalTokenDom(inputId, boxId) {
+    const inp = $(inputId);
+    const box = $(boxId);
+    if (inp) inp.value = "";
+    if (box) box.open = false;
+  }
+
+  function syncSavedTokenTags() {
+    const hasSaved = Boolean(loadSavedInternalToken());
+    $("fbTokenSavedTag")?.classList.toggle("hidden", !hasSaved);
+    $("fpTokenSavedTag")?.classList.toggle("hidden", !hasSaved);
+  }
 
   function showToast(msg, durationMs = 3400) {
     const el = $("toastBanner");
@@ -910,7 +956,7 @@
     list.scrollTop = prevScrollTop;
   }
 
-  function submitTicketReview(tid, ep, dec, note, siblingBtns = [], attachments = []) {
+  function submitTicketReview(tid, ep, dec, note, siblingBtns = [], attachments = [], internalToken = "") {
     siblingBtns.forEach((b) => (b.disabled = true));
     state.submittingReview = true;
     const seq = ++state.reqSeq;
@@ -924,6 +970,9 @@
             data_url: a.data_url,
           }));
         }
+        if (dec === "FALSE_POSITIVE" && internalToken) {
+          bodyPayload.internal_token = internalToken;
+        }
         const resp = await apiJson(`/api/tickets/${encodeURIComponent(tid)}/review`, {
           method: "POST",
           body: JSON.stringify(bodyPayload),
@@ -933,10 +982,11 @@
           renderAll();
           if (dec === "FALSE_POSITIVE") {
             const addedApology = (resp.snapshot?.messages?.length || 0) > prevMsgCount;
+            const chTag = resp.trust_level === "INTERNAL" ? "（内部可信通道）" : "";
             showToast(
               addedApology
-                ? "已误报驳回并记录至服务器自进化队列，同时已向读者补发试运营致歉通知"
-                : "已误报驳回，工单详情与驳回原因已按时间记录至服务器自进化队列"
+                ? `已误报驳回并记录至服务器自进化队列${chTag}，同时已向读者补发试运营致歉通知`
+                : `已误报驳回，工单详情与驳回原因已记录至服务器自进化队列${chTag}`
             );
           } else if (dec === "CONFIRMED") {
             showToast("已确认异常并记录处置（可在「已处置/消警」中撤回）");
@@ -1233,6 +1283,7 @@
     if (!force && state.submittingReview) return;
     state.fpRejectCtx = null;
     fpUploader.clear();
+    clearInternalTokenDom("fpInternalTokenInput", "fpInternalTokenBox");
     $("fpRejectModal")?.classList.add("hidden");
     const errEl = $("fpFormError");
     if (errEl) {
@@ -1285,6 +1336,7 @@
 
     const inp = $("fpReasonInput");
     if (inp) inp.value = "";
+    hydrateInternalTokenBox("fpInternalTokenInput", "fpRememberToken", "fpTokenSavedTag", "fpInternalTokenBox");
     const errEl = $("fpFormError");
     if (errEl) {
       errEl.textContent = "";
@@ -1348,6 +1400,7 @@
     if (titleEl) titleEl.value = "";
     if (descEl) descEl.value = "";
     if ($("fbDescCount")) $("fbDescCount").textContent = "0 / 2000";
+    hydrateInternalTokenBox("fbInternalTokenInput", "fbRememberToken", "fbTokenSavedTag", "fbInternalTokenBox");
     if (errEl) {
       errEl.textContent = "";
       errEl.classList.add("hidden");
@@ -1355,7 +1408,7 @@
     const ctx = getActiveFeedbackContext();
     const strip = $("fbContextStrip");
     if (strip) {
-      strip.textContent = `自动附带上下文：路由 ${ctx.pageRoute} · 视图 ${ctx.activeView} · 模型 ${ctx.model} · 帧 ${ctx.frameTag} · 视口 ${ctx.viewport}`;
+      strip.textContent = `自动附带上下文：路由 ${ctx.pageRoute} · 视图 ${ctx.activeView} · ${ctx.model} · 帧 ${ctx.frameTag} · 视口 ${ctx.viewport}`;
     }
     $("userFeedbackModal")?.classList.remove("hidden");
     setTimeout(() => descEl?.focus(), 40);
@@ -1364,6 +1417,7 @@
   function closeUserFeedbackModal(force = false) {
     if (!force && state.submittingFeedback) return;
     fbUploader.clear();
+    clearInternalTokenDom("fbInternalTokenInput", "fbInternalTokenBox");
     $("userFeedbackModal")?.classList.add("hidden");
     const errEl = $("fbFormError");
     if (errEl) {
@@ -1405,6 +1459,19 @@
       if ($("fbDescCount")) $("fbDescCount").textContent = `${len} / 2000`;
       $("fbFormError")?.classList.add("hidden");
     });
+    $("fbRememberToken")?.addEventListener("change", (e) => {
+      if (!e.target.checked) {
+        persistInternalToken("", false);
+        syncSavedTokenTags();
+      }
+    });
+    $("fpRememberToken")?.addEventListener("change", (e) => {
+      if (!e.target.checked) {
+        persistInternalToken("", false);
+        syncSavedTokenTags();
+      }
+    });
+
     $("userFeedbackForm")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       if (state.submittingFeedback) return;
@@ -1433,6 +1500,8 @@
         filename: a.filename || "screenshot.png",
         data_url: a.data_url,
       }));
+      const internalToken = ($("fbInternalTokenInput")?.value || "").trim();
+      const rememberToken = Boolean($("fbRememberToken")?.checked);
       state.submittingFeedback = true;
       if (submitBtn) {
         submitBtn.disabled = true;
@@ -1453,15 +1522,20 @@
             active_view: ctx.activeView,
             viewport: ctx.viewport,
             attachments: attachmentsCopy,
+            internal_token: internalToken,
           }),
         });
         const fid = resp?.feedback?.feedback_id || "";
         const attCnt = resp?.feedback?.attachments?.length || 0;
+        const isInternal = resp?.feedback?.trust_level === "INTERNAL";
+        persistInternalToken(internalToken, rememberToken && isInternal);
+        syncSavedTokenTags();
+        const chTag = isInternal ? "（内部可信通道）" : "";
         closeUserFeedbackModal(true);
         showToast(
           attCnt > 0
-            ? `已提交至服务器自进化队列（附 ${attCnt} 张图片${fid ? ` · ${fid.slice(0, 18)}` : ""}）`
-            : `已提交至服务器自进化队列${fid ? `（${fid.slice(0, 18)}）` : ""}，下次部署前将自动研判`,
+            ? `已提交至服务器自进化队列${chTag}（附 ${attCnt} 张图片${fid ? ` · ${fid.slice(0, 18)}` : ""}）`
+            : `已提交至服务器自进化队列${chTag}${fid ? `（${fid.slice(0, 18)}）` : ""}，下次部署前将自动研判`,
           4200
         );
       } catch (err) {
@@ -2744,20 +2818,25 @@
         filename: a.filename || "attachment.png",
         data_url: a.data_url,
       }));
+      const internalToken = ($("fpInternalTokenInput")?.value || "").trim();
+      const rememberToken = Boolean($("fpRememberToken")?.checked);
       if (submitBtn) {
         submitBtn.disabled = true;
         submitBtn.textContent = "提交中...";
       }
       if (cancelBtn) cancelBtn.disabled = true;
       try {
-        await submitTicketReview(
+        const resp = await submitTicketReview(
           ctx.ticket.ticket_id,
           ctx.ticket.episode_id,
           "FALSE_POSITIVE",
           reason,
           [],
-          attachmentsCopy
+          attachmentsCopy,
+          internalToken
         );
+        persistInternalToken(internalToken, rememberToken && resp?.trust_level === "INTERNAL");
+        syncSavedTokenTags();
         closeFpRejectModal(true);
       } catch (err) {
         if (errEl) {

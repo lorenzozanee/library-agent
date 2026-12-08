@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>交大主馆 C200 东区 · 自习座位智能感知与协同调度智能体</title>
-  <link rel="stylesheet" href="/styles.css?v=6" />
+  <link rel="stylesheet" href="/styles.css?v=7" />
 </head>
 <body>
   <!-- Top Global Causal Replay Header -->
@@ -387,6 +387,19 @@
           </div>
           <div class="img-preview-grid hidden" id="fpAttachPreview"></div>
         </div>
+        <details class="internal-token-box" id="fpInternalTokenBox">
+          <summary>
+            <span>内部团队通道（选填 · 普通用户无需填写）</span>
+            <span class="internal-saved-tag hidden" id="fpTokenSavedTag">已载入本机口令</span>
+          </summary>
+          <div class="internal-token-body">
+            <input type="password" id="fpInternalTokenInput" class="fb-input" maxlength="256" autocomplete="new-password" spellcheck="false" placeholder="团队成员输入内部口令（留空或非内部人员照常提交）" />
+            <label class="internal-remember">
+              <input type="checkbox" id="fpRememberToken" />
+              <span>仅在个人设备上记住口令（公用演示机请勿勾选）</span>
+            </label>
+          </div>
+        </details>
         <div class="fp-form-error hidden" id="fpFormError" role="alert"></div>
         <div class="fp-modal-actions">
           <button type="button" class="act-btn" id="btnCancelFpModal">取消</button>
@@ -457,6 +470,19 @@
         </div>
 
         <div class="fb-context-strip" id="fbContextStrip"></div>
+        <details class="internal-token-box" id="fbInternalTokenBox">
+          <summary>
+            <span>内部团队通道（选填 · 普通用户无需填写）</span>
+            <span class="internal-saved-tag hidden" id="fbTokenSavedTag">已载入本机口令</span>
+          </summary>
+          <div class="internal-token-body">
+            <input type="password" id="fbInternalTokenInput" class="fb-input" maxlength="256" autocomplete="new-password" spellcheck="false" placeholder="团队成员输入内部口令（留空或非内部人员照常提交）" />
+            <label class="internal-remember">
+              <input type="checkbox" id="fbRememberToken" />
+              <span>仅在个人设备上记住口令（公用演示机请勿勾选）</span>
+            </label>
+          </div>
+        </details>
         <div class="fp-form-error hidden" id="fbFormError" role="alert"></div>
 
         <div class="fp-modal-actions">
@@ -470,6 +496,6 @@
   <!-- Transient Toast Feedback -->
   <div class="toast-banner hidden" id="toastBanner" role="status" aria-live="polite"></div>
 
-  <script src="/app.js?v=6"></script>
+  <script src="/app.js?v=7"></script>
 </body>
 </html>

@@ -22,6 +22,9 @@ VALID_FEEDBACK_CATEGORIES: tuple[str, ...] = ("BUG", "FEATURE", "UX")
 FeedbackReporterRole = Literal["reader", "librarian", "visitor"]
 VALID_REPORTER_ROLES: tuple[str, ...] = ("reader", "librarian", "visitor")
 
+TrustLevel = Literal["INTERNAL", "EXTERNAL"]
+VALID_TRUST_LEVELS: tuple[str, ...] = ("INTERNAL", "EXTERNAL")
+
 MAX_IMAGE_ATTACHMENTS = 4
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MiB decoded per image
 MAX_DATA_URL_LEN = 7_500_000  # Pre-decode string length guard
@@ -346,11 +349,14 @@ class FalsePositiveFeedbackStore(_BaseEvolutionStore):
         seat_snapshot: Optional[dict[str, Any]] = None,
         evidence_image_bytes: Optional[bytes] = None,
         attachments: Optional[Sequence[ImageAttachmentInput]] = None,
+        trust_level: TrustLevel = "EXTERNAL",
         reported_at: Optional[datetime] = None,
     ) -> dict[str, Any]:
         reason = reject_reason.strip()
         if not reason:
             raise ValueError("误报驳回必须填写驳回原因")
+        if trust_level not in VALID_TRUST_LEVELS:
+            raise ValueError(f"Invalid trust_level '{trust_level}'; expected one of {VALID_TRUST_LEVELS}")
 
         now = reported_at or datetime.now().astimezone()
         ts_compact = now.strftime("%Y%m%d_%H%M%S_%f")
@@ -370,6 +376,7 @@ class FalsePositiveFeedbackStore(_BaseEvolutionStore):
         record: dict[str, Any] = {
             "report_id": report_id,
             "reported_at": now.isoformat(),
+            "trust_level": trust_level,
             "evolution_status": "PENDING",
             "evolution_resolution": "",
             "evolution_updated_at": None,
@@ -542,6 +549,7 @@ class UserFeedbackStore(_BaseEvolutionStore):
         contact: str = "",
         context: Optional[dict[str, Any]] = None,
         attachments: Optional[Sequence[ImageAttachmentInput]] = None,
+        trust_level: TrustLevel = "EXTERNAL",
         submitted_at: Optional[datetime] = None,
         max_pending: Optional[int] = None,
     ) -> dict[str, Any]:
@@ -549,6 +557,8 @@ class UserFeedbackStore(_BaseEvolutionStore):
             raise ValueError(f"Invalid category '{category}'; expected one of {VALID_FEEDBACK_CATEGORIES}")
         if reporter_role not in VALID_REPORTER_ROLES:
             raise ValueError(f"Invalid reporter_role '{reporter_role}'; expected one of {VALID_REPORTER_ROLES}")
+        if trust_level not in VALID_TRUST_LEVELS:
+            raise ValueError(f"Invalid trust_level '{trust_level}'; expected one of {VALID_TRUST_LEVELS}")
 
         clean_desc = (description or "").strip()
         if not clean_desc:
@@ -577,6 +587,7 @@ class UserFeedbackStore(_BaseEvolutionStore):
         record: dict[str, Any] = {
             "feedback_id": feedback_id,
             "submitted_at": now.isoformat(),
+            "trust_level": trust_level,
             "evolution_status": "PENDING",
             "evolution_resolution": "",
             "evolution_updated_at": None,

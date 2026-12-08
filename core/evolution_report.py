@@ -55,6 +55,7 @@ class EvolutionReportItem:
     after_image_bytes: Optional[bytes] = None
     after_caption: str = "优化后复验图"
     extra_images: list[tuple[bytes, str]] = field(default_factory=list)
+    trust_level: str = "EXTERNAL"
 
 
 @dataclass
@@ -72,6 +73,7 @@ class FeedbackEvolutionReportItem:
     verification_lines: list[str] = field(default_factory=list)
     attachments: list[tuple[bytes, str]] = field(default_factory=list)
     after_images: list[tuple[bytes, str]] = field(default_factory=list)
+    trust_level: str = "EXTERNAL"
 
 
 def _to_image_data_uri(raw: Optional[bytes]) -> Optional[str]:
@@ -194,9 +196,14 @@ def render_evolution_report_html(
             badge_cls = _STATUS_CLASS.get(it.status, "info")
             ver_html = "<br>".join(f"<code>{html.escape(line)}</code>" for line in it.verification_lines) or "-"
             anom_html = f'<div class="anom-tag">{html.escape(it.anomaly_label)}</div>' if it.anomaly_label else ""
+            trust_html = (
+                '<span class="trust-badge trust-internal">内部通道</span>'
+                if it.trust_level == "INTERNAL"
+                else '<span class="trust-badge trust-external">外部访客</span>'
+            )
             rows_html.append(
                 f"""    <tr>
-      <td><code>{html.escape(it.ticket_id)}</code><br><small>{html.escape(it.report_id)}</small>{anom_html}</td>
+      <td><code>{html.escape(it.ticket_id)}</code> {trust_html}<br><small>{html.escape(it.report_id)}</small>{anom_html}</td>
       <td><b>{html.escape(it.seat_id)}</b><br><small>Frame #{it.frame_index:03d}<br>({html.escape(it.replay_timestamp)})</small></td>
       <td>{_render_fp_photo_cell(it)}</td>
       <td class="pre-text">{html.escape(it.reject_reason)}</td>
@@ -241,9 +248,14 @@ def render_evolution_report_html(
             contact_part = f" · {html.escape(fb.contact)}" if fb.contact else ""
             ctx_html = f'<div class="anom-tag">{html.escape(fb.context_summary)}</div>' if fb.context_summary else ""
             ver_html = "<br>".join(f"<code>{html.escape(line)}</code>" for line in fb.verification_lines) or "-"
+            trust_html = (
+                '<span class="trust-badge trust-internal">内部通道</span>'
+                if fb.trust_level == "INTERNAL"
+                else '<span class="trust-badge trust-external">外部访客</span>'
+            )
             fb_rows_html.append(
                 f"""    <tr>
-      <td><span class="cat-badge {cat_cls}">{html.escape(cat_label)}</span><br><small>{html.escape(fb.feedback_id)}</small><br><small>{html.escape(fb.submitted_at)}</small></td>
+      <td><span class="cat-badge {cat_cls}">{html.escape(cat_label)}</span> {trust_html}<br><small>{html.escape(fb.feedback_id)}</small><br><small>{html.escape(fb.submitted_at)}</small></td>
       <td><b>{html.escape(role_label)}</b>{contact_part}{ctx_html}</td>
       <td>{_render_feedback_photo_cell(fb)}</td>
       <td><b>{html.escape(fb.title)}</b><div class="pre-text" style="margin-top:4px">{html.escape(fb.description)}</div></td>
@@ -313,6 +325,9 @@ def render_evolution_report_html(
   .cat-bug {{ background: #fee2e2; color: #b91c1c; }}
   .cat-feature {{ background: #e0e7ff; color: #3730a3; }}
   .cat-ux {{ background: #dcfce7; color: #166534; }}
+  .trust-badge {{ display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 700; white-space: nowrap; vertical-align: middle; }}
+  .trust-internal {{ background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }}
+  .trust-external {{ background: #f1f5f9; color: #475569; }}
   .anom-tag {{ margin-top: 6px; font-size: 11px; color: #64748b; }}
   .photo-pair {{ display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-start; }}
   .photo-card {{ margin: 0; text-align: center; }}
