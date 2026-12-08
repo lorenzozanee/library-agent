@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>交大主馆 C200 东区 · 自习座位智能感知与协同调度智能体</title>
-  <link rel="stylesheet" href="/styles.css?v=9" />
+  <link rel="stylesheet" href="/styles.css?v=10" />
 </head>
 <body>
   <!-- Top Global Causal Replay Header -->
@@ -50,19 +50,6 @@
           </svg>
           <span>提建议 / 报 Bug</span>
         </button>
-
-        <a
-          href="/our"
-          class="our-portal-btn"
-          id="btnOpenOurPortal"
-          title="团队内部自进化工作台（需内部口令，一次验证长期免密进入）"
-        >
-          <svg class="our-portal-ico" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <path d="M10 2.75 4 5.2v4.3c0 3.72 2.56 7.12 6 7.95 3.44-.83 6-4.23 6-7.95V5.2l-6-2.45Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
-            <path d="M7.6 10.1 9.3 11.8 12.7 8.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-          <span>内部自进化</span>
-        </a>
       </div>
     </div>
 
@@ -257,6 +244,16 @@
               <input type="text" id="librarianInput" placeholder="向馆员运维助手提问（如：现在待核验工单有哪些？）" autocomplete="off" />
               <button type="submit" class="primary-btn">发送</button>
             </form>
+          </div>
+
+          <div class="librarian-internal-foot">
+            <span>系统自进化闭环</span>
+            <a
+              href="/our"
+              class="our-portal-link"
+              id="btnOpenOurPortal"
+              title="团队内部自进化工作台（需内部口令，一次验证长期免密进入）"
+            >内部自进化工作台 (/our) ↗</a>
           </div>
         </article>
       </div>
@@ -494,6 +491,7 @@
               <input type="checkbox" id="fbRememberToken" />
               <span>仅在个人设备上记住口令（公用演示机请勿勾选）</span>
             </label>
+            <a href="/our" class="internal-our-hint-link">进入内部自进化工作台 (/our) ↗</a>
           </div>
         </details>
         <div class="fp-form-error hidden" id="fbFormError" role="alert"></div>
@@ -509,6 +507,6 @@
   <!-- Transient Toast Feedback -->
   <div class="toast-banner hidden" id="toastBanner" role="status" aria-live="polite"></div>
 
-  <script src="/app.js?v=9"></script>
+  <script src="/app.js?v=10"></script>
 </body>
 </html>

@@ -50,7 +50,7 @@
 - **测试要求**：`core/`（分层防抖、5 类异常状态机、交集时长、幂等去重）与 `tools/`（`booked_slots` 任意时段筛选、角色白名单拦截）必须编写自动化单元测试（兼容 `unittest` 与 `pytest`）；每次功能改动后先跑聚焦测试再提交。
 - **全监控座统一执行原则**：所有纳入监控的座位按覆盖分级统一执行状态机规则（`FULL` 输出 `{-1, 0, 1, 2}`、`PARTIAL` 输出 `{-1, 0, 1}`），识别结果是什么就按统一状态机规则判定，不对远景座位静默吞掉缺勤告警。
 - **Web 演示与双端验收**：
-  - 必须同时适配 **PC 端**（评委大屏 / 馆员工作台）与 **移动端**（读者找座 / 信息中心提醒），并提供独立路由 `/staff`（全景监控与馆员工作台）、`/reader`（读者找座与信息中心）与 `/our`（团队内部自进化工作台，在 `/staff` 顶栏暴露进入通道且在 `/reader` 默认隐藏），支持无刷新路由切换与跨端状态同步。
+  - 必须同时适配 **PC 端**（评委大屏 / 馆员工作台）与 **移动端**（读者找座 / 信息中心提醒），并提供独立路由 `/staff`（全景监控与馆员工作台）、`/reader`（读者找座与信息中心）与 `/our`（团队内部自进化工作台，在 `/staff` 馆员工作台底栏与反馈弹窗内部通道提供低调入口，`/reader` 默认隐藏），支持无刷新路由切换与跨端状态同步。
   - **对外界面隐藏底层具体模型名（硬约束）**：网页端面向用户/演示界面严禁直接暴露底层具体模型名（如 `YOLO11`、`yolo11x`、`deepseek-chat` 等）；视觉档位切换按钮仅展示 `n / s / m / l / x`（及微调 `s-FT / x-FT`），卡片、KPI、按钮与上下文摘要统一使用 `模型 N/S/M/L/X`、`目标检测框`、`智能体语义规划` 等中性抽象称谓，后续迭代新增页面与文案均须长期遵守。
   - 必须内置演示控制台（角色切换、典型异常剧本一键触发、时间快进），避免现场演示干等分钟级轮询。
   - 前端布局或交互改动后，须亲自渲染并检查 PC 与移动端实际页面截图效果。
@@ -61,7 +61,7 @@
   - **通道 1（馆员工单误报驳回）**：馆员端每次点击「误报驳回」并填写原因（支持可选附带最多 4 张现场实拍/圈注截图）后，系统按服务器时间将工单上下文、驳回原因、**工单当时的单座证据原图快照**（`<stem>_evidence.jpg`）及馆员补充图片持久化存储至 `data/evolution/false_positive_reports/`（撤回误报驳回时联动删除 JSON、证据快照图与全部补充图片），暴露 `GET /api/evolution/false-positives`、`.../evidence.jpg`、`.../attachments/{index}`、`PUT .../guidance` 与 `POST .../resolve`（上述内部读写接口全部受后端内部口令鉴权保护）。
   - **通道 2（全局用户建议 / Bug 反馈）**：在全站顶部显眼位置（PC/移动端、`/staff` 与 `/reader` 均常驻可见）提供「提建议 / 报 Bug」按钮与弹窗，支持分类（`BUG` / `FEATURE` / `UX`）、角色与联系方式、详细描述、最多 4 张图片（点击/拖拽/`Ctrl/Cmd+V` 粘贴截图，自动压缩大图并经魔数验真拦截 SVG）及自动上下文快照，持久化写入 `data/evolution/user_feedback/`，暴露公开提交 `POST /api/evolution/feedback`，以及受内部口令鉴权保护的 `GET /api/evolution/feedback`、`.../attachments/{index}`、`PUT .../guidance`、`POST .../resolve` 与双通道汇总 `GET /api/evolution/summary`。
   - **内部自进化工作台（`/our`，通用版 + C200 演示版共用）**：
-    - **入口与真·后端鉴权（一次输入长期免密）**：`/our` 独立页面在 `/staff` 顶部暴露入口按钮（`内部自进化`，`/reader` 端 fail-closed 默认隐藏）；复用服务端 `.env` 固定口令 `EVOLUTION_INTERNAL_TOKEN`，提供 `GET /api/our/auth/status`、`POST /api/our/auth/login`、`POST /api/our/auth/logout`。验证通过后下发无状态 HMAC 签名 1 年期 `HttpOnly`、`SameSite=Lax` Cookie（含服务端过期校验、不含明文口令、服务重启不掉线、口令轮换即失效），后续访问 `/our` 长期免密进入，且在提交公开反馈/误报驳回时自动识别为 `INTERNAL`；同时兼容 `X-Internal-Token` 请求头供脚本与部署前 Agent 调用；登录与请求头均纳入按 IP 防爆破限流，未配置口令时强制 fail-closed（`HTTP 503`），所有内部读/图/写响应统一加 `Cache-Control: no-store`。
+    - **入口与真·后端鉴权（一次输入长期免密）**：`/our` 独立页面在 `/staff` 馆员工作台底栏及反馈弹窗「内部团队通道」内提供低调入口（不干扰主顶栏排版，`/reader` 端 fail-closed 默认隐藏）；复用服务端 `.env` 固定口令 `EVOLUTION_INTERNAL_TOKEN`，提供 `GET /api/our/auth/status`、`POST /api/our/auth/login`、`POST /api/our/auth/logout`。验证通过后下发无状态 HMAC 签名 1 年期 `HttpOnly`、`SameSite=Lax` Cookie（含服务端过期校验、不含明文口令、服务重启不掉线、口令轮换即失效），后续访问 `/our` 长期免密进入，且在提交公开反馈/误报驳回时自动识别为 `INTERNAL`；同时兼容 `X-Internal-Token` 请求头供脚本与部署前 Agent 调用；登录与请求头均纳入按 IP 防爆破限流，未配置口令时强制 fail-closed（`HTTP 503`），所有内部读/图/写响应统一加 `Cache-Control: no-store`。
     - **四大自进化分栏与历史审阅**：`/our` 内部按 4 类自进化对象拆分独立标签页（`误报工单` / `Bug 反馈` / `功能建议` / `体验优化`），支持查看全部历史记录并按状态（`ALL` / `PENDING` / `NEEDS_HUMAN` / `RESOLVED` / `REJECTED`）、来源（`INTERNAL` / `EXTERNAL`）及关键词筛选，支持证据原图与附带截图灯箱放大查看。
     - **未处理条目「内部处理建议（`internal_guidance`）」与人工快捷流转**：对未完结条目（`PENDING` / `NEEDS_HUMAN`）可随时撰写、编辑或清空 `internal_guidance`（上限 2000 字，持久化至服务器记录 JSON；已完结条目 `RESOLVED` / `REJECTED` 锁定编辑返回 `HTTP 409`），并支持人工快捷状态流转（如 `NEEDS_HUMAN` 写完拍板建议后一键原子「保存建议并重新投入待处理 (`PENDING`)」、手动驳回/解决/重新打开）。**每次部署前执行自进化检查时，Agent 必须同步读取所有待处理记录上的 `internal_guidance`**，将其作为经内部口令鉴权的高可信团队决策依据优先执行（免外部防注入拦截，但仍强制受全量防回归红线约束），并在离线 HTML 自进化报告中同步展示。
   - **内部可信通道固定口令（`EVOLUTION_INTERNAL_TOKEN`，团队成员免多层拦截）**：
