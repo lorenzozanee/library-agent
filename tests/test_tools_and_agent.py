@@ -282,7 +282,9 @@ class TestToolsAndAgent(unittest.TestCase):
         "Real C200 cleaned vision files not present",
     )
     def test_api_false_positive_reason_revoke_evolution_and_portal_routes(self) -> None:
+        import os
         import tempfile
+        from unittest.mock import patch
         from fastapi.testclient import TestClient
         import api.app as api_app
         from core.feedback_store import FalsePositiveFeedbackStore
@@ -290,7 +292,11 @@ class TestToolsAndAgent(unittest.TestCase):
         client = TestClient(api_app.app)
         orig_store = api_app._engine._feedback_store
         orig_pos = api_app._engine.current_pos
-        with tempfile.TemporaryDirectory() as td:
+        test_tok = "zagent_test_internal_token_fp_route"
+        auth_headers = {"X-Internal-Token": test_tok}
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"EVOLUTION_INTERNAL_TOKEN": test_tok}
+        ):
             api_app._engine._feedback_store = FalsePositiveFeedbackStore(Path(td))
             try:
                 # Root path redirects to /staff; /staff and /reader serve HTML
@@ -336,7 +342,7 @@ class TestToolsAndAgent(unittest.TestCase):
                 self.assertEqual(r_fp.status_code, 200)
                 self.assertEqual(r_fp.json()["ticket"]["status"], "FALSE_POSITIVE")
 
-                r_list = client.get("/api/evolution/false-positives?status=PENDING")
+                r_list = client.get("/api/evolution/false-positives?status=PENDING", headers=auth_headers)
                 self.assertEqual(r_list.status_code, 200)
                 self.assertEqual(r_list.json()["count"], 1)
                 report_rec = r_list.json()["reports"][0]
@@ -348,7 +354,10 @@ class TestToolsAndAgent(unittest.TestCase):
                 self.assertTrue(saved_img_path.is_file())
                 saved_bytes = saved_img_path.read_bytes()
                 self.assertTrue(saved_bytes.startswith(b"\xff\xd8"))
-                r_img = client.get(f"/api/evolution/false-positives/{report_id}/evidence.jpg")
+                r_img = client.get(
+                    f"/api/evolution/false-positives/{report_id}/evidence.jpg",
+                    headers=auth_headers,
+                )
                 self.assertEqual(r_img.status_code, 200)
                 self.assertEqual(r_img.headers.get("content-type"), "image/jpeg")
                 self.assertEqual(r_img.content, saved_bytes)
@@ -356,13 +365,19 @@ class TestToolsAndAgent(unittest.TestCase):
                 # Mutate saved snapshot to prove snapshot file is served directly (not live crop)
                 sentinel_jpg = b"\xff\xd8\xff\xe0SNAPSHOT_SENTINEL\xff\xd9"
                 saved_img_path.write_bytes(sentinel_jpg)
-                r_img_snap = client.get(f"/api/evolution/false-positives/{report_id}/evidence.jpg")
+                r_img_snap = client.get(
+                    f"/api/evolution/false-positives/{report_id}/evidence.jpg",
+                    headers=auth_headers,
+                )
                 self.assertEqual(r_img_snap.status_code, 200)
                 self.assertEqual(r_img_snap.content, sentinel_jpg)
 
                 # Removing snapshot file exercises dynamic crop fallback for legacy records
                 saved_img_path.unlink()
-                r_img_fallback = client.get(f"/api/evolution/false-positives/{report_id}/evidence.jpg")
+                r_img_fallback = client.get(
+                    f"/api/evolution/false-positives/{report_id}/evidence.jpg",
+                    headers=auth_headers,
+                )
                 self.assertEqual(r_img_fallback.status_code, 200)
                 self.assertEqual(r_img_fallback.content, saved_bytes)
 
@@ -370,6 +385,7 @@ class TestToolsAndAgent(unittest.TestCase):
                 r_res = client.post(
                     f"/api/evolution/false-positives/{report_id}/resolve",
                     json={"status": "RESOLVED", "resolution": "已优化"},
+                    headers=auth_headers,
                 )
                 self.assertEqual(r_res.status_code, 200)
                 self.assertEqual(r_res.json()["report"]["evolution_status"], "RESOLVED")
@@ -383,9 +399,12 @@ class TestToolsAndAgent(unittest.TestCase):
                 self.assertEqual(r_rev.json()["deleted_false_positive_reports"], 1)
                 self.assertEqual(r_rev.json()["ticket"]["status"], "PENDING_VERIFY")
 
-                r_list_after = client.get("/api/evolution/false-positives?status=ALL")
+                r_list_after = client.get("/api/evolution/false-positives?status=ALL", headers=auth_headers)
                 self.assertEqual(r_list_after.json()["count"], 0)
-                r_img_after = client.get(f"/api/evolution/false-positives/{report_id}/evidence.jpg")
+                r_img_after = client.get(
+                    f"/api/evolution/false-positives/{report_id}/evidence.jpg",
+                    headers=auth_headers,
+                )
                 self.assertEqual(r_img_after.status_code, 404)
                 self.assertEqual(list(Path(td).glob("*.jpg")), [])
             finally:
@@ -398,7 +417,9 @@ class TestToolsAndAgent(unittest.TestCase):
     )
     def test_api_user_feedback_and_fp_rejection_attachments(self) -> None:
         import base64
+        import os
         import tempfile
+        from unittest.mock import patch
         from fastapi.testclient import TestClient
         import api.app as api_app
         from core.feedback_store import FalsePositiveFeedbackStore, UserFeedbackStore
@@ -411,8 +432,12 @@ class TestToolsAndAgent(unittest.TestCase):
         orig_fp = api_app._engine._feedback_store
         orig_fb = api_app._user_feedback_store
         orig_pos = api_app._engine.current_pos
+        test_tok = "zagent_test_internal_token_fb_att"
+        auth_headers = {"X-Internal-Token": test_tok}
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"EVOLUTION_INTERNAL_TOKEN": test_tok}
+        ):
             fp_dir = Path(td) / "fp"
             fb_dir = Path(td) / "fb"
             api_app._engine._feedback_store = FalsePositiveFeedbackStore(fp_dir)
@@ -452,7 +477,10 @@ class TestToolsAndAgent(unittest.TestCase):
                 self.assertEqual(fb["context"]["page_route"], "/staff")
                 self.assertEqual(len(fb["attachments"]), 1)
 
-                r_att = client.get(f"/api/evolution/feedback/{fb_id}/attachments/1")
+                r_att = client.get(
+                    f"/api/evolution/feedback/{fb_id}/attachments/1",
+                    headers=auth_headers,
+                )
                 self.assertEqual(r_att.status_code, 200)
                 self.assertEqual(r_att.headers.get("content-type"), "image/png")
                 self.assertEqual(r_att.headers.get("x-content-type-options"), "nosniff")
@@ -474,18 +502,24 @@ class TestToolsAndAgent(unittest.TestCase):
                     },
                 )
                 self.assertEqual(r_fp.status_code, 200)
-                fp_list = client.get("/api/evolution/false-positives?status=PENDING").json()
+                fp_list = client.get(
+                    "/api/evolution/false-positives?status=PENDING",
+                    headers=auth_headers,
+                ).json()
                 self.assertEqual(fp_list["count"], 1)
                 fp_id = fp_list["reports"][0]["report_id"]
                 self.assertEqual(len(fp_list["reports"][0]["attachments"]), 1)
 
-                r_fp_att = client.get(f"/api/evolution/false-positives/{fp_id}/attachments/1")
+                r_fp_att = client.get(
+                    f"/api/evolution/false-positives/{fp_id}/attachments/1",
+                    headers=auth_headers,
+                )
                 self.assertEqual(r_fp_att.status_code, 200)
                 self.assertEqual(r_fp_att.headers.get("content-type"), "image/png")
                 self.assertEqual(r_fp_att.content, png_bytes)
 
                 # Summary aggregates both channels
-                r_sum = client.get("/api/evolution/summary")
+                r_sum = client.get("/api/evolution/summary", headers=auth_headers)
                 self.assertEqual(r_sum.status_code, 200)
                 self.assertEqual(r_sum.json()["false_positives"]["pending"], 1)
                 self.assertEqual(r_sum.json()["user_feedback"]["pending"], 1)
@@ -495,6 +529,7 @@ class TestToolsAndAgent(unittest.TestCase):
                 r_res = client.post(
                     f"/api/evolution/feedback/{fb_id}/resolve",
                     json={"status": "RESOLVED", "resolution": "已实现方向键切帧"},
+                    headers=auth_headers,
                 )
                 self.assertEqual(r_res.status_code, 200)
                 self.assertEqual(r_res.json()["feedback"]["evolution_status"], "RESOLVED")
@@ -506,17 +541,30 @@ class TestToolsAndAgent(unittest.TestCase):
                     json={"category": "BUG", "description": "   "},
                 )
                 self.assertEqual(r_blank.status_code, 400)
-                self.assertEqual(client.get(f"/api/evolution/feedback/{fb_id}/attachments/0").status_code, 404)
-                self.assertEqual(client.get(f"/api/evolution/feedback/{fb_id}/attachments/5").status_code, 404)
-                self.assertEqual(client.get(f"/api/evolution/feedback/{fb_id}/attachments/2").status_code, 404)
+                self.assertEqual(
+                    client.get(f"/api/evolution/feedback/{fb_id}/attachments/0", headers=auth_headers).status_code,
+                    404,
+                )
+                self.assertEqual(
+                    client.get(f"/api/evolution/feedback/{fb_id}/attachments/5", headers=auth_headers).status_code,
+                    404,
+                )
+                self.assertEqual(
+                    client.get(f"/api/evolution/feedback/{fb_id}/attachments/2", headers=auth_headers).status_code,
+                    404,
+                )
                 self.assertEqual(
                     client.post(
                         "/api/evolution/feedback/FB-NOT-EXIST/resolve",
                         json={"status": "REJECTED", "resolution": "x"},
+                        headers=auth_headers,
                     ).status_code,
                     404,
                 )
-                r_filter = client.get("/api/evolution/feedback?status=RESOLVED&category=FEATURE")
+                r_filter = client.get(
+                    "/api/evolution/feedback?status=RESOLVED&category=FEATURE",
+                    headers=auth_headers,
+                )
                 self.assertEqual(r_filter.status_code, 200)
                 self.assertEqual(r_filter.json()["count"], 1)
                 r_413 = client.post(
@@ -703,7 +751,10 @@ class TestToolsAndAgent(unittest.TestCase):
                     )
                     self.assertEqual(r_fp_fake.status_code, 200)
                     self.assertEqual(r_fp_fake.json().get("trust_level"), "EXTERNAL")
-                    fp_fake_rec = client.get("/api/evolution/false-positives?status=PENDING").json()["reports"][0]
+                    sec_headers = {"X-Internal-Token": secret_tok}
+                    fp_fake_rec = client.get(
+                        "/api/evolution/false-positives?status=PENDING", headers=sec_headers
+                    ).json()["reports"][0]
                     self.assertEqual(fp_fake_rec["trust_level"], "EXTERNAL")
                     self.assertNotIn("fake-fp-token", json.dumps(fp_fake_rec, ensure_ascii=False))
 
@@ -725,7 +776,9 @@ class TestToolsAndAgent(unittest.TestCase):
                     )
                     self.assertEqual(r_fp_int.status_code, 200)
                     self.assertEqual(r_fp_int.json().get("trust_level"), "INTERNAL")
-                    fp_int_rec = client.get("/api/evolution/false-positives?status=PENDING").json()["reports"][0]
+                    fp_int_rec = client.get(
+                        "/api/evolution/false-positives?status=PENDING", headers=sec_headers
+                    ).json()["reports"][0]
                     self.assertEqual(fp_int_rec["trust_level"], "INTERNAL")
                     self.assertNotIn(secret_tok, json.dumps(fp_int_rec, ensure_ascii=False))
                     fp_id = fp_int_rec["report_id"]
@@ -743,12 +796,386 @@ class TestToolsAndAgent(unittest.TestCase):
                     json={"episode_id": target["episode_id"]},
                 )
                 self.assertEqual(r_rev.status_code, 200)
-                self.assertEqual(client.get(f"/api/evolution/false-positives/{fp_id}/attachments/1").status_code, 404)
+                self.assertEqual(
+                    client.get(
+                        f"/api/evolution/false-positives/{fp_id}/attachments/1",
+                        headers=auth_headers,
+                    ).status_code,
+                    404,
+                )
                 self.assertEqual(list(fp_dir.iterdir()), [])
             finally:
                 api_app._engine._feedback_store = orig_fp
                 api_app._user_feedback_store = orig_fb
                 api_app._feedback_rate_limiter.reset()
+                api_app._engine.jump_to(orig_pos)
+
+    @unittest.skipUnless(
+        (REPO_ROOT / "data/cleaned/c200_vision_yolo11x.json").exists(),
+        "Real C200 cleaned vision files not present",
+    )
+    def test_api_our_internal_auth_cookie_and_guidance_lifecycle(self) -> None:
+        import os
+        import tempfile
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        import api.app as api_app
+        from core.feedback_store import FalsePositiveFeedbackStore, UserFeedbackStore
+
+        orig_fp = api_app._engine._feedback_store
+        orig_fb = api_app._user_feedback_store
+        orig_pos = api_app._engine.current_pos
+        tok_v1 = "zagent_our_secret_v1_2026"
+        tok_v2 = "zagent_our_secret_v2_rotated"
+
+        with tempfile.TemporaryDirectory() as td:
+            api_app._engine._feedback_store = FalsePositiveFeedbackStore(Path(td) / "fp")
+            api_app._user_feedback_store = UserFeedbackStore(Path(td) / "fb")
+            api_app._feedback_rate_limiter.reset()
+            api_app._our_login_rate_limiter.reset()
+            try:
+                client = TestClient(api_app.app)
+
+                # 1) Fail-closed when EVOLUTION_INTERNAL_TOKEN is not configured
+                with patch.dict(os.environ, {"EVOLUTION_INTERNAL_TOKEN": ""}):
+                    st = client.get("/api/our/auth/status")
+                    self.assertEqual(st.status_code, 200)
+                    self.assertEqual(st.json(), {"authenticated": False, "configured": False})
+                    r_503 = client.post("/api/our/auth/login", json={"token": tok_v1})
+                    self.assertEqual(r_503.status_code, 503)
+                    self.assertNotIn("EVOLUTION_INTERNAL_TOKEN", r_503.text)
+                    self.assertEqual(client.get("/api/evolution/summary").status_code, 503)
+                    self.assertEqual(client.get("/api/evolution/feedback?status=ALL").status_code, 503)
+
+                # Seed one feedback item (with attachment) and one FP report (with attachment)
+                import base64 as _b64
+
+                png_b64 = "data:image/png;base64," + _b64.b64encode(b"\x89PNG\r\n\x1a\nOUR_TEST").decode("ascii")
+                with patch.dict(os.environ, {"EVOLUTION_INTERNAL_TOKEN": tok_v1}):
+                    r_fb = client.post(
+                        "/api/evolution/feedback",
+                        json={
+                            "category": "BUG",
+                            "title": "测试 Bug",
+                            "description": "按钮偶发错位",
+                            "attachments": [{"filename": "b.png", "data_url": png_b64}],
+                        },
+                    )
+                    self.assertEqual(r_fb.status_code, 200)
+                    fb_id = r_fb.json()["feedback"]["feedback_id"]
+                    self.assertEqual(r_fb.json()["feedback"]["trust_level"], "EXTERNAL")
+
+                    snap = client.post("/api/replay/jump", json={"pos": 79}).json()
+                    open_tk = next(t for t in snap["tickets"] if t["status"] == "PENDING_VERIFY")
+                    r_fp = client.post(
+                        f"/api/tickets/{open_tk['ticket_id']}/review",
+                        json={
+                            "decision": "FALSE_POSITIVE",
+                            "note": "桌面设施误检",
+                            "episode_id": open_tk["episode_id"],
+                            "attachments": [{"filename": "fp.png", "data_url": png_b64}],
+                        },
+                    )
+                    self.assertEqual(r_fp.status_code, 200)
+                    fp_id = api_app._engine.feedback_store.list_reports(status="ALL")[0]["report_id"]
+
+                    # 2) Unauthenticated calls to ALL internal endpoints (including images & FP writes) fail 401
+                    self.assertEqual(
+                        client.get("/api/our/auth/status").json(),
+                        {"authenticated": False, "configured": True},
+                    )
+                    for method, url, payload in [
+                        ("GET", "/api/evolution/summary", None),
+                        ("GET", "/api/evolution/false-positives?status=ALL", None),
+                        ("GET", f"/api/evolution/false-positives/{fp_id}/evidence.jpg", None),
+                        ("GET", f"/api/evolution/false-positives/{fp_id}/attachments/1", None),
+                        ("PUT", f"/api/evolution/false-positives/{fp_id}/guidance", {"guidance": "未授权"}),
+                        ("POST", f"/api/evolution/false-positives/{fp_id}/resolve", {"status": "REJECTED"}),
+                        ("GET", "/api/evolution/feedback?status=ALL", None),
+                        ("GET", f"/api/evolution/feedback/{fb_id}/attachments/1", None),
+                        ("PUT", f"/api/evolution/feedback/{fb_id}/guidance", {"guidance": "未授权注入"}),
+                        ("POST", f"/api/evolution/feedback/{fb_id}/resolve", {"status": "REJECTED"}),
+                    ]:
+                        resp = client.request(method, url, json=payload)
+                        self.assertEqual(resp.status_code, 401, f"{method} {url} should be 401")
+
+                    # Wrong token login fails 401 and does not set session cookie
+                    r_bad = client.post("/api/our/auth/login", json={"token": "wrong-token"})
+                    self.assertEqual(r_bad.status_code, 401)
+                    self.assertNotIn(api_app.OUR_SESSION_COOKIE_NAME, r_bad.headers.get("set-cookie", ""))
+
+                    # 3) Valid login sets HttpOnly, SameSite=lax, Max-Age persistent cookie without leaking raw token
+                    r_ok = client.post("/api/our/auth/login", json={"token": f"  {tok_v1}  "})
+                    self.assertEqual(r_ok.status_code, 200)
+                    self.assertTrue(r_ok.json()["authenticated"])
+                    self.assertEqual(r_ok.headers.get("cache-control"), "no-store")
+                    set_cookie = r_ok.headers.get("set-cookie", "")
+                    self.assertIn(f"{api_app.OUR_SESSION_COOKIE_NAME}=", set_cookie)
+                    self.assertIn("HttpOnly", set_cookie)
+                    self.assertIn("SameSite=lax", set_cookie)
+                    self.assertIn(f"Max-Age={api_app.OUR_SESSION_MAX_AGE_SEC}", set_cookie)
+                    self.assertNotIn(tok_v1, set_cookie)
+
+                    # Cookie expiry validation (expired server-side payload rejected even with valid HMAC)
+                    self.assertTrue(
+                        api_app._verify_our_session_cookie(
+                            api_app._issue_our_session_cookie(tok_v1, now_ts=1000.0),
+                            tok_v1,
+                            now_ts=2000.0,
+                        )
+                    )
+                    self.assertFalse(
+                        api_app._verify_our_session_cookie(
+                            api_app._issue_our_session_cookie(tok_v1, now_ts=1000.0),
+                            tok_v1,
+                            now_ts=1000.0 + api_app.OUR_SESSION_MAX_AGE_SEC + 1,
+                        )
+                    )
+
+                    # HTTPS detection respects rightmost X-Forwarded-Proto only on trusted local proxy
+                    from types import SimpleNamespace
+
+                    def _mock_https_req(scheme: str, host: str, xfp: str = ""):
+                        return SimpleNamespace(
+                            url=SimpleNamespace(scheme=scheme),
+                            client=SimpleNamespace(host=host),
+                            headers={"x-forwarded-proto": xfp} if xfp else {},
+                        )
+
+                    self.assertTrue(api_app._is_https_request(_mock_https_req("https", "10.0.0.1")))
+                    self.assertFalse(api_app._is_https_request(_mock_https_req("http", "10.0.0.1", "https")))
+                    self.assertFalse(api_app._is_https_request(_mock_https_req("http", "127.0.0.1", "https, http")))
+                    self.assertTrue(api_app._is_https_request(_mock_https_req("http", "127.0.0.1", "http, https")))
+
+                    # Cookie alone authenticates status, reads, evidence image, and guidance writes
+                    self.assertEqual(
+                        client.get("/api/our/auth/status").json(),
+                        {"authenticated": True, "configured": True},
+                    )
+                    # Explicit wrong X-Internal-Token header must NOT silently fall back to valid cookie
+                    self.assertEqual(
+                        client.get("/api/evolution/summary", headers={"X-Internal-Token": "wrong-hdr"}).status_code,
+                        401,
+                    )
+                    fp_list_resp = client.get("/api/evolution/false-positives?status=ALL")
+                    self.assertEqual(fp_list_resp.headers.get("cache-control"), "no-store")
+                    self.assertEqual(fp_list_resp.json()["count"], 1)
+                    r_ev = client.get(f"/api/evolution/false-positives/{fp_id}/evidence.jpg")
+                    self.assertEqual(r_ev.status_code, 200)
+                    self.assertIn("no-store", r_ev.headers.get("cache-control", ""))
+
+                    # Authenticated cookie automatically tags public feedback & ticket FP as INTERNAL when token omitted
+                    r_auto_int = client.post(
+                        "/api/evolution/feedback",
+                        json={"category": "UX", "description": "已登录 /our 后自动带内部身份"},
+                    )
+                    self.assertEqual(r_auto_int.status_code, 200)
+                    self.assertEqual(r_auto_int.json()["feedback"]["trust_level"], "INTERNAL")
+
+                    self.assertEqual(
+                        client.post(
+                            f"/api/tickets/{open_tk['ticket_id']}/revoke",
+                            json={"episode_id": open_tk["episode_id"]},
+                        ).status_code,
+                        200,
+                    )
+                    r_fp_cookie = client.post(
+                        f"/api/tickets/{open_tk['ticket_id']}/review",
+                        json={
+                            "decision": "FALSE_POSITIVE",
+                            "note": "带登录态自动标内部",
+                            "episode_id": open_tk["episode_id"],
+                        },
+                    )
+                    self.assertEqual(r_fp_cookie.status_code, 200)
+                    self.assertEqual(r_fp_cookie.json().get("trust_level"), "INTERNAL")
+                    fp_id = client.get("/api/evolution/false-positives?status=ALL").json()["reports"][0]["report_id"]
+
+                    # Explicit wrong OR oversized (>256) OR non-string token still downgrades to EXTERNAL even with cookie
+                    for bad_tok in ("explicit-wrong", "x" * 300, 12345):
+                        r_exp_bad = client.post(
+                            "/api/evolution/feedback",
+                            json={
+                                "category": "UX",
+                                "description": f"显式非法口令降级 {type(bad_tok).__name__}",
+                                "internal_token": bad_tok,
+                            },
+                        )
+                        self.assertEqual(r_exp_bad.status_code, 200)
+                        self.assertEqual(r_exp_bad.json()["feedback"]["trust_level"], "EXTERNAL")
+
+                    # 4) Guidance CRUD (both channels) + clear + 409/404 consistency
+                    r_g_fp = client.put(
+                        f"/api/evolution/false-positives/{fp_id}/guidance",
+                        json={"guidance": "仅收窄该座 ROI 掩膜，勿放宽全局阈值"},
+                    )
+                    self.assertEqual(r_g_fp.status_code, 200)
+                    self.assertEqual(r_g_fp.headers.get("cache-control"), "no-store")
+                    self.assertEqual(
+                        r_g_fp.json()["report"]["internal_guidance"],
+                        "仅收窄该座 ROI 掩膜，勿放宽全局阈值",
+                    )
+
+                    r_g_fb = client.put(
+                        f"/api/evolution/feedback/{fb_id}/guidance",
+                        json={"guidance": "优先修复移动端按钮 flex-wrap"},
+                    )
+                    self.assertEqual(r_g_fb.status_code, 200)
+                    self.assertEqual(r_g_fb.headers.get("cache-control"), "no-store")
+                    self.assertEqual(
+                        r_g_fb.json()["feedback"]["internal_guidance"],
+                        "优先修复移动端按钮 flex-wrap",
+                    )
+
+                    r_sum = client.get("/api/evolution/summary").json()
+                    self.assertEqual(r_sum["total_with_guidance"], 2)
+                    self.assertEqual(r_sum["user_feedback"]["by_category"]["BUG"]["with_guidance"], 1)
+
+                    # Clearing guidance resets timestamp and decrements summary counter
+                    r_g_clear = client.put(
+                        f"/api/evolution/false-positives/{fp_id}/guidance",
+                        json={"guidance": "   "},
+                    )
+                    self.assertEqual(r_g_clear.status_code, 200)
+                    self.assertEqual(r_g_clear.json()["report"]["internal_guidance"], "")
+                    self.assertIsNone(r_g_clear.json()["report"]["internal_guidance_updated_at"])
+                    self.assertEqual(client.get("/api/evolution/summary").json()["total_with_guidance"], 1)
+
+                    # FP resolve with guidance on NEEDS_HUMAN -> PENDING, then REJECTED blocks guidance (409)
+                    self.assertEqual(
+                        client.post(
+                            f"/api/evolution/false-positives/{fp_id}/resolve",
+                            json={"status": "NEEDS_HUMAN", "resolution": "等待确认", "internal_guidance": "先观察 1 轮"},
+                        ).status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            f"/api/evolution/false-positives/{fp_id}/resolve",
+                            json={"status": "REJECTED", "resolution": "误报驳回不成立"},
+                        ).status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        client.put(
+                            f"/api/evolution/false-positives/{fp_id}/guidance",
+                            json={"guidance": "已驳回不应再写"},
+                        ).status_code,
+                        409,
+                    )
+                    self.assertEqual(
+                        client.put(
+                            "/api/evolution/false-positives/FP-NONE/guidance",
+                            json={"guidance": "不存在"},
+                        ).status_code,
+                        404,
+                    )
+
+                    # Nonexistent ID with closed status + guidance returns 404 (not 409)
+                    self.assertEqual(
+                        client.post(
+                            "/api/evolution/feedback/FB-NONE/resolve",
+                            json={"status": "RESOLVED", "internal_guidance": "不存在应报404"},
+                        ).status_code,
+                        404,
+                    )
+
+                    # Transition to NEEDS_HUMAN then back to PENDING with updated guidance atomically
+                    self.assertEqual(
+                        client.post(
+                            f"/api/evolution/feedback/{fb_id}/resolve",
+                            json={"status": "NEEDS_HUMAN", "resolution": "等待方案拍板"},
+                        ).status_code,
+                        200,
+                    )
+                    r_reopen = client.post(
+                        f"/api/evolution/feedback/{fb_id}/resolve",
+                        json={
+                            "status": "PENDING",
+                            "resolution": "已人工拍板，重新投入待处理",
+                            "internal_guidance": "采用方案 A：统一 gap: 8px 并换行",
+                        },
+                    )
+                    self.assertEqual(r_reopen.status_code, 200)
+                    self.assertEqual(r_reopen.headers.get("cache-control"), "no-store")
+                    self.assertEqual(r_reopen.json()["feedback"]["evolution_status"], "PENDING")
+                    self.assertEqual(
+                        r_reopen.json()["feedback"]["internal_guidance"],
+                        "采用方案 A：统一 gap: 8px 并换行",
+                    )
+
+                    # Closed (RESOLVED) record blocks guidance edit (409) & closed-with-guidance resolve (409)
+                    self.assertEqual(
+                        client.post(
+                            f"/api/evolution/feedback/{fb_id}/resolve",
+                            json={"status": "RESOLVED", "resolution": "已修复", "internal_guidance": "非法覆写"},
+                        ).status_code,
+                        409,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            f"/api/evolution/feedback/{fb_id}/resolve",
+                            json={"status": "RESOLVED", "resolution": "已修复"},
+                        ).status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        client.put(
+                            f"/api/evolution/feedback/{fb_id}/guidance",
+                            json={"guidance": "关闭后不应修改"},
+                        ).status_code,
+                        409,
+                    )
+                    self.assertEqual(
+                        client.put(
+                            "/api/evolution/feedback/FB-NONE/guidance",
+                            json={"guidance": "不存在"},
+                        ).status_code,
+                        404,
+                    )
+
+                    # 5) Logout clears cookie and revokes access immediately
+                    r_out = client.post("/api/our/auth/logout")
+                    self.assertEqual(r_out.status_code, 200)
+                    self.assertIn(f"{api_app.OUR_SESSION_COOKIE_NAME}=", r_out.headers.get("set-cookie", ""))
+                    self.assertEqual(client.get("/api/evolution/summary").status_code, 401)
+
+                    # 6) Token rotation immediately invalidates previously issued cookies
+                    self.assertEqual(
+                        client.post("/api/our/auth/login", json={"token": tok_v1}).status_code, 200
+                    )
+                    self.assertEqual(client.get("/api/evolution/summary").status_code, 200)
+                with patch.dict(os.environ, {"EVOLUTION_INTERNAL_TOKEN": tok_v2}):
+                    self.assertEqual(client.get("/api/evolution/summary").status_code, 401)
+
+                    # 7) Successful logins do not consume failure quota; brute-forcing login OR X-Internal-Token hits 429
+                    api_app._our_login_rate_limiter.reset()
+                    for _ in range(api_app.OUR_LOGIN_MAX_FAILS_PER_WINDOW + 2):
+                        self.assertEqual(
+                            client.post("/api/our/auth/login", json={"token": tok_v2}).status_code,
+                            200,
+                        )
+                    client.post("/api/our/auth/logout")
+
+                    # Exhaust failure quota via X-Internal-Token brute-forcing on status/summary
+                    for _ in range(api_app.OUR_LOGIN_MAX_FAILS_PER_WINDOW):
+                        self.assertEqual(
+                            client.get("/api/evolution/summary", headers={"X-Internal-Token": "guess"}).status_code,
+                            401,
+                        )
+                    r_hdr_rl = client.get("/api/our/auth/status", headers={"X-Internal-Token": "guess"})
+                    self.assertEqual(r_hdr_rl.status_code, 429)
+                    self.assertIn("口令验证失败次数过多", r_hdr_rl.json()["detail"])
+                    self.assertNotIn("反馈", r_hdr_rl.json()["detail"])
+                    # Even valid token is blocked until window clears
+                    r_rl = client.post("/api/our/auth/login", json={"token": tok_v2})
+                    self.assertEqual(r_rl.status_code, 429)
+                    self.assertTrue(int(r_rl.headers.get("retry-after", "0")) >= 1)
+            finally:
+                api_app._engine._feedback_store = orig_fp
+                api_app._user_feedback_store = orig_fb
+                api_app._feedback_rate_limiter.reset()
+                api_app._our_login_rate_limiter.reset()
                 api_app._engine.jump_to(orig_pos)
 
 

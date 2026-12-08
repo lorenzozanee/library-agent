@@ -22,7 +22,10 @@ from adapters.weather_cache import WeatherSunlightCache
 from agent.orchestrator import SeatAgentOrchestrator
 from core.feedback_store import (
     MAX_DATA_URL_LEN,
+    MAX_GUIDANCE_LEN,
     MAX_IMAGE_ATTACHMENTS,
+    VALID_EVOLUTION_STATUSES,
+    EvolutionStateConflictError,
     ImageAttachmentInput,
     TrustLevel,
     UserFeedbackStore,
@@ -49,6 +52,13 @@ FEEDBACK_DAY_WINDOW_SEC = 86400  # 24 hours
 FEEDBACK_MAX_PER_DAY = 20
 FEEDBACK_MAX_PENDING_QUEUE = 200
 _RATE_LIMITER_MAX_KEYS = 4096
+OUR_SESSION_COOKIE_NAME = "zagent_our_session"
+OUR_SESSION_MAX_AGE_SEC = 60 * 60 * 24 * 365  # 1 year persistent session
+_OUR_SESSION_VERSION = "v1"
+_INVALID_TOKEN_SENTINEL = "\x00__INVALID_INTERNAL_TOKEN__"
+OUR_LOGIN_RATE_WINDOW_SEC = 600
+OUR_LOGIN_MAX_FAILS_PER_WINDOW = 10
+OUR_LOGIN_MAX_FAILS_PER_DAY = 50
 
 
 class _FeedbackRateLimiter:
@@ -62,12 +72,16 @@ class _FeedbackRateLimiter:
         day_sec: int = FEEDBACK_DAY_WINDOW_SEC,
         max_per_day: int = FEEDBACK_MAX_PER_DAY,
         max_keys: int = _RATE_LIMITER_MAX_KEYS,
+        window_msg_template: str = "提交过于频繁：{win_min} 分钟内最多提交 {max_per_window} 条反馈，请稍后再试",
+        day_msg_template: str = "今日反馈提交已达上限（{max_per_day} 条/24小时），请明日再试",
     ) -> None:
         self._window_sec = window_sec
         self._max_per_window = max_per_window
         self._day_sec = day_sec
         self._max_per_day = max_per_day
         self._max_keys = max(1, max_keys)
+        self._window_msg_template = window_msg_template
+        self._day_msg_template = day_msg_template
         self._lock = threading.Lock()
         self._hits: OrderedDict[str, deque[float]] = OrderedDict()
 
@@ -110,14 +124,16 @@ class _FeedbackRateLimiter:
                     win_min = max(1, round(self._window_sec / 60))
                     raise HTTPException(
                         status_code=429,
-                        detail=f"提交过于频繁：{win_min} 分钟内最多提交 {self._max_per_window} 条反馈，请稍后再试",
+                        detail=self._window_msg_template.format(
+                            win_min=win_min, max_per_window=self._max_per_window
+                        ),
                         headers={"Retry-After": str(retry_after)},
                     )
                 if len(q) >= self._max_per_day:
                     retry_after = max(1, math.ceil((q[0] + self._day_sec) - now))
                     raise HTTPException(
                         status_code=429,
-                        detail=f"今日反馈提交已达上限（{self._max_per_day} 条/24小时），请明日再试",
+                        detail=self._day_msg_template.format(max_per_day=self._max_per_day),
                         headers={"Retry-After": str(retry_after)},
                     )
                 q.append(now)
@@ -148,31 +164,140 @@ def _extract_client_ip(request: Request) -> str:
     return host[:64]
 
 
-def _resolve_trust_level(provided_token: str) -> TrustLevel:
+def _get_configured_internal_token() -> str:
+    return os.environ.get("EVOLUTION_INTERNAL_TOKEN", "").strip()
+
+
+def _is_valid_internal_token(provided_token: str) -> bool:
+    expected = _get_configured_internal_token()
+    if not provided_token or provided_token == _INVALID_TOKEN_SENTINEL:
+        return False
+    given = provided_token.strip()
+    if not expected or not given:
+        return False
+    exp_digest = hashlib.sha256(expected.encode("utf-8")).digest()
+    giv_digest = hashlib.sha256(given.encode("utf-8")).digest()
+    return hmac.compare_digest(exp_digest, giv_digest)
+
+
+def _issue_our_session_cookie(expected_token: str, now_ts: float | None = None) -> str:
+    """Mint a stateless HMAC-signed session token with embedded server-side expiry."""
+    exp = int((time.time() if now_ts is None else now_ts) + OUR_SESSION_MAX_AGE_SEC)
+    payload = f"{_OUR_SESSION_VERSION}.{exp}"
+    key = hashlib.sha256(expected_token.encode("utf-8")).digest()
+    sig = hmac.new(key, payload.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def _verify_our_session_cookie(
+    cookie_val: str, expected_token: str, now_ts: float | None = None
+) -> bool:
+    parts = (cookie_val or "").strip().split(".")
+    if len(parts) != 3:
+        return False
+    ver, exp_str, sig = parts
+    if ver != _OUR_SESSION_VERSION or not exp_str.isdigit() or len(sig) != 64:
+        return False
+    now = time.time() if now_ts is None else now_ts
+    if int(exp_str) <= now:
+        return False
+    payload = f"{ver}.{exp_str}"
+    key = hashlib.sha256(expected_token.encode("utf-8")).digest()
+    expected_sig = hmac.new(key, payload.encode("ascii"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected_sig)
+
+
+def _is_https_request(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    host = request.client.host if request.client and request.client.host else ""
+    if host in _TRUSTED_LOCAL_PROXIES:
+        raw_xfp = (request.headers.get("x-forwarded-proto") or "").strip()
+        if raw_xfp:
+            parts = [p.strip().lower() for p in raw_xfp.split(",") if p.strip()]
+            if parts and parts[-1] == "https":
+                return True
+    return False
+
+
+def _is_internal_request_authenticated(
+    request: Request, *, enforce_header_rate_limit: bool = True
+) -> bool:
+    """Verify internal team access via X-Internal-Token header or HttpOnly signed session cookie.
+
+    When X-Internal-Token is explicitly supplied, it is validated strictly (no cookie fallback)
+    and invalid attempts are rate-limited to prevent brute-forcing via header endpoints.
+    """
+    expected = _get_configured_internal_token()
+    if not expected:
+        return False
+    header_tok = (request.headers.get("x-internal-token") or "").strip()
+    if header_tok:
+        if enforce_header_rate_limit:
+            client_ip = _extract_client_ip(request)
+            hit_ts = _our_login_rate_limiter.check_and_record(client_ip)
+            if _is_valid_internal_token(header_tok):
+                _our_login_rate_limiter.unrecord(client_ip, hit_ts)
+                return True
+            return False
+        return _is_valid_internal_token(header_tok)
+    cookie_val = (request.cookies.get(OUR_SESSION_COOKIE_NAME) or "").strip()
+    if cookie_val:
+        return _verify_our_session_cookie(cookie_val, expected)
+    return False
+
+
+def _require_internal_auth(request: Request) -> None:
+    if not _get_configured_internal_token():
+        raise HTTPException(
+            status_code=503,
+            detail="服务端尚未配置内部访问口令，内部自进化通道未启用",
+        )
+    if not _is_internal_request_authenticated(request, enforce_header_rate_limit=True):
+        raise HTTPException(
+            status_code=401,
+            detail="需要通过内部口令验证后方可访问自进化内部数据",
+        )
+
+
+def _resolve_trust_level(provided_token: str, request: Request | None = None) -> TrustLevel:
     """Constant-time check against fixed EVOLUTION_INTERNAL_TOKEN in .env.
 
     Empty or mismatched tokens NEVER block submission — they downgrade to
     EXTERNAL so untrusted callers still complete submission and enter full
-    multi-layer triage & anti-abuse gates.
+    multi-layer triage & anti-abuse gates. When no explicit token is supplied
+    in the body, an authenticated /our session cookie (or X-Internal-Token)
+    is honored automatically; explicitly provided wrong/malformed tokens never
+    fall back to the session cookie.
     """
-    expected = os.environ.get("EVOLUTION_INTERNAL_TOKEN", "").strip()
-    given = (provided_token or "").strip()
-    if not expected or not given:
+    if provided_token == _INVALID_TOKEN_SENTINEL:
         return "EXTERNAL"
-    exp_digest = hashlib.sha256(expected.encode("utf-8")).digest()
-    giv_digest = hashlib.sha256(given.encode("utf-8")).digest()
-    if hmac.compare_digest(exp_digest, giv_digest):
+    given = (provided_token or "").strip()
+    if given:
+        return "INTERNAL" if _is_valid_internal_token(given) else "EXTERNAL"
+    if request is not None and _is_internal_request_authenticated(
+        request, enforce_header_rate_limit=False
+    ):
         return "INTERNAL"
     return "EXTERNAL"
 
 
 def _coerce_internal_token(value: Any) -> str:
-    """Normalize malformed/oversized internal_token to '' so Pydantic never 422-blocks or echoes it."""
+    """Normalize internal_token without 422-blocking or echoing plaintext.
+
+    None / empty string map to '' (no token supplied); malformed non-string or
+    oversized values map to an internal invalid sentinel so they never silently
+    fall back to a session cookie.
+    """
+    if value is None:
+        return ""
     if not isinstance(value, str):
-        return ""
+        return _INVALID_TOKEN_SENTINEL
     trimmed = value.strip()
-    if len(trimmed) > 256:
+    if not trimmed:
         return ""
+    if len(trimmed) > 256:
+        return _INVALID_TOKEN_SENTINEL
     return trimmed
 
 
@@ -251,6 +376,14 @@ _lock = threading.RLock()
 _engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
 _user_feedback_store = UserFeedbackStore(REPO_ROOT / "data/evolution/user_feedback")
 _feedback_rate_limiter = _FeedbackRateLimiter()
+_our_login_rate_limiter = _FeedbackRateLimiter(
+    window_sec=OUR_LOGIN_RATE_WINDOW_SEC,
+    max_per_window=OUR_LOGIN_MAX_FAILS_PER_WINDOW,
+    day_sec=FEEDBACK_DAY_WINDOW_SEC,
+    max_per_day=OUR_LOGIN_MAX_FAILS_PER_DAY,
+    window_msg_template="口令验证失败次数过多：{win_min} 分钟内最多尝试 {max_per_window} 次，请稍后再试",
+    day_msg_template="今日口令验证失败已达上限（{max_per_day} 次/24小时），请明日再试",
+)
 _weather = WeatherSunlightCache()
 _registry = ToolRegistry(_engine, _weather, lock=_lock)
 _orchestrator = SeatAgentOrchestrator(_registry, repo_root=REPO_ROOT)
@@ -339,6 +472,20 @@ class EvolutionResolveRequest(BaseModel):
     status: Literal["PENDING", "RESOLVED", "NEEDS_HUMAN", "REJECTED"]
     resolution: str = Field(default="", max_length=2000)
     report_file: str | None = Field(default=None, max_length=260)
+    internal_guidance: str | None = Field(default=None, max_length=MAX_GUIDANCE_LEN)
+
+
+class EvolutionGuidanceRequest(BaseModel):
+    guidance: str = Field(default="", max_length=MAX_GUIDANCE_LEN)
+
+
+class OurLoginRequest(BaseModel):
+    token: str = Field(default="")
+
+    @field_validator("token", mode="before")
+    @classmethod
+    def _validate_token(cls, v: Any) -> str:
+        return _coerce_internal_token(v)
 
 
 class UserFeedbackCreateRequest(BaseModel):
@@ -515,9 +662,9 @@ def get_seat_detail(seat_id: str, window_min: int = Query(default=180, ge=10, le
 
 
 @app.post("/api/tickets/{ticket_id}/review")
-def review_ticket(ticket_id: str, req: TicketReviewRequest) -> dict[str, Any]:
+def review_ticket(ticket_id: str, req: TicketReviewRequest, request: Request) -> dict[str, Any]:
     trust_level: TrustLevel = (
-        _resolve_trust_level(req.internal_token)
+        _resolve_trust_level(req.internal_token, request=request)
         if req.decision == "FALSE_POSITIVE"
         else "EXTERNAL"
     )
@@ -571,20 +718,82 @@ def revoke_ticket_review(
         }
 
 
+@app.get("/api/our/auth/status")
+def our_auth_status(request: Request) -> JSONResponse:
+    configured = bool(_get_configured_internal_token())
+    authenticated = (
+        _is_internal_request_authenticated(request, enforce_header_rate_limit=True)
+        if configured
+        else False
+    )
+    return JSONResponse(
+        {"authenticated": authenticated, "configured": configured},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/our/auth/login")
+def our_auth_login(req: OurLoginRequest, request: Request) -> JSONResponse:
+    expected = _get_configured_internal_token()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="服务端尚未配置内部访问口令，无法登录内部工作台",
+        )
+    client_ip = _extract_client_ip(request)
+    hit_ts = _our_login_rate_limiter.check_and_record(client_ip)
+    if not _is_valid_internal_token(req.token):
+        raise HTTPException(status_code=401, detail="内部口令不正确，请核对后重试")
+    _our_login_rate_limiter.unrecord(client_ip, hit_ts)
+    resp = JSONResponse({"authenticated": True}, headers={"Cache-Control": "no-store"})
+    resp.set_cookie(
+        key=OUR_SESSION_COOKIE_NAME,
+        value=_issue_our_session_cookie(expected),
+        max_age=OUR_SESSION_MAX_AGE_SEC,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/our/auth/logout")
+def our_auth_logout(request: Request) -> JSONResponse:
+    resp = JSONResponse({"authenticated": False}, headers={"Cache-Control": "no-store"})
+    resp.delete_cookie(
+        key=OUR_SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+    )
+    return resp
+
+
 @app.get("/api/evolution/false-positives")
 def list_false_positive_reports(
+    request: Request,
     status: Literal["PENDING", "RESOLVED", "NEEDS_HUMAN", "REJECTED", "ALL"] = Query(default="PENDING"),
-) -> dict[str, Any]:
+) -> JSONResponse:
+    _require_internal_auth(request)
     with _lock:
         store = _engine.feedback_store
     if store is None:
-        return {"status_filter": status, "count": 0, "reports": []}
+        return JSONResponse(
+            {"status_filter": status, "count": 0, "reports": []},
+            headers={"Cache-Control": "no-store"},
+        )
     reports = store.list_reports(status=status)
-    return {"status_filter": status, "count": len(reports), "reports": reports}
+    return JSONResponse(
+        {"status_filter": status, "count": len(reports), "reports": reports},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/evolution/false-positives/{report_id}/evidence.jpg")
-def get_false_positive_evidence_image(report_id: str) -> Response:
+def get_false_positive_evidence_image(report_id: str, request: Request) -> Response:
+    _require_internal_auth(request)
     with _lock:
         store = _engine.feedback_store
     if store is None:
@@ -630,12 +839,17 @@ def get_false_positive_evidence_image(report_id: str) -> Response:
     return Response(
         content=jpg_bytes,
         media_type=media_type,
-        headers={"X-Content-Type-Options": "nosniff", "Content-Disposition": "inline"},
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": "inline",
+            "Cache-Control": "private, no-store",
+        },
     )
 
 
 @app.get("/api/evolution/false-positives/{report_id}/attachments/{attachment_index}")
-def get_false_positive_attachment(report_id: str, attachment_index: int) -> Response:
+def get_false_positive_attachment(report_id: str, attachment_index: int, request: Request) -> Response:
+    _require_internal_auth(request)
     if attachment_index < 1 or attachment_index > MAX_IMAGE_ATTACHMENTS:
         raise HTTPException(status_code=404, detail="Attachment not found")
     with _lock:
@@ -649,12 +863,19 @@ def get_false_positive_attachment(report_id: str, attachment_index: int) -> Resp
     return Response(
         content=raw,
         media_type=mime,
-        headers={"X-Content-Type-Options": "nosniff", "Content-Disposition": "inline"},
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": "inline",
+            "Cache-Control": "private, no-store",
+        },
     )
 
 
 @app.post("/api/evolution/false-positives/{report_id}/resolve")
-def resolve_false_positive_report(report_id: str, req: EvolutionResolveRequest) -> dict[str, Any]:
+def resolve_false_positive_report(
+    report_id: str, req: EvolutionResolveRequest, request: Request
+) -> JSONResponse:
+    _require_internal_auth(request)
     with _lock:
         store = _engine.feedback_store
     if store is None:
@@ -665,17 +886,40 @@ def resolve_false_positive_report(report_id: str, req: EvolutionResolveRequest) 
             req.status,
             resolution=req.resolution,
             report_file=req.report_file,
+            internal_guidance=req.internal_guidance,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except EvolutionStateConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"report": updated}
+    return JSONResponse({"report": updated}, headers={"Cache-Control": "no-store"})
+
+
+@app.put("/api/evolution/false-positives/{report_id}/guidance")
+def update_false_positive_guidance(
+    report_id: str, req: EvolutionGuidanceRequest, request: Request
+) -> JSONResponse:
+    _require_internal_auth(request)
+    with _lock:
+        store = _engine.feedback_store
+    if store is None:
+        raise HTTPException(status_code=503, detail="Feedback store not configured")
+    try:
+        updated = store.update_internal_guidance(report_id, req.guidance)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except EvolutionStateConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse({"report": updated}, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/evolution/feedback")
 def create_user_feedback(req: UserFeedbackCreateRequest, request: Request) -> dict[str, Any]:
-    trust_level = _resolve_trust_level(req.internal_token)
+    trust_level = _resolve_trust_level(req.internal_token, request=request)
     client_ip = _extract_client_ip(request)
     hit_ts: float | None = None
     if trust_level == "EXTERNAL":
@@ -723,20 +967,26 @@ def create_user_feedback(req: UserFeedbackCreateRequest, request: Request) -> di
 
 @app.get("/api/evolution/feedback")
 def list_user_feedback(
+    request: Request,
     status: Literal["PENDING", "RESOLVED", "NEEDS_HUMAN", "REJECTED", "ALL"] = Query(default="PENDING"),
     category: Literal["BUG", "FEATURE", "UX", "ALL"] = Query(default="ALL"),
-) -> dict[str, Any]:
+) -> JSONResponse:
+    _require_internal_auth(request)
     items = _user_feedback_store.list_feedback(status=status, category=category)
-    return {
-        "status_filter": status,
-        "category_filter": category,
-        "count": len(items),
-        "items": items,
-    }
+    return JSONResponse(
+        {
+            "status_filter": status,
+            "category_filter": category,
+            "count": len(items),
+            "items": items,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/evolution/feedback/{feedback_id}/attachments/{attachment_index}")
-def get_user_feedback_attachment(feedback_id: str, attachment_index: int) -> Response:
+def get_user_feedback_attachment(feedback_id: str, attachment_index: int, request: Request) -> Response:
+    _require_internal_auth(request)
     if attachment_index < 1 or attachment_index > MAX_IMAGE_ATTACHMENTS:
         raise HTTPException(status_code=404, detail="Attachment not found")
     try:
@@ -746,38 +996,84 @@ def get_user_feedback_attachment(feedback_id: str, attachment_index: int) -> Res
     return Response(
         content=raw,
         media_type=mime,
-        headers={"X-Content-Type-Options": "nosniff", "Content-Disposition": "inline"},
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": "inline",
+            "Cache-Control": "private, no-store",
+        },
     )
 
 
 @app.post("/api/evolution/feedback/{feedback_id}/resolve")
-def resolve_user_feedback(feedback_id: str, req: EvolutionResolveRequest) -> dict[str, Any]:
+def resolve_user_feedback(
+    feedback_id: str, req: EvolutionResolveRequest, request: Request
+) -> JSONResponse:
+    _require_internal_auth(request)
     try:
         updated = _user_feedback_store.update_evolution_status(
             feedback_id,
             req.status,
             resolution=req.resolution,
             report_file=req.report_file,
+            internal_guidance=req.internal_guidance,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except EvolutionStateConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"feedback": updated}
+    return JSONResponse({"feedback": updated}, headers={"Cache-Control": "no-store"})
+
+
+@app.put("/api/evolution/feedback/{feedback_id}/guidance")
+def update_user_feedback_guidance(
+    feedback_id: str, req: EvolutionGuidanceRequest, request: Request
+) -> JSONResponse:
+    _require_internal_auth(request)
+    try:
+        updated = _user_feedback_store.update_internal_guidance(feedback_id, req.guidance)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except EvolutionStateConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse({"feedback": updated}, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/evolution/summary")
-def get_evolution_summary() -> dict[str, Any]:
+def get_evolution_summary(request: Request) -> JSONResponse:
+    _require_internal_auth(request)
     with _lock:
         fp_store = _engine.feedback_store
         fb_store = _user_feedback_store
-    fp_counts = fp_store.count_summary() if fp_store else {"pending": 0, "total": 0}
+    fp_counts = (
+        fp_store.count_summary()
+        if fp_store
+        else {
+            "pending": 0,
+            "total": 0,
+            "by_status": {s: 0 for s in VALID_EVOLUTION_STATUSES},
+            "with_guidance": 0,
+        }
+    )
     fb_counts = fb_store.count_summary()
-    return {
-        "false_positives": fp_counts,
-        "user_feedback": fb_counts,
-        "total_pending": fp_counts["pending"] + fb_counts["pending"],
-    }
+    return JSONResponse(
+        {
+            "false_positives": fp_counts,
+            "user_feedback": fb_counts,
+            "total_pending": fp_counts["pending"] + fb_counts["pending"],
+            "total_needs_human": (
+                fp_counts["by_status"]["NEEDS_HUMAN"] + fb_counts["by_status"]["NEEDS_HUMAN"]
+            ),
+            "total_resolved": (
+                fp_counts["by_status"]["RESOLVED"] + fb_counts["by_status"]["RESOLVED"]
+            ),
+            "total_with_guidance": fp_counts["with_guidance"] + fb_counts["with_guidance"],
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/api/agent/{role}/chat/stream")
@@ -830,6 +1126,19 @@ def reader_page() -> FileResponse:
     if not index_path.exists():
         raise HTTPException(status_code=404, detail="Frontend not found")
     return FileResponse(str(index_path), media_type="text/html")
+
+
+@app.get("/our", include_in_schema=False)
+@app.get("/our/", include_in_schema=False)
+def our_internal_page() -> FileResponse:
+    our_path = WEB_DIR / "our.html"
+    if not our_path.exists():
+        raise HTTPException(status_code=404, detail="Internal workbench frontend not found")
+    return FileResponse(
+        str(our_path),
+        media_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 if WEB_DIR.exists():

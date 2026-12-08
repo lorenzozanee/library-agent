@@ -32,6 +32,10 @@ MAX_GUIDANCE_LEN = 2000
 GUIDANCE_EDITABLE_STATUSES: tuple[str, ...] = ("PENDING", "NEEDS_HUMAN")
 
 
+class EvolutionStateConflictError(ValueError):
+    """Raised when an operation conflicts with the record's current or target evolution_status."""
+
+
 @dataclass(frozen=True)
 class ImageAttachmentInput:
     data: bytes
@@ -307,10 +311,6 @@ class _BaseEvolutionStore:
         if internal_guidance is not None:
             if not isinstance(internal_guidance, str):
                 raise ValueError("内部处理建议必须为文本字符串")
-            if status not in GUIDANCE_EDITABLE_STATUSES:
-                raise ValueError(
-                    "仅待处理（PENDING）或待人工决策（NEEDS_HUMAN）的条目可同步编辑内部处理建议"
-                )
             clean_guidance = internal_guidance.strip()
             if len(clean_guidance) > MAX_GUIDANCE_LEN:
                 raise ValueError(f"内部处理建议不能超过 {MAX_GUIDANCE_LEN} 字")
@@ -318,6 +318,10 @@ class _BaseEvolutionStore:
             found = self._find_by_id_locked(record_id)
             if found is None:
                 raise KeyError(f"Unknown {self._entity_label}: {record_id}")
+            if clean_guidance is not None and status not in GUIDANCE_EDITABLE_STATUSES:
+                raise EvolutionStateConflictError(
+                    "仅待处理（PENDING）或待人工决策（NEEDS_HUMAN）的条目可同步编辑内部处理建议"
+                )
             path, data = found
             now_iso = datetime.now().astimezone().isoformat()
             data["evolution_status"] = status
@@ -345,7 +349,7 @@ class _BaseEvolutionStore:
             path, data = found
             cur_status = data.get("evolution_status")
             if cur_status not in GUIDANCE_EDITABLE_STATUSES:
-                raise ValueError(
+                raise EvolutionStateConflictError(
                     "仅待处理（PENDING）或待人工决策（NEEDS_HUMAN）的条目可编辑内部处理建议"
                 )
             data["internal_guidance"] = clean
