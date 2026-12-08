@@ -315,7 +315,7 @@
 
   <!-- Simulated JWB Booking Floorplan Modal (Reader Recommendation -> Booking Map) -->
   <div class="modal-backdrop hidden" id="bookingMapModal">
-    <div class="modal-card modal-card-wide jwb-modal-card">
+    <div class="modal-card modal-card-jwb">
       <div class="modal-head jwb-modal-head">
         <div>
           <h3 id="jwbModalTitle">交我办 · 主馆 C200 东区实时选座平面图</h3>
@@ -325,13 +325,7 @@
       </div>
       <div class="modal-body jwb-modal-body" id="jwbModalBody">
         <div class="jwb-rec-banner" id="jwbRecBanner"></div>
-        <div class="jwb-legend-bar">
-          <span><i class="jwb-dot jwb-free"></i> 全绿：此刻至闭馆全空闲</span>
-          <span><i class="jwb-dot jwb-partial"></i> 绿黄：部分时段被约 / 部分可约</span>
-          <span><i class="jwb-dot jwb-full"></i> 全黄：此刻至闭馆全部已约满</span>
-          <span><i class="jwb-dot jwb-target-ico"></i> 推荐目标座位</span>
-        </div>
-        <div class="jwb-canvas-scroll" id="jwbCanvasScroll">
+        <div class="jwb-map-stage" id="jwbMapStage">
           <div class="jwb-map-board" id="jwbMapBoard"></div>
         </div>
         <div class="jwb-seat-inspector" id="jwbSeatInspector"></div>

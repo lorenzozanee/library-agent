@@ -1113,21 +1113,6 @@
     };
     renderJwbBookingMapModal();
     $("bookingMapModal")?.classList.remove("hidden");
-    requestAnimationFrame(() => {
-      const scroller = $("jwbCanvasScroll");
-      const targetEl = $("jwbMapBoard")?.querySelector(".jwb-seat-circle.is-recommended");
-      if (scroller && targetEl) {
-        const sRect = scroller.getBoundingClientRect();
-        const tRect = targetEl.getBoundingClientRect();
-        const targetLeft = scroller.scrollLeft + (tRect.left - sRect.left) - sRect.width / 2 + tRect.width / 2;
-        const targetTop = scroller.scrollTop + (tRect.top - sRect.top) - sRect.height / 2 + tRect.height / 2;
-        scroller.scrollTo({
-          left: Math.max(0, targetLeft),
-          top: Math.max(0, targetTop),
-          behavior: "smooth",
-        });
-      }
-    });
   }
 
   function renderJwbBookingMapModal() {
@@ -1166,69 +1151,311 @@
       availCache[s.seat_id] = computeJwbSeatAvailability(s, snap.timestamp);
     }
 
-    const renderSeatCircle = (num) => {
-      const sid = `LC2-E-${String(num).padStart(3, "0")}`;
-      const av = availCache[sid] || { status: "free", label: "" };
-      const isRec = sid === ctx.targetSeatId;
-      const isSel = sid === ctx.selectedSeatId;
-      const cls = [
-        "jwb-seat-circle",
-        `state-${av.status}`,
-        isRec ? "is-recommended" : "",
-        isSel && !isRec ? "is-selected" : "",
-      ]
-        .filter(Boolean)
-        .join(" ");
-      const pin = isRec ? `<span class="jwb-target-pin">★ 推荐</span>` : "";
-      return `<button type="button" class="${cls}" data-jwb-seat="${escapeHtml(sid)}" title="${escapeHtml(sid)} | ${escapeHtml(av.label)}">${pin}${String(num).padStart(3, "0")}</button>`;
+    // Camera-up (North-up) layout matching C200 East Zone real floorplan & camera view:
+    // Bottom -> Top = South (camera/entrance) -> North
+    // Left = 7 horizontal double-sided 6-seat wooden tables (T1..T7, 025..108)
+    // Center = vertical central aisle
+    // Right = 6 east-window 2x2 wooden cubicle clusters (C1..C6, 001..024) + vertical east-window wall
+    const longTableSpecs = [
+      { idx: 0, y: 16 },  // T1: 025..036 (North)
+      { idx: 1, y: 100 }, // T2: 037..048
+      { idx: 2, y: 177 }, // T3: 049..060
+      { idx: 3, y: 270 }, // T4: 061..072
+      { idx: 4, y: 350 }, // T5: 073..084
+      { idx: 5, y: 442 }, // T6: 085..096
+      { idx: 6, y: 523 }, // T7: 097..108 (South / camera near)
+    ];
+    const cubicleSpecs = [
+      { idx: 0, y: 24 },  // C1: 001..004 (North)
+      { idx: 1, y: 114 }, // C2: 005..008
+      { idx: 2, y: 248 }, // C3: 009..012
+      { idx: 3, y: 338 }, // C4: 013..016
+      { idx: 4, y: 434 }, // C5: 017..020
+      { idx: 5, y: 523 }, // C6: 021..024 (South / camera near)
+    ];
+    const westPillarYs = [92.5, 344.5, 517];
+    const eastPillarYs = [103.5, 327.5, 513];
+    const woodToneIds = ["jwbWoodA", "jwbWoodB", "jwbWoodC", "jwbWoodD"];
+    const tileW = 36;
+    const deskHalfH = 16;
+    const deskH = deskHalfH * 2; // 32
+    const seatR = 10;
+    const longX0 = 28;
+    const cubX0 = 308;
+
+    const statusFill = (st) => {
+      if (st === "free") return "#43a829";
+      if (st === "partial") return "url(#jwbHalfSplit)";
+      return "#fac728";
     };
 
-    // Left zone: 7 double-sided 6-seat long tables (LC2-E-025 .. 108)
-    const leftTablesHtml = [];
-    for (let t = 0; t < 7; t++) {
-      const base = 25 + t * 12;
-      const northNums = [base + 5, base + 4, base + 3, base + 2, base + 1, base];
-      const southNums = [base + 6, base + 7, base + 8, base + 9, base + 10, base + 11];
-      leftTablesHtml.push(`
-        <div class="jwb-table-unit">
-          <div class="jwb-seat-row cols-6">${northNums.map(renderSeatCircle).join("")}</div>
-          <div class="jwb-wood-desk">长桌 ${t + 1}</div>
-          <div class="jwb-seat-row cols-6">${southNums.map(renderSeatCircle).join("")}</div>
-        </div>`);
+    const deskSvgParts = [];
+    const seatNodes = [];
+
+    const addWoodTable = (x0, unitY, cols, seed, isCubicle) => {
+      const deskY = unitY + 18.5;
+      const totalW = cols * tileW;
+      // Subtle ambient grounding shadow under desk block
+      deskSvgParts.push(
+        `<rect x="${x0 + 1}" y="${deskY + 1.5}" width="${totalW}" height="${deskH}" rx="1.5" fill="rgba(55,38,20,0.12)" />`
+      );
+      for (let c = 0; c < cols; c++) {
+        const tx = x0 + c * tileW;
+        const topTone = woodToneIds[(seed * 3 + c) % woodToneIds.length];
+        const botTone = woodToneIds[(seed * 5 + c + 1) % woodToneIds.length];
+        // North & South oak plank tiles
+        deskSvgParts.push(
+          `<rect x="${tx}" y="${deskY}" width="${tileW}" height="${deskHalfH}" fill="url(#${topTone})" />`,
+          `<rect x="${tx}" y="${deskY + deskHalfH}" width="${tileW}" height="${deskHalfH}" fill="url(#${botTone})" />`,
+          `<rect x="${tx}" y="${deskY}" width="${tileW}" height="${deskH}" fill="url(#jwbWoodGrainH)" />`
+        );
+        if (c > 0) {
+          deskSvgParts.push(
+            `<line x1="${tx}" y1="${deskY}" x2="${tx}" y2="${deskY + deskH}" stroke="#7b5a39" stroke-width="0.9" stroke-opacity="0.72" />`
+          );
+        }
+      }
+      // Center horizontal seam (thicker high partition for east-window cubicles)
+      deskSvgParts.push(
+        `<line x1="${x0}" y1="${deskY + deskHalfH}" x2="${x0 + totalW}" y2="${deskY + deskHalfH}" stroke="${isCubicle ? "#6e4e2f" : "#876542"}" stroke-width="${isCubicle ? "1.6" : "0.9"}" stroke-opacity="${isCubicle ? "0.78" : "0.58"}" />`,
+        `<rect x="${x0}" y="${deskY}" width="${totalW}" height="${deskH}" fill="none" stroke="#8f6c48" stroke-width="0.95" />`
+      );
+    };
+
+    const collectSeat = (num, cx, cy, side, deskMidY) => {
+      const numStr = String(num).padStart(3, "0");
+      const sid = `LC2-E-${numStr}`;
+      const av = availCache[sid] || { status: "free", label: "" };
+      seatNodes.push({ sid, numStr, cx, cy, side, deskMidY, av });
+    };
+
+    for (const tb of longTableSpecs) {
+      addWoodTable(longX0, tb.y, 6, tb.idx + 1, false);
+      const base = 25 + tb.idx * 12;
+      const deskY = tb.y + 18.5;
+      const deskMidY = deskY + deskHalfH;
+      const northCy = deskY - 8.5;          // kisses top desk edge
+      const southCy = deskY + deskH + 8.5;  // kisses bottom desk edge
+      for (let c = 0; c < 6; c++) {
+        const cx = longX0 + c * tileW + tileW / 2;
+        collectSeat(base + 5 - c, cx, northCy, "north", deskMidY); // North row: right->left
+        collectSeat(base + 6 + c, cx, southCy, "south", deskMidY); // South row: left->right
+      }
     }
 
-    // Right zone: 6 east-window single cubicle clusters (LC2-E-001 .. 024)
-    const rightClustersHtml = [];
-    for (let c = 0; c < 6; c++) {
-      const base = c * 4 + 1;
-      const northNums = [base + 1, base]; // left(even, aisle), right(odd, east window)
-      const southNums = [base + 3, base + 2];
-      rightClustersHtml.push(`
-        <div class="jwb-table-unit">
-          <div class="jwb-seat-row cols-2">${northNums.map(renderSeatCircle).join("")}</div>
-          <div class="jwb-wood-desk cubicle-desk">东窗卡座 ${c + 1}</div>
-          <div class="jwb-seat-row cols-2">${southNums.map(renderSeatCircle).join("")}</div>
-        </div>`);
+    for (const cb of cubicleSpecs) {
+      addWoodTable(cubX0, cb.y, 2, cb.idx + 11, true);
+      const base = cb.idx * 4 + 1;
+      const deskY = cb.y + 18.5;
+      const deskMidY = deskY + deskHalfH;
+      const northCy = deskY - 8.5;
+      const southCy = deskY + deskH + 8.5;
+      const aisleCx = cubX0 + tileW / 2;
+      const winCx = cubX0 + tileW + tileW / 2;
+      // Left(even, aisle), Right(odd, east window)
+      collectSeat(base + 1, aisleCx, northCy, "north", deskMidY);
+      collectSeat(base, winCx, northCy, "north", deskMidY);
+      collectSeat(base + 3, aisleCx, southCy, "south", deskMidY);
+      collectSeat(base + 2, winCx, southCy, "south", deskMidY);
     }
+
+    const renderSeatGroup = (node, isRec, isSel) => {
+      const fill = statusFill(node.av.status);
+      const tip = `${node.sid} | ${node.av.label}`;
+      const extraRings = isRec
+        ? `<circle cx="${node.cx}" cy="${node.cy}" r="${seatR + 2.2}" fill="none" stroke="#9e1b32" stroke-width="2.2" class="jwb-svg-pulse" />
+           <circle cx="${node.cx}" cy="${node.cy}" r="${seatR + 1.8}" fill="none" stroke="#ffffff" stroke-width="2.8" />
+           <circle cx="${node.cx}" cy="${node.cy}" r="${seatR + 3.6}" fill="none" stroke="#9e1b32" stroke-width="2.4" />`
+        : isSel
+          ? `<circle cx="${node.cx}" cy="${node.cy}" r="${seatR + 1.5}" fill="none" stroke="#ffffff" stroke-width="2.4" />
+             <circle cx="${node.cx}" cy="${node.cy}" r="${seatR + 3.1}" fill="none" stroke="#1d4ed8" stroke-width="2" />`
+          : "";
+      return `
+        <g class="jwb-svg-seat${isRec ? " is-recommended" : ""}${isSel ? " is-selected" : ""}" role="button" tabindex="0" data-jwb-seat="${escapeHtml(node.sid)}" aria-label="${escapeHtml(tip)}">
+          <title>${escapeHtml(tip)}</title>
+          <circle cx="${node.cx}" cy="${node.cy}" r="${seatR + 4}" fill="transparent" />
+          ${extraRings}
+          <circle class="jwb-seat-disc" cx="${node.cx}" cy="${node.cy}" r="${seatR}" fill="${fill}" />
+          <circle class="jwb-seat-hover-ring" cx="${node.cx}" cy="${node.cy}" r="${seatR + 1.4}" fill="none" stroke="#1e293b" stroke-width="1.5" />
+        </g>`;
+    };
+
+    // Anchor callout pills cleanly inside the wooden desk band so zero neighboring seats are obscured
+    const pillWidthFor = (labelText) => Math.max(40, labelText.length * 6.8 + 12);
+    const renderDeskCallout = (node, labelText, bgColor, pillX) => {
+      const pillW = pillWidthFor(labelText);
+      const pillH = 18;
+      const px = Math.min(Math.max(pillX, 6), 382 - pillW);
+      const pointerX = Math.min(Math.max(node.cx, px + 7), px + pillW - 7);
+      const py = node.deskMidY - pillH / 2;
+      const tri =
+        node.side === "north"
+          ? `${pointerX - 4},${py} ${pointerX + 4},${py} ${node.cx},${py - 5.5}`
+          : `${pointerX - 4},${py + pillH} ${pointerX + 4},${py + pillH} ${node.cx},${py + pillH + 5.5}`;
+      return `
+        <g pointer-events="none">
+          <polygon points="${tri}" fill="${bgColor}" />
+          <rect x="${px}" y="${py}" width="${pillW}" height="${pillH}" rx="9" fill="${bgColor}" stroke="#ffffff" stroke-width="1.2" />
+          <text x="${px + pillW / 2}" y="${py + 12.2}" text-anchor="middle" fill="#ffffff" font-size="9.5" font-weight="800" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">${escapeHtml(labelText)}</text>
+        </g>`;
+    };
+
+    const normalSeatHtml = [];
+    let recNode = null;
+    let selNode = null;
+    for (const node of seatNodes) {
+      if (node.sid === ctx.targetSeatId) {
+        recNode = node;
+      } else if (node.sid === ctx.selectedSeatId) {
+        selNode = node;
+      } else {
+        normalSeatHtml.push(renderSeatGroup(node, false, false));
+      }
+    }
+
+    const pillarSvg = [
+      ...westPillarYs.map(
+        (py) => `<circle cx="15" cy="${py}" r="6" fill="#4b5058" stroke="#2c3036" stroke-width="1.1" />`
+      ),
+      ...eastPillarYs.map(
+        (py) => `<circle cx="386" cy="${py}" r="6" fill="#4b5058" stroke="#2c3036" stroke-width="1.1" />`
+      ),
+    ].join("");
+
+    // Render target & selected seats on topmost layer so callouts/rings are never occluded
+    const overlayHtml = [];
+    if (selNode) {
+      overlayHtml.push(renderSeatGroup(selNode, false, true));
+    }
+    if (recNode) {
+      overlayHtml.push(renderSeatGroup(recNode, true, false));
+    }
+    if (recNode && selNode) {
+      const recLabel = `★ ${recNode.numStr}`;
+      const selLabel = selNode.numStr;
+      const recW = pillWidthFor(recLabel);
+      const selW = pillWidthFor(selLabel);
+      let recPx = Math.min(Math.max(recNode.cx - recW / 2, 6), 382 - recW);
+      let selPx = Math.min(Math.max(selNode.cx - selW / 2, 6), 382 - selW);
+      const sameDesk = Math.abs(recNode.deskMidY - selNode.deskMidY) < 4;
+      const gap = 4;
+      if (sameDesk && selPx < recPx + recW + gap && recPx < selPx + selW + gap) {
+        // Displace horizontally along the desk band without overlapping any seat disc
+        const selOnLeft = selNode.cx < recNode.cx || (selNode.cx === recNode.cx && recPx > 280);
+        if (selOnLeft) {
+          const trySel = recPx - selW - gap;
+          if (trySel >= 6) {
+            selPx = trySel;
+          } else {
+            selPx = 6;
+            recPx = Math.min(382 - recW, selPx + selW + gap);
+          }
+        } else {
+          const trySel = recPx + recW + gap;
+          if (trySel + selW <= 382) {
+            selPx = trySel;
+          } else {
+            selPx = 382 - selW;
+            recPx = Math.max(6, selPx - recW - gap);
+          }
+        }
+      }
+      overlayHtml.push(renderDeskCallout(selNode, selLabel, "#1d4ed8", selPx));
+      overlayHtml.push(renderDeskCallout(recNode, recLabel, "#9e1b32", recPx));
+    } else if (selNode) {
+      const selW = pillWidthFor(selNode.numStr);
+      overlayHtml.push(renderDeskCallout(selNode, selNode.numStr, "#1d4ed8", selNode.cx - selW / 2));
+    } else if (recNode) {
+      const recLabel = `★ ${recNode.numStr}`;
+      const recW = pillWidthFor(recLabel);
+      overlayHtml.push(renderDeskCallout(recNode, recLabel, "#9e1b32", recNode.cx - recW / 2));
+    }
+
+    const renderVerticalChars = (chars, x, startY, stepY, fill, fontSize, fontWeight) =>
+      `<text x="${x}" y="${startY}" text-anchor="middle" fill="${fill}" font-size="${fontSize}" font-weight="${fontWeight}" font-family="system-ui, -apple-system, sans-serif">${chars
+        .map((ch, i) => `<tspan x="${x}"${i === 0 ? "" : ` dy="${stepY}"`}>${ch}</tspan>`)
+        .join("")}</text>`;
 
     const board = $("jwbMapBoard");
+    const focusedSid = document.activeElement?.closest?.("#jwbMapBoard [data-jwb-seat]")?.getAttribute("data-jwb-seat");
     board.innerHTML = `
-      <div>
-        <div class="jwb-zone-title">双面六人长桌阅览区（025 ~ 108 · 北→南）</div>
-        <div class="jwb-left-tables">${leftTablesHtml.join("")}</div>
-      </div>
-      <div class="jwb-aisle-col">中央主过道</div>
-      <div>
-        <div class="jwb-zone-title">靠东窗单人高隔板卡座（001 ~ 024）</div>
-        <div class="jwb-right-clusters">${rightClustersHtml.join("")}</div>
-      </div>`;
+      <svg class="jwb-map-svg" width="422" height="622" viewBox="0 0 422 622" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg" role="group" aria-label="主馆 C200 东区 108 座实时选座平面图">
+        <defs>
+          <pattern id="jwbFloorGrain" width="24" height="24" patternUnits="userSpaceOnUse">
+            <rect width="24" height="24" fill="#eff0f2" />
+            <circle cx="3" cy="5" r="0.8" fill="#d8dbe0" />
+            <circle cx="15" cy="3" r="0.7" fill="#e1e3e8" />
+            <circle cx="9" cy="13" r="0.85" fill="#dadce2" />
+            <circle cx="21" cy="11" r="0.7" fill="#e3e5ea" />
+            <circle cx="4" cy="20" r="0.75" fill="#dcdfe4" />
+            <circle cx="17" cy="21" r="0.85" fill="#d7dae0" />
+            <circle cx="12" cy="7" r="0.6" fill="#ffffff" fill-opacity="0.7" />
+            <circle cx="20" cy="18" r="0.65" fill="#ffffff" fill-opacity="0.65" />
+          </pattern>
+          <linearGradient id="jwbWoodA" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#c39c72" />
+            <stop offset="30%" stop-color="#d2ae87" />
+            <stop offset="68%" stop-color="#c9a176" />
+            <stop offset="100%" stop-color="#bd9468" />
+          </linearGradient>
+          <linearGradient id="jwbWoodB" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#cba47b" />
+            <stop offset="40%" stop-color="#d8b791" />
+            <stop offset="78%" stop-color="#cda67c" />
+            <stop offset="100%" stop-color="#c1986d" />
+          </linearGradient>
+          <linearGradient id="jwbWoodC" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#be956a" />
+            <stop offset="35%" stop-color="#cca57b" />
+            <stop offset="72%" stop-color="#c39b70" />
+            <stop offset="100%" stop-color="#b78d61" />
+          </linearGradient>
+          <linearGradient id="jwbWoodD" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#d0ab83" />
+            <stop offset="45%" stop-color="#dcbe9b" />
+            <stop offset="80%" stop-color="#cfb08b" />
+            <stop offset="100%" stop-color="#c49d73" />
+          </linearGradient>
+          <pattern id="jwbWoodGrainH" width="36" height="12" patternUnits="userSpaceOnUse">
+            <line x1="0" y1="2" x2="36" y2="2" stroke="#7d562d" stroke-opacity="0.14" stroke-width="0.7" />
+            <line x1="0" y1="5" x2="36" y2="5" stroke="#fff6e6" stroke-opacity="0.2" stroke-width="0.6" />
+            <line x1="0" y1="7.5" x2="36" y2="7.5" stroke="#6f4a24" stroke-opacity="0.12" stroke-width="0.6" />
+            <line x1="0" y1="10.5" x2="36" y2="10.5" stroke="#855d34" stroke-opacity="0.15" stroke-width="0.8" />
+          </pattern>
+          <linearGradient id="jwbHalfSplit" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="50%" stop-color="#43a829" />
+            <stop offset="50%" stop-color="#fac728" />
+          </linearGradient>
+        </defs>
 
-    board.querySelectorAll("button[data-jwb-seat]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        ctx.selectedSeatId = btn.dataset.jwbSeat;
-        renderJwbBookingMapModal();
-      });
-    });
+        <!-- Textured Floor (extended horizontally so letterboxed heights remain seamless) -->
+        <rect x="-240" y="0" width="902" height="622" fill="url(#jwbFloorGrain)" />
+
+        <!-- Subtle Spatial Orientation Cues -->
+        ${renderVerticalChars(["中", "央", "主", "过", "道"], 276, 276, 15, "#9aa0aa", 10.5, 600)}
+        <text x="276" y="611" text-anchor="middle" fill="#7c828d" font-size="10" font-weight="600" font-family="system-ui, -apple-system, sans-serif">↑ 摄像头视角 · 南入口</text>
+
+        <!-- Right East-Window Architectural Wall Bar -->
+        <rect x="386" y="16" width="16" height="578" rx="1.5" fill="#aeb2b8" stroke="#4d5259" stroke-width="1.35" />
+        ${renderVerticalChars(["东", "侧", "落", "地", "窗"], 394, 194, 13, "#2e3238", 9.5, 700)}
+
+        <!-- Structural Pillars -->
+        <g aria-hidden="true">${pillarSvg}</g>
+
+        <!-- Wooden Desks -->
+        <g aria-hidden="true">${deskSvgParts.join("")}</g>
+
+        <!-- Seat Circles -->
+        <g>${normalSeatHtml.join("")}</g>
+
+        <!-- Highlighted Target & Selected Seat Overlay -->
+        <g>${overlayHtml.join("")}</g>
+      </svg>`;
+
+    if (focusedSid) {
+      const escapedSid = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(focusedSid) : focusedSid.replace(/"/g, '\\"');
+      board.querySelector(`[data-jwb-seat="${escapedSid}"]`)?.focus({ preventScroll: true });
+    }
 
     // Bottom inspector for selected seat
     const selSid = ctx.selectedSeatId || ctx.targetSeatId;
@@ -1250,6 +1477,8 @@
           <span class="jwb-status-badge state-${escapeHtml(selAv.status)}">${escapeHtml(selAv.label)}</span>
         </div>
         <div class="jwb-slots-pills">${freePills}${bookedPills}</div>`;
+    } else {
+      $("jwbSeatInspector").innerHTML = "";
     }
   }
 
@@ -1859,6 +2088,21 @@
     $("btnCloseJwbModal")?.addEventListener("click", closeBookingMapModal);
     $("bookingMapModal")?.addEventListener("click", (e) => {
       if (e.target === $("bookingMapModal")) closeBookingMapModal();
+    });
+    const selectJwbSeatFromEvent = (target) => {
+      const seatEl = target?.closest?.("[data-jwb-seat]");
+      if (!seatEl || !state.bookingMapCtx) return;
+      state.bookingMapCtx.selectedSeatId = seatEl.getAttribute("data-jwb-seat");
+      renderJwbBookingMapModal();
+    };
+    $("jwbMapBoard")?.addEventListener("click", (e) => selectJwbSeatFromEvent(e.target));
+    $("jwbMapBoard")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        const seatEl = e.target?.closest?.("[data-jwb-seat]");
+        if (!seatEl) return;
+        e.preventDefault();
+        selectJwbSeatFromEvent(seatEl);
+      }
     });
 
     $("btnCloseFpModal")?.addEventListener("click", closeFpRejectModal);
