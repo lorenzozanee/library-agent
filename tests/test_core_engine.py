@@ -1198,6 +1198,87 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
             self.assertEqual(len(list(fp_dir.glob("*.webp"))), 1)
             self.assertEqual(len(list(fp_dir.glob("*.json"))), 1)
 
+            # 4) Dual-channel HTML evolution report embeds FP extra_images + Feedback screenshots & escapes XSS
+            from core.evolution_report import (
+                EvolutionReportItem,
+                FeedbackEvolutionReportItem,
+                render_evolution_report_html,
+            )
+
+            dual_html = render_evolution_report_html(
+                title="双通道自进化测试报告",
+                items=[
+                    EvolutionReportItem(
+                        ticket_id="TK-0100",
+                        report_id=fp_new["report_id"],
+                        seat_id="LC2-E-012",
+                        frame_index=80,
+                        replay_timestamp="2026-10-29T14:45:27",
+                        reject_reason="附现场补充图",
+                        status="RESOLVED",
+                        root_cause_and_fix="已微调 ROI",
+                        evidence_image_bytes=jpg_bytes,
+                        extra_images=[(webp_bytes, "馆员实拍图")],
+                    )
+                ],
+                feedback_items=[
+                    FeedbackEvolutionReportItem(
+                        feedback_id=c1["feedback_id"],
+                        category="FEATURE",
+                        title="新增 <script>alert(1)</script> 快捷键",
+                        description="希望支持方向键切帧",
+                        submitted_at="2026-10-29T15:00:00+08:00",
+                        status="NEEDS_HUMAN",
+                        analysis_and_action="涉及全局快捷键冲突评估，交由人工决定",
+                        reporter_role="librarian",
+                        contact="王馆员",
+                        context_summary="/staff · 1440x900 · yolo11x",
+                        verification_lines=["pytest 35/35", "PC/Mobile 截图通过"],
+                        attachments=[(png_bytes, "桌面截图"), (gif_bytes, "录屏动图"), (b"<svg/>", "恶意SVG应过滤")],
+                        after_images=[(jpg_bytes, "实现后效果图")],
+                    )
+                ],
+            )
+            self.assertIn("一、馆员工单误报驳回排查", dual_html)
+            self.assertIn("二、用户建议 / Bug 反馈排查", dual_html)
+            self.assertIn("馆员实拍图", dual_html)
+            self.assertIn("实现后效果图", dual_html)
+            self.assertIn("pytest 35/35", dual_html)
+            self.assertIn("data:image/webp;base64,", dual_html)
+            self.assertIn("data:image/gif;base64,", dual_html)
+            self.assertNotIn("恶意SVG应过滤", dual_html)
+            self.assertNotIn("<script>alert(1)</script>", dual_html)
+            self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", dual_html)
+
+            # Feedback-only report (with invalid image falling back to placeholder) + write_evolution_report passthrough
+            from core.evolution_report import write_evolution_report
+
+            fb_only_item = FeedbackEvolutionReportItem(
+                feedback_id=c2["feedback_id"],
+                category="BUG",
+                title="仅反馈模式无图测试",
+                description="检查无图占位与非法字节过滤",
+                submitted_at="2026-10-29T15:05:00+08:00",
+                status="REJECTED",
+                analysis_and_action="违背人工终审边界，退回人工确认",
+                attachments=[(b"NOT_IMAGE", "坏图")],
+            )
+            fb_only_path = write_evolution_report(
+                title="仅建议反馈报告",
+                feedback_items=[fb_only_item],
+                report_dir=Path(td) / "rep",
+                auto_open=False,
+            )
+            fb_only_html = fb_only_path.read_text(encoding="utf-8")
+            self.assertIn("本次排查建议 / Bug 反馈", fb_only_html)
+            self.assertIn("无附带截图", fb_only_html)
+            self.assertNotIn("一、馆员工单误报驳回排查", fb_only_html)
+
+            # Empty dual queue
+            empty_html = render_evolution_report_html(title="空队列报告")
+            self.assertIn("本次排查自进化队列", empty_html)
+            self.assertIn("本次检查未发现待处理的误报工单或用户建议/Bug 反馈。", empty_html)
+
     @unittest.skipUnless(
         (REPO_ROOT / "data/cleaned/c200_vision_yolo11x.json").exists(),
         "Real C200 cleaned vision files not present",
@@ -1229,6 +1310,53 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         self.assertEqual(st063["vision_state"], 1)
         self.assertEqual(st063["anomaly_code"], 0)
         self.assertEqual([t for t in snap147["tickets"] if t["seat_id"] == "LC2-E-063"], [])
+
+    def test_far_head_score_mid_far_fg_head_clipping_and_modes(self) -> None:
+        """Unit test for _far_head_score: bright saturation clipping, symmetric lum/chroma, bg_lab=None, far_dark_head."""
+        import numpy as np
+        from adapters.c200_replay.run_yolo_baseline import FixedCameraResidualContext
+
+        mask = np.ones((4, 4), dtype=bool)
+        bg_gray = np.full((4, 4), 255.0, dtype=np.float32)
+        cur_gray = np.full((4, 4), 255.0, dtype=np.float32)
+        bg_lab = np.full((4, 4, 3), 128.0, dtype=np.float32)
+        cur_lab = np.full((4, 4, 3), 128.0, dtype=np.float32)
+
+        # Saturated white (255 * 1.25 clipped to 255) must NOT trigger false foreground
+        score_sat = FixedCameraResidualContext._far_head_score(
+            cur_gray[mask], cur_lab, mask, bg_gray, bg_lab,
+            cur_ref_l=125.0, bg_ref_l=100.0, is_right_far=False, head_mode="mid_far_fg_head",
+        )
+        self.assertEqual(score_sat, 0.0)
+
+        # Symmetric brightening (light shirt over dark empty chair) triggers mid_far_fg_head but NOT far_dark_head
+        bg_dark = np.full((4, 4), 60.0, dtype=np.float32)
+        cur_bright = np.full((4, 4), 160.0, dtype=np.float32)
+        self.assertEqual(
+            FixedCameraResidualContext._far_head_score(
+                cur_bright[mask], cur_lab, mask, bg_dark, None,
+                cur_ref_l=100.0, bg_ref_l=100.0, is_right_far=False, head_mode="mid_far_fg_head",
+            ),
+            1.0,
+        )
+        self.assertEqual(
+            FixedCameraResidualContext._far_head_score(
+                cur_bright[mask], cur_lab, mask, bg_dark, None,
+                cur_ref_l=100.0, bg_ref_l=100.0, is_right_far=False, head_mode="far_dark_head",
+            ),
+            0.0,
+        )
+
+        # Pure LAB chroma shift > 18 triggers mid_far_fg_head even with identical luminance
+        cur_lab_chroma = bg_lab.copy()
+        cur_lab_chroma[:, :, 1] = 150.0  # delta = 22 > 18
+        self.assertEqual(
+            FixedCameraResidualContext._far_head_score(
+                cur_gray[mask], cur_lab_chroma, mask, bg_gray, bg_lab,
+                cur_ref_l=100.0, bg_ref_l=100.0, is_right_far=False, head_mode="mid_far_fg_head",
+            ),
+            1.0,
+        )
 
         engine.switch_model("yolo11s")
         snap162 = engine.jump_to(161)
