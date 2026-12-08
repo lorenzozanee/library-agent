@@ -353,13 +353,20 @@
       chip.classList.toggle("active", Number(chip.dataset.pos) === snap.pos);
     });
 
-    const sum = snap.summary;
-    const bc = sum.booking_counts;
-    const vc = sum.vision_counts;
-    const totalBooked = bc.CHECKED_IN + bc.TEMP_LEAVE + bc.RESERVED_UNCHECKED;
-    $("kpiOccupancy").textContent = `${(sum.occupancy_rate * 100).toFixed(1)}%`;
+    const sum = snap.summary || {};
+    const bc = sum.booking_counts || {};
+    const vc = sum.vision_counts || {};
+    const checkedIn = Number(bc.CHECKED_IN) || 0;
+    const tempLeave = Number(bc.TEMP_LEAVE) || 0;
+    const reservedUnchecked = Number(bc.RESERVED_UNCHECKED) || 0;
+    const freeSeats = Number(bc.FREE) || 0;
+    const totalBooked = checkedIn + tempLeave + reservedUnchecked;
+    const totalSeats = Number(sum.total_seats) || (totalBooked + freeSeats);
+    const bookingRatePct =
+      totalSeats > 0 ? (totalBooked / totalSeats) * 100 : (Number(sum.occupancy_rate) || 0) * 100;
+    $("kpiOccupancy").textContent = `${bookingRatePct.toFixed(1)}%`;
     $("kpiBookingBreak").textContent =
-      `预约 ${totalBooked}（签到 ${bc.CHECKED_IN} · 暂离 ${bc.TEMP_LEAVE} · 未签 ${bc.RESERVED_UNCHECKED}）· 空闲 ${bc.FREE}`;
+      `预约 ${totalBooked}（签到 ${checkedIn} · 暂离 ${tempLeave} · 未签 ${reservedUnchecked}）· 空闲 ${freeSeats}`;
 
     const acc = snap.vision_accuracy;
     const fAcc = snap.current_frame_accuracy;

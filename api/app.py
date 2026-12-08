@@ -401,11 +401,11 @@ def _find_pos_near(hhmm: str) -> int:
 
 
 HIGHLIGHTS = [
-    {"id": "open", "label": "08:05 清晨开馆", "desc": "低上座率与东向采光推荐", "pos": _find_pos_near("08:05:00")},
+    {"id": "open", "label": "08:05 清晨开馆", "desc": "低预约率与东向采光推荐", "pos": _find_pos_near("08:05:00")},
     {"id": "a5_097", "label": "11:27 LC2-E-097 留物", "desc": "前排高清离开未暂离与连环抢座", "pos": _find_pos_near("11:27:00")},
     {"id": "lunch", "label": "12:13 午间暂离", "desc": "7名读者合法暂离零误报", "pos": _find_pos_near("12:13:00")},
     {"id": "pm_peak", "label": "14:45 下午高峰", "desc": "70+座在用，多条件找座与异常核验", "pos": _find_pos_near("14:45:00")},
-    {"id": "eve_peak", "label": "20:00 晚间满座", "desc": "87%上座率与馆员空间问答", "pos": _find_pos_near("20:00:00")},
+    {"id": "eve_peak", "label": "20:00 晚间满座", "desc": "90.7%预约率与馆员空间问答", "pos": _find_pos_near("20:00:00")},
 ]
 
 # Boot directly to afternoon busy peak (14:45) so clients read live server state

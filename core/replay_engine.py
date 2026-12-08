@@ -762,6 +762,13 @@ class LibraryReplayEngine:
         if model_acc and str(frame["frame_index"]) in (model_acc.get("per_frame") or {}):
             frame_acc = model_acc["per_frame"][str(frame["frame_index"])]
 
+        total_seats = len(self._seat_ids)
+        booked_seats = (
+            booking_counts["CHECKED_IN"]
+            + booking_counts["TEMP_LEAVE"]
+            + booking_counts["RESERVED_UNCHECKED"]
+        )
+
         return {
             "active_image_source": self._active_image_source,
             "available_image_sources": self.available_image_sources,
@@ -793,15 +800,13 @@ class LibraryReplayEngine:
             "default_rule_thresholds": self.serialize_rule_thresholds(self._default_rule_config),
             "detections": frame["detections"],
             "summary": {
-                "total_seats": len(self._seat_ids),
+                "total_seats": total_seats,
                 "monitored_seats": len(self._roi_seats),
+                "booked_seats": booked_seats,
                 "booking_counts": booking_counts,
                 "vision_counts": vision_counts,
                 "anomaly_counts": anomaly_counts,
-                "occupancy_rate": round(
-                    (booking_counts["CHECKED_IN"] + booking_counts["TEMP_LEAVE"]) / max(1, len(self._seat_ids)),
-                    4,
-                ),
+                "occupancy_rate": round(booked_seats / max(1, total_seats), 6),
                 "pending_verify_tickets": pending_verify_count,
                 "in_grace_tickets": in_grace_count,
                 "total_reminders_sent": len(self._sm.messages),

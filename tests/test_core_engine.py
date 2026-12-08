@@ -1640,6 +1640,53 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
             )
             self.assertNotIn('<div class="guidance-box">', blank_guid_html)
 
+    @unittest.skipUnless(
+        (REPO_ROOT / "data/cleaned/c200_vision_yolo11x.json").exists(),
+        "Real C200 cleaned vision files not present",
+    )
+    def test_booking_occupancy_rate_matches_booked_seats_without_double_rounding(self) -> None:
+        """occupancy_rate must equal booked_seats / total_seats (CHECKED_IN + TEMP_LEAVE + RESERVED_UNCHECKED) with no 1-decimal double-rounding drift."""
+        from tools.registry import ToolRegistry
+
+        engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
+        for pos in range(engine.total_frames):
+            snap = engine.jump_to(pos)
+            summary = snap["summary"]
+            bc = summary["booking_counts"]
+            total = summary["total_seats"]
+            expected_booked = bc["CHECKED_IN"] + bc["TEMP_LEAVE"] + bc["RESERVED_UNCHECKED"]
+            self.assertEqual(summary["booked_seats"], expected_booked)
+            self.assertEqual(expected_booked + bc["FREE"], total)
+            self.assertAlmostEqual(summary["occupancy_rate"], expected_booked / total, places=6)
+            # Ensure 1-decimal percentage formatting matches exact integer ratio (no double-rounding drift)
+            exact_pct = f"{(expected_booked / total) * 100:.1f}"
+            from_rate_pct = f"{summary['occupancy_rate'] * 100:.1f}"
+            self.assertEqual(from_rate_pct, exact_pct, f"rounding drift at pos={pos}")
+
+        # Verify 19:03:26 (pos=130): 96 booked (82+8+6) / 108 = 88.9%, FREE=12
+        snap_130 = engine.jump_to(130)
+        s130 = snap_130["summary"]
+        self.assertEqual(s130["booked_seats"], 96)
+        self.assertEqual(s130["booking_counts"]["FREE"], 12)
+        self.assertEqual(f"{s130['occupancy_rate'] * 100:.1f}%", "88.9%")
+
+        # Verify ToolRegistry query_zone_analytics exposes consistent booked_seats_now & reserved_unchecked_now
+        from adapters.weather_cache import WeatherSunlightCache
+        from agent.orchestrator import SeatAgentOrchestrator
+
+        reg = ToolRegistry(engine, WeatherSunlightCache())
+        for metric in ("overview", "occupancy"):
+            analytics = reg.execute("librarian", "query_zone_analytics", {"metric": metric})
+            self.assertEqual(analytics["booked_seats_now"], 96)
+            self.assertEqual(analytics["reserved_unchecked_now"], 6)
+            self.assertEqual(analytics["checked_in_now"], 82)
+            self.assertEqual(analytics["temp_leave_now"], 8)
+            self.assertEqual(analytics["free_seats_now"], 12)
+        orch = SeatAgentOrchestrator(reg, REPO_ROOT)
+        self.assertIn("当前预约率 88.9%", orch._summarize_tool_result("query_zone_analytics", analytics))
+        # Defensive check for None summary/occupancy_rate
+        self.assertIn("当前预约率 0.0%", orch._summarize_tool_result("query_zone_analytics", {"summary": {"occupancy_rate": None}}))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -92,5 +92,5 @@ class QueryZoneAnalyticsInput(BaseModel):
     floor: str = Field(default="二楼", description="楼层名称。")
     metric: Literal["overview", "occupancy", "anomalies", "pending_tickets", "hotspots"] = Field(
         default="overview",
-        description="统计维度：overview(综合) / occupancy(上座率) / anomalies(异常分布) / pending_tickets(待核验工单队列) / hotspots(高频占座热点)。",
+        description="统计维度：overview(综合) / occupancy(系统预约率) / anomalies(异常分布) / pending_tickets(待核验工单队列) / hotspots(高频占座热点)。",
     )

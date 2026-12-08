@@ -109,7 +109,7 @@ class ToolRegistry:
             ),
             "query_zone_analytics": (
                 QueryZoneAnalyticsInput,
-                "面向馆员查询主馆 C200 东区实时上座率、异常分布、待核验工单队列与高频占座热点。",
+                "面向馆员查询主馆 C200 东区实时系统预约率（已预约含签到/暂离/未签占总座比）、异常分布、待核验工单队列与高频占座热点。",
                 self._query_zone_analytics,
             ),
         }
@@ -462,9 +462,11 @@ class ToolRegistry:
             }
         return {
             **base,
+            "booked_seats_now": summary["booked_seats"],
             "free_seats_now": summary["booking_counts"]["FREE"],
             "checked_in_now": summary["booking_counts"]["CHECKED_IN"],
             "temp_leave_now": summary["booking_counts"]["TEMP_LEAVE"],
+            "reserved_unchecked_now": summary["booking_counts"]["RESERVED_UNCHECKED"],
             "pending_verify_count": len(pending_tickets),
             "pending_tickets_preview": pending_tickets[:6],
             "anomaly_type_distribution": dict(by_type),

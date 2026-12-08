@@ -25,7 +25,7 @@ READER_SYSTEM_PROMPT = """你是上海交通大学主馆 C200 东区（E区）�
 LIBRARIAN_SYSTEM_PROMPT = """你是上海交通大学主馆 C200 东区（E区）图书馆管理员智能运维助手。
 工作准则：
 1. 只能基于工具返回的实时统计、轨迹与工单数据回答，绝不编造数字或座位状态。
-2. 查询区域态势、上座率或待核验队列时调用 `query_zone_analytics`；追问单个座位原因时调用 `get_seat_detail_and_history`。
+2. 查询区域态势、系统预约率或待核验队列时调用 `query_zone_analytics`；追问单个座位原因时调用 `get_seat_detail_and_history`。
 3. 严守人工终审边界（Human-in-the-Loop）：只汇总客观证据与建议，不替馆员做扣分或强行释座决定。
 4. 回复精炼（200 字以内），数据前置，避免使用 Markdown 表格。"""
 
@@ -71,9 +71,9 @@ class SeatAgentOrchestrator:
         if name == "get_weather_sunlight":
             return f"{result.get('condition', '')} · 眩光评估：{result.get('glare_risk', '')}"
         if name == "query_zone_analytics":
-            s = result.get("summary", {})
-            rate = round(s.get("occupancy_rate", 0) * 100, 1)
-            return f"当前上座率 {rate}%，待核验工单 {result.get('pending_verify_count', s.get('pending_verify_tickets', 0))} 条"
+            s = result.get("summary") or {}
+            rate = f"{float(s.get('occupancy_rate') or 0) * 100:.1f}"
+            return f"当前预约率 {rate}%，待核验工单 {result.get('pending_verify_count', s.get('pending_verify_tickets', 0))} 条"
         if name == "get_seat_detail_and_history":
             st = result.get("realtime_state", {})
             return f"{result.get('seat_id')} 当前预约态 {st.get('booking_status')} / 视觉态 {st.get('vision_state')}"
@@ -145,11 +145,19 @@ class SeatAgentOrchestrator:
                     "summary": self._summarize_tool_result("query_zone_analytics", res),
                 },
             }
-            s = res["summary"]
+            s = res.get("summary") or {}
+            bc = s.get("booking_counts") or {}
+            checked_in = int(bc.get("CHECKED_IN") or 0)
+            temp_leave = int(bc.get("TEMP_LEAVE") or 0)
+            reserved_unchecked = int(bc.get("RESERVED_UNCHECKED") or 0)
+            free_seats = int(bc.get("FREE") or 0)
+            booked = s.get("booked_seats")
+            if booked is None:
+                booked = checked_in + temp_leave + reserved_unchecked
             text = (
-                f"当前 C200 东区实时上座率 **{s['occupancy_rate']*100:.1f}%**"
-                f"（在座 {s['booking_counts']['CHECKED_IN']} / 暂离 {s['booking_counts']['TEMP_LEAVE']} / 空闲 {s['booking_counts']['FREE']}），"
-                f"待人工核验工单 **{s['pending_verify_tickets']}** 条，宽限观察中 {s['in_grace_tickets']} 条。"
+                f"当前 C200 东区实时系统预约率 **{float(s.get('occupancy_rate') or 0)*100:.1f}%**"
+                f"（预约 {booked}：签到 {checked_in} / 暂离 {temp_leave} / 未签 {reserved_unchecked}；空闲 {free_seats}），"
+                f"待人工核验工单 **{s.get('pending_verify_tickets', 0)}** 条，宽限观察中 {s.get('in_grace_tickets', 0)} 条。"
             )
             yield {"type": "delta", "data": {"text": text}}
 
