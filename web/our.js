@@ -200,10 +200,18 @@
     const pillLabel = $("authStatusLabel");
     const logoutBtn = $("btnLogout");
     const settingLink = $("linkGlobalSetting");
+    const trustFilterEl = $("trustFilter");
 
     if (authBar) authBar.classList.toggle("hidden", state.authenticated);
     if (logoutBtn) logoutBtn.classList.toggle("hidden", !state.authenticated);
     if (settingLink) settingLink.classList.toggle("hidden", !state.authenticated);
+    if (trustFilterEl) {
+      trustFilterEl.classList.toggle("hidden", !state.authenticated);
+      if (!state.authenticated && state.trustFilter !== "ALL") {
+        state.trustFilter = "ALL";
+        trustFilterEl.value = "ALL";
+      }
+    }
 
     if (authUnconf) authUnconf.classList.toggle("hidden", state.authenticated || state.configured);
     if (authForm) authForm.classList.toggle("hidden", state.authenticated || !state.configured);
@@ -271,7 +279,7 @@
     if (tab !== "fp" && rec.category !== tab) return false;
     if (state.statusFilter !== "ALL" && rec.evolution_status !== state.statusFilter) return false;
     const tr = rec.trust_level === "INTERNAL" ? "INTERNAL" : "EXTERNAL";
-    if (state.trustFilter !== "ALL" && tr !== state.trustFilter) return false;
+    if (state.authenticated && state.trustFilter !== "ALL" && tr !== state.trustFilter) return false;
     if (!state.searchQuery) return true;
     const needle = state.searchQuery.toLowerCase();
     const id = tab === "fp" ? rec.report_id : rec.feedback_id;
@@ -280,7 +288,7 @@
       rec.internal_guidance,
       rec.evolution_resolution,
       rec.evolution_status,
-      rec.trust_level,
+      ...(state.authenticated ? [rec.trust_level] : []),
     ];
     if (tab === "fp") {
       const tk = rec.ticket || {};
@@ -537,7 +545,7 @@
         `<div class="record-head">` +
           `<div class="record-badges">` +
             `<span class="status-badge ${stMeta.cls}">${escapeHtml(stMeta.label)}</span>` +
-            `<span class="trust-badge trust-${trust}">${trustLabel}</span>` +
+            (state.authenticated ? `<span class="trust-badge trust-${trust}">${trustLabel}</span>` : "") +
             (hasSavedGuidance ? `<span class="guid-badge">已附处理建议</span>` : "") +
           `</div>` +
           `<div class="record-id-time mono">` +
