@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -233,23 +234,37 @@ def run_rsync_and_restart(
         subprocess.run(cmd, check=True)
 
     if apply_infra:
+        q_dir = shlex.quote(remote_dir)
         infra_cmd = (
-            f"install -m 644 {remote_dir}/deploy/nginx/00-library-agent-security.conf "
-            "/etc/nginx/conf.d/00-library-agent-security.conf && "
-            f"install -m 644 {remote_dir}/deploy/nginx/library-agent.conf "
-            "/etc/nginx/sites-available/default && "
-            "nginx -t && systemctl reload nginx && "
+            "set -e; "
+            "TMP_BAK=$(mktemp -d); "
+            "restore_nginx() { "
+            "  [ -f \"$TMP_BAK/00-sec.conf\" ] && cp -a \"$TMP_BAK/00-sec.conf\" /etc/nginx/conf.d/00-library-agent-security.conf || rm -f /etc/nginx/conf.d/00-library-agent-security.conf; "
+            "  [ -f \"$TMP_BAK/default\" ] && cp -a \"$TMP_BAK/default\" /etc/nginx/sites-available/default; "
+            "}; "
+            "restore_ssh() { "
+            "  [ -f \"$TMP_BAK/99-hardening.conf\" ] && cp -a \"$TMP_BAK/99-hardening.conf\" /etc/ssh/sshd_config.d/99-hardening.conf || rm -f /etc/ssh/sshd_config.d/99-hardening.conf; "
+            "}; "
+            "trap 'rm -rf \"$TMP_BAK\"' EXIT; "
+            "[ -f /etc/nginx/conf.d/00-library-agent-security.conf ] && cp -a /etc/nginx/conf.d/00-library-agent-security.conf \"$TMP_BAK/00-sec.conf\" || true; "
+            "[ -f /etc/nginx/sites-available/default ] && cp -a /etc/nginx/sites-available/default \"$TMP_BAK/default\" || true; "
+            f"install -m 644 {q_dir}/deploy/nginx/00-library-agent-security.conf /etc/nginx/conf.d/00-library-agent-security.conf; "
+            f"install -m 644 {q_dir}/deploy/nginx/library-agent.conf /etc/nginx/sites-available/default; "
+            "if ! nginx -t; then restore_nginx; exit 1; fi; "
+            "systemctl reload nginx; "
             "if [ -d /etc/fail2ban/jail.d ]; then "
-            f"install -m 644 {remote_dir}/deploy/fail2ban/filter.d/nginx-bad-probe.conf "
-            "/etc/fail2ban/filter.d/nginx-bad-probe.conf && "
-            f"install -m 644 {remote_dir}/deploy/fail2ban/jail.d/library-agent.conf "
-            "/etc/fail2ban/jail.d/library-agent.conf && "
-            "systemctl restart fail2ban; fi && "
-            f"install -m 644 {remote_dir}/deploy/ssh/99-hardening.conf "
-            "/etc/ssh/sshd_config.d/99-hardening.conf && "
-            "sshd -t && (systemctl reload ssh || systemctl reload sshd || true)"
+            f"  install -m 644 {q_dir}/deploy/fail2ban/filter.d/nginx-bad-probe.conf /etc/fail2ban/filter.d/nginx-bad-probe.conf; "
+            f"  install -m 644 {q_dir}/deploy/fail2ban/jail.d/library-agent.conf /etc/fail2ban/jail.d/library-agent.conf; "
+            "  systemctl restart fail2ban; "
+            "fi; "
+            "if [ -d /etc/ssh/sshd_config.d ]; then "
+            "  [ -f /etc/ssh/sshd_config.d/99-hardening.conf ] && cp -a /etc/ssh/sshd_config.d/99-hardening.conf \"$TMP_BAK/99-hardening.conf\" || true; "
+            f"  install -m 644 {q_dir}/deploy/ssh/99-hardening.conf /etc/ssh/sshd_config.d/99-hardening.conf; "
+            "  if ! sshd -t; then restore_ssh; exit 1; fi; "
+            "  systemctl reload ssh || systemctl reload sshd || true; "
+            "fi"
         )
-        print("→ 同步并校验服务器安全基础设施配置 (Nginx / Fail2ban / SSH)...")
+        print("→ 同步并校验服务器安全基础设施配置 (Nginx / Fail2ban / SSH，含失败自动回滚)...")
         subprocess.run(["ssh", host, infra_cmd], check=True)
 
     verify_cmd = (
