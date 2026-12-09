@@ -1466,6 +1466,48 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         self.assertEqual(int((t1s & t2n).sum()), 0)
         self.assertEqual(int((t1s & t1n).sum()), 0)
 
+        # Calibrated LC2-E-052 head_poly must have 0px overlap with adjacent rows (044/045/057) & neighbors (051/053)
+        def _seat_head_mask(sid: str) -> np.ndarray:
+            m = np.zeros((720, 1280), dtype=np.uint8)
+            cv2.fillPoly(m, [np.array(cfg[sid]["head_poly"], dtype=np.int32)], 1)
+            return m.astype(bool)
+
+        m052 = _seat_head_mask("LC2-E-052")
+        for nbr in ("LC2-E-057", "LC2-E-044", "LC2-E-045", "LC2-E-051", "LC2-E-053"):
+            self.assertEqual(int((m052 & _seat_head_mask(nbr)).sum()), 0, f"052 overlaps {nbr}")
+        for a, b in (
+            ("LC2-E-029", "LC2-E-032"),
+            ("LC2-E-029", "LC2-E-030"),
+            ("LC2-E-029", "LC2-E-028"),
+            ("LC2-E-032", "LC2-E-041"),
+            ("LC2-E-032", "LC2-E-040"),
+            ("LC2-E-027", "LC2-E-034"),
+            ("LC2-E-027", "LC2-E-028"),
+            ("LC2-E-027", "LC2-E-026"),
+            ("LC2-E-034", "LC2-E-039"),
+        ):
+            self.assertEqual(int((_seat_head_mask(a) & _seat_head_mask(b)).sum()), 0, f"{a} overlaps {b}")
+
+    def test_c200_local_head_roi_false_positive_regressions(self) -> None:
+        """Verify calibrated local head_poly prevents FP tickets on 027@F80, 029@F55, and 052@F47."""
+        repo_root = Path(__file__).resolve().parents[1]
+        if not (repo_root / "data/cleaned/c200_vision_yolo11x.json").exists():
+            self.skipTest("C200 cleaned vision cache unavailable")
+        from core.replay_engine import LibraryReplayEngine
+
+        eng = LibraryReplayEngine.for_c200_demo(repo_root)
+        active_statuses = {"OPEN", "REMINDED", "PENDING_REVIEW"}
+        for src in ("clean", "ai_restore"):
+            eng.switch_image_source(src)
+            eng.switch_model("yolo11x")
+            for sid, fidx in (("LC2-E-027", 80), ("LC2-E-029", 55), ("LC2-E-052", 47)):
+                snap = eng.jump_to(fidx)
+                active = [
+                    t for t in snap["tickets"]
+                    if t["seat_id"] == sid and t["status"] in active_statuses
+                ]
+                self.assertEqual(active, [], f"Unexpected active ticket on {sid}@F{fidx} ({src})")
+
     def test_anomaly5_false_positive_apologizes_to_both_readers_idempotently(self) -> None:
         """Req 6 (Anomaly 5): False-positive rejection apologizes to both original and new readers."""
         cfg = RuleConfig.c200_5min_replay()

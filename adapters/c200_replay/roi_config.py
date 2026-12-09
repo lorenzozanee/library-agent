@@ -709,6 +709,19 @@ def build_c200_roi_config() -> dict[str, Any]:
             head_mode="far_dark_head",
         )
 
+    # Local zero-overlap head_poly refinements calibrated on 6x-8x causal grids:
+    # - LC2-E-052: shift +3px down and trim left pillar shadow to clear Table 2 South (044/045)
+    #   overlap (43px -> 0px) and align with seated head/shoulders while keeping 0px overlap with 057.
+    # - LC2-E-029 / LC2-E-032: shift shared north/south head boundary down to actual head zone
+    #   (029 head on y=25..34, 032 trimmed to y=35..39) with strict 0px overlap (029∩032 & 032∩041).
+    # - LC2-E-027 / LC2-E-034: align 027 head mask onto actual seated head zone (x=552..568, y=18..27)
+    #   avoiding dark upper shelf & 034 left bleed, while keeping strict 0px overlap (027∩034 & 034∩039).
+    seats["LC2-E-052"]["head_poly"] = [[472, 59], [506, 56], [503, 64], [469, 67]]
+    seats["LC2-E-029"]["head_poly"] = [[485, 26], [503, 25], [501, 33], [483, 34]]
+    seats["LC2-E-032"]["head_poly"] = [[473, 36], [502, 35], [501, 37], [472, 39]]
+    seats["LC2-E-027"]["head_poly"] = [[553, 20], [568, 18], [567, 25], [552, 27]]
+    seats["LC2-E-034"]["head_poly"] = [[541, 29], [571, 26], [569, 31], [539, 34]]
+
     # Systematic inward horizontal shrink on FULL desk_polys (6-8px inter-seat gap)
     # while keeping person_polys overlap intact for shoulder/arm recall.
     for spec in seats.values():
