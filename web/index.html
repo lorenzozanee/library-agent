@@ -274,20 +274,21 @@
 
           <div class="quick-prompts" data-role="reader">
             <button class="prompt-chip" data-q="帮我找一个从现在开始能连坐3小时、安静、靠窗且避开柱子的单人隔板位">安静靠窗避柱连坐3h</button>
+            <button class="prompt-chip" data-q="电脑需要充电，帮我找一个现在起能连坐2小时、有电源插座的空闲座位">找有插座连坐2h</button>
             <button class="prompt-chip" data-q="今天下午两点到五点，有没有不西晒、靠窗的座位？">下午2-5点靠窗不西晒</button>
-            <button class="prompt-chip" data-q="现在想找一个临近过道、视野开阔、有插座的空位，坐2小时">临过道视野开阔2h</button>
+            <button class="prompt-chip" data-q="现在想找一个临近过道、视野开阔的空位，坐2小时">临过道视野开阔2h</button>
             <button class="prompt-chip" data-q="晚上7点到10点还有能连坐3小时的靠窗单人卡座吗？">晚7-10点靠窗连坐3h</button>
           </div>
 
           <div class="chat-feed reader-feed" id="readerChatFeed">
             <div class="welcome-bubble">
               <strong>你好！我是 C200 东区智能找座助手。</strong>
-              <p>直接用自然语言告诉我你的需求（时间段、连坐时长、单人隔板/长桌、靠窗采光、避开柱子等），我将实时查询当前因果时刻（<span class="mono" id="welcomeClock">08:05</span>）全区 108 座排期并展示智能体规划步骤。</p>
+              <p>直接用自然语言告诉我你的需求（时间段、连坐时长、电源插座、单人隔板/长桌、靠窗采光、避开柱子等），我将实时查询当前因果时刻（<span class="mono" id="welcomeClock">08:05</span>）全区 108 座排期并展示智能体规划步骤。</p>
             </div>
           </div>
 
           <form class="chat-form" id="readerChatForm">
-            <input type="text" id="readerInput" placeholder="例：下午两点找个安静、靠窗、避开柱子、能连坐3小时的单人位..." autocomplete="off" />
+            <input type="text" id="readerInput" placeholder="例：帮我找个有插座、安静靠窗、避开柱子、能连坐3小时的单人位..." autocomplete="off" />
             <button type="submit" class="primary-btn">智能找座</button>
           </form>
         </article>

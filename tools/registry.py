@@ -284,7 +284,11 @@ class ToolRegistry:
 
             # Multi-factor weighted score
             score = 60.0
-            tags: list[str] = [prof["desk_type"], "有电源插座"]
+            tags: list[str] = [prof["desk_type"]]
+            if prof["has_power"]:
+                tags.append("有电源插座")
+                if req.has_power:
+                    score += 6.0
             if prof["is_window"]:
                 tags.append(f"靠东窗({prof['window_proximity']})")
                 score += 10.0
@@ -321,6 +325,7 @@ class ToolRegistry:
                     "window_proximity": prof["window_proximity"],
                     "is_aisle": prof["is_aisle"],
                     "near_pillar": prof["near_pillar"],
+                    "has_power": prof["has_power"],
                     "vision_coverage": prof["vision_coverage"],
                     "vision_state": st.vision_state.value if st.vision_state is not None else None,
                     "suggested_slot": f"{req_start.strftime('%H:%M')}-{req_end.strftime('%H:%M')}",

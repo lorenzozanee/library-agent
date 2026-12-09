@@ -94,6 +94,8 @@ class SeatAgentOrchestrator:
                 args["avoid_pillar"] = True
             if "晒" in user_message:
                 args["avoid_direct_sun"] = True
+            if "插座" in user_message or "充电" in user_message or "电源" in user_message:
+                args["has_power"] = True
 
             yield {"type": "tool_call", "data": {"step": 1, "name": "query_available_seats", "arguments": args}}
             res = self._registry.execute("reader", "query_available_seats", args)
