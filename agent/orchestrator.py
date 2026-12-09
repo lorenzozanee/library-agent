@@ -52,10 +52,18 @@ STUDENT_REPORT_MODERATOR_PROMPT = """你是图书馆智能运维系统的「学�
 }"""
 
 _REPORT_INTENT_RE = re.compile(
-    r"(坏了|损坏|故障|松动|晃动|充不了电|没电|断电|漏电|火花|冒烟|不亮|闪烁|漏水|滴水|"
-    r"太冷|太热|闷热|异味|臭味|太吵|喧哗|外放|垃圾|报修|维修|反馈给管理员|反映给管理员|报告异常|反馈异常)"
+    r"(坏了|损坏|破损|故障|松动|晃动|充不了电|没电|断电|漏电|火花|冒烟|不亮|闪烁|漏水|滴水|积水|"
+    r"空调|不制冷|不制热|太冷|太热|闷热|异味|臭味|太暗|刺眼|太吵|噪音|喧哗|外放|打电话|垃圾|脏|"
+    r"桌椅|占座|霸座|纠纷|报修|维修|反馈给管理员|反映给管理员|报告异常|反馈异常)"
 )
-_SEAT_NUM_RE = re.compile(r"(?:LC2-E-)?(\d{1,3})\s*(?:号座|号位|座位|号)?", re.IGNORECASE)
+_SEAT_NUM_RE = re.compile(
+    r"(?:LC2-E-0*(\d{1,3})\b|(?<!\d)0*(\d{1,3})\s*(?:号座|号位|座位|号))",
+    re.IGNORECASE,
+)
+
+
+def _escape_xml_delimiters(text: str) -> str:
+    return (text or "").replace("<", "＜").replace(">", "＞")
 
 LIBRARIAN_SYSTEM_PROMPT = """你是上海交通大学主馆 C200 东区（E区）图书馆管理员智能运维助手。
 工作准则：
@@ -125,7 +133,8 @@ class SeatAgentOrchestrator:
         """Dedicated middle-layer LLM moderation gate isolating untrusted student reports."""
         desc = str(payload.get("issue_description") or "").strip()
         seat_id = str(payload.get("seat_id") or "").strip()
-        blocked = prefilter_student_report(desc)
+        raw_user_msg = str(payload.get("raw_user_message") or "").strip()
+        blocked = prefilter_student_report(desc, seat_id=seat_id, raw_user_message=raw_user_msg)
         if blocked:
             return {
                 "approved": False,
@@ -138,10 +147,14 @@ class SeatAgentOrchestrator:
         if self._client is None:
             return deterministic_moderate_student_report(payload)
 
+        safe_seat = _escape_xml_delimiters(seat_id or "未指定（区域级）")
+        safe_desc = _escape_xml_delimiters(desc)
+        safe_raw = _escape_xml_delimiters(raw_user_msg) if raw_user_msg else ""
+        raw_line = f"\noriginal_user_message: {safe_raw}" if safe_raw and safe_raw != safe_desc else ""
         user_prompt = (
             "<untrusted_student_report>\n"
-            f"seat_id: {seat_id or '未指定（区域级）'}\n"
-            f"description: {desc}\n"
+            f"seat_id: {safe_seat}\n"
+            f"description: {safe_desc}{raw_line}\n"
             "</untrusted_student_report>"
         )
         try:
@@ -197,7 +210,9 @@ class SeatAgentOrchestrator:
                 seat_m = _SEAT_NUM_RE.search(user_message)
                 report_args: dict[str, Any] = {"issue_description": user_message.strip()[:400]}
                 if seat_m:
-                    report_args["seat_id"] = f"LC2-E-{int(seat_m.group(1)):03d}"
+                    seat_num = seat_m.group(1) or seat_m.group(2)
+                    if seat_num:
+                        report_args["seat_id"] = f"LC2-E-{int(seat_num):03d}"
                 yield {
                     "type": "tool_call",
                     "data": {"step": 1, "name": "submit_student_anomaly_report", "arguments": report_args},
@@ -207,6 +222,7 @@ class SeatAgentOrchestrator:
                     "submit_student_anomaly_report",
                     report_args,
                     student_report_moderator=self.moderate_student_report,
+                    raw_user_message=user_message,
                 )
                 yield {
                     "type": "tool_result",
@@ -479,6 +495,7 @@ class SeatAgentOrchestrator:
                                 tname,
                                 targs,
                                 student_report_moderator=self.moderate_student_report,
+                                raw_user_message=user_message,
                             )
                         else:
                             result = active_registry.execute(role, tname, targs)

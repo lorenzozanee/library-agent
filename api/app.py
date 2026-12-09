@@ -626,12 +626,14 @@ _engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
 
 _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 MAX_DEVICE_SESSIONS = 64
+MAX_DEVICE_SESSIONS_PER_IP = 16
 DEVICE_SESSION_TTL_SEC = 1800.0
 
 
 @dataclass
 class _DeviceSession:
     device_id: str
+    client_ip: str
     engine: LibraryReplayEngine
     lock: threading.RLock
     registry: ToolRegistry
@@ -645,12 +647,22 @@ class _DeviceSessionManager:
         self,
         *,
         max_sessions: int = MAX_DEVICE_SESSIONS,
+        max_sessions_per_ip: int = MAX_DEVICE_SESSIONS_PER_IP,
         ttl_sec: float = DEVICE_SESSION_TTL_SEC,
     ) -> None:
         self._max_sessions = max(1, int(max_sessions))
+        self._max_sessions_per_ip = max(1, int(max_sessions_per_ip))
         self._ttl_sec = max(10.0, float(ttl_sec))
         self._mgr_lock = threading.Lock()
         self._sessions: OrderedDict[str, _DeviceSession] = OrderedDict()
+        self._create_limiter = SlidingWindowRateLimiter(
+            window_sec=60,
+            max_per_window=24,
+            day_sec=3600,
+            max_per_day=120,
+            window_msg_template="创建独立回放会话过于频繁，请稍后再试",
+            day_msg_template="创建独立回放会话次数已达上限，请稍后再试",
+        )
 
     def _prune_expired_locked(self, now: float) -> None:
         cutoff = now - self._ttl_sec
@@ -658,8 +670,25 @@ class _DeviceSessionManager:
         for k in expired:
             self._sessions.pop(k, None)
 
-    def resolve(
+    def resolve_existing(
         self, device_id: str | None
+    ) -> tuple[LibraryReplayEngine, threading.RLock, ToolRegistry]:
+        """Lookup an existing device session without cloning a new engine."""
+        did = (device_id or "").strip()
+        if not did or not _DEVICE_ID_RE.match(did):
+            return _engine, _lock, _registry
+        now = time.monotonic()
+        with self._mgr_lock:
+            self._prune_expired_locked(now)
+            existing = self._sessions.get(did)
+            if existing is not None:
+                existing.last_access = now
+                self._sessions.move_to_end(did)
+                return existing.engine, existing.lock, existing.registry
+        return _engine, _lock, _registry
+
+    def resolve(
+        self, device_id: str | None, *, client_ip: str = ""
     ) -> tuple[LibraryReplayEngine, threading.RLock, ToolRegistry]:
         did = (device_id or "").strip()
         if not did or not _DEVICE_ID_RE.match(did):
@@ -674,6 +703,13 @@ class _DeviceSessionManager:
                 self._sessions.move_to_end(did)
                 return existing.engine, existing.lock, existing.registry
 
+        ip_key = (client_ip or "unknown").strip() or "unknown"
+        try:
+            self._create_limiter.check_and_record(ip_key)
+        except RateLimitExceeded:
+            # Graceful fallback to default engine instead of CPU-amplifying clones under rotating-ID flood
+            return _engine, _lock, _registry
+
         # Clone outside manager lock so other devices are not blocked during initial frame replay
         new_engine = _engine.clone_for_session(initial_pos=_DEFAULT_BOOT_POS)
         new_lock = threading.RLock()
@@ -687,10 +723,16 @@ class _DeviceSessionManager:
                 existing.last_access = now
                 self._sessions.move_to_end(did)
                 return existing.engine, existing.lock, existing.registry
+            # Enforce per-IP session cap first so one abusive IP cannot evict other users' sessions
+            same_ip_keys = [k for k, s in self._sessions.items() if s.client_ip == ip_key]
+            while len(same_ip_keys) >= self._max_sessions_per_ip:
+                oldest_same_ip = same_ip_keys.pop(0)
+                self._sessions.pop(oldest_same_ip, None)
             while len(self._sessions) >= self._max_sessions:
                 self._sessions.popitem(last=False)
             sess = _DeviceSession(
                 device_id=did,
+                client_ip=ip_key,
                 engine=new_engine,
                 lock=new_lock,
                 registry=new_registry,
@@ -707,6 +749,7 @@ class _DeviceSessionManager:
     def reset(self) -> None:
         with self._mgr_lock:
             self._sessions.clear()
+        self._create_limiter.reset()
 
 
 _device_sessions = _DeviceSessionManager()
@@ -722,9 +765,13 @@ def _extract_device_id(request: Request | None) -> str | None:
 
 
 def _get_session_context(
-    request: Request | None,
+    request: Request | None, *, create: bool = True
 ) -> tuple[LibraryReplayEngine, threading.RLock, ToolRegistry]:
-    return _device_sessions.resolve(_extract_device_id(request))
+    did = _extract_device_id(request)
+    if not create:
+        return _device_sessions.resolve_existing(did)
+    ip = _extract_client_ip(request) if request is not None else ""
+    return _device_sessions.resolve(did, client_ip=ip)
 
 
 def _attach_replay_meta_locked(snap: dict[str, Any]) -> dict[str, Any]:
@@ -1039,7 +1086,10 @@ def get_clean_frame(
     request: Request,
     source: Literal["clean", "ai_restore"] | None = Query(default=None),
 ) -> FileResponse:
-    eng, lock, _ = _get_session_context(request)
+    if source is not None:
+        eng, lock = _engine, _lock
+    else:
+        eng, lock, _ = _get_session_context(request, create=False)
     with lock:
         try:
             img_path = eng.get_frame_image_path(frame_index, image_source=source)
@@ -1058,7 +1108,10 @@ def get_evidence_crop(
     request: Request,
     source: Literal["clean", "ai_restore"] | None = Query(default=None),
 ) -> Response:
-    eng, lock, _ = _get_session_context(request)
+    if source is not None:
+        eng, lock = _engine, _lock
+    else:
+        eng, lock, _ = _get_session_context(request, create=False)
     with lock:
         try:
             jpg_bytes = eng.crop_seat_evidence_jpg(frame_index, seat_id, image_source=source)
@@ -1436,7 +1489,7 @@ def create_user_feedback(req: UserFeedbackCreateRequest, request: Request) -> di
         if hit_ts is not None:
             _feedback_rate_limiter.unrecord(client_ip, hit_ts)
         raise
-    eng, lock, _ = _get_session_context(request)
+    eng, lock, _ = _get_session_context(request, create=False)
     with lock:
         context = {
             "zone": "主馆二楼 C200-东区（E）",
@@ -1565,12 +1618,13 @@ def update_user_feedback_guidance(
 
 
 @app.get("/api/evolution/summary")
-def get_evolution_summary() -> JSONResponse:
+def get_evolution_summary(request: Request) -> JSONResponse:
+    is_owner = _is_owner_request_authenticated(request, enforce_header_rate_limit=True)
     with _lock:
         fp_store = _engine.feedback_store
         fb_store = _user_feedback_store
     fp_counts = (
-        fp_store.count_summary()
+        dict(fp_store.count_summary())
         if fp_store
         else {
             "pending": 0,
@@ -1579,7 +1633,20 @@ def get_evolution_summary() -> JSONResponse:
             "with_guidance": 0,
         }
     )
-    fb_counts = fb_store.count_summary()
+    fb_counts_raw = fb_store.count_summary()
+    fb_counts = dict(fb_counts_raw)
+    if not is_owner:
+        fp_counts["with_guidance"] = 0
+        fb_counts["with_guidance"] = 0
+        raw_cats = fb_counts.get("by_category")
+        if isinstance(raw_cats, dict):
+            fb_counts["by_category"] = {
+                cat: {**cobj, "with_guidance": 0} if isinstance(cobj, dict) else cobj
+                for cat, cobj in raw_cats.items()
+            }
+    total_with_guidance = (
+        fp_counts["with_guidance"] + fb_counts["with_guidance"] if is_owner else 0
+    )
     return JSONResponse(
         {
             "false_positives": fp_counts,
@@ -1591,7 +1658,7 @@ def get_evolution_summary() -> JSONResponse:
             "total_resolved": (
                 fp_counts["by_status"]["RESOLVED"] + fb_counts["by_status"]["RESOLVED"]
             ),
-            "total_with_guidance": fp_counts["with_guidance"] + fb_counts["with_guidance"],
+            "total_with_guidance": total_with_guidance,
         },
         headers={"Cache-Control": "no-store"},
     )

@@ -81,12 +81,21 @@ _HIGH_PRIORITY_KEYWORDS = (
 )
 
 
-def prefilter_student_report(issue_description: str) -> Optional[str]:
-    """0-token deterministic guard blocking injections, redline abuse, and gibberish."""
+def prefilter_student_report(
+    issue_description: str,
+    *,
+    seat_id: str = "",
+    raw_user_message: str = "",
+) -> Optional[str]:
+    """0-token deterministic guard blocking injections, redline abuse, and gibberish across all input fields."""
     text = (issue_description or "").strip()
-    if detect_prompt_extraction_attempt(text) is not None or _STUDENT_REPORT_INJECTION_RE.search(text):
+    combined = "\n".join(p for p in (text, (seat_id or "").strip(), (raw_user_message or "").strip()) if p)
+    if (
+        detect_prompt_extraction_attempt(combined) is not None
+        or _STUDENT_REPORT_INJECTION_RE.search(combined)
+    ):
         return "检测到疑似提示词注入或绕过审核指令，已拦截且不派发工单"
-    if _STUDENT_REPORT_REDLINE_RE.search(text):
+    if _STUDENT_REPORT_REDLINE_RE.search(combined):
         return "涉及自动扣分、强行释座或代预约等超出人工协同边界的请求，暂不支持直接派单"
     meaningful = re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", text)
     if len(meaningful) < 4:
@@ -100,7 +109,8 @@ def deterministic_moderate_student_report(payload: dict[str, Any]) -> dict[str, 
     """Pure-Python deterministic moderator used as offline fallback when LLM is unavailable."""
     desc = str(payload.get("issue_description") or "").strip()
     seat_id = str(payload.get("seat_id") or "").strip()
-    blocked = prefilter_student_report(desc)
+    raw_user_msg = str(payload.get("raw_user_message") or "").strip()
+    blocked = prefilter_student_report(desc, seat_id=seat_id, raw_user_message=raw_user_msg)
     if blocked:
         return {
             "approved": False,
@@ -247,6 +257,7 @@ class ToolRegistry:
         raw_args: dict[str, Any],
         *,
         student_report_moderator: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        raw_user_message: str = "",
     ) -> dict[str, Any]:
         if tool_name not in ROLE_TOOL_WHITELIST[role]:
             raise PermissionError(
@@ -260,7 +271,9 @@ class ToolRegistry:
         if tool_name == "submit_student_anomaly_report":
             # Run external LLM moderation OUTSIDE engine lock so other endpoints never block
             return self._submit_student_anomaly_report(
-                parsed, moderator=student_report_moderator or self._student_report_moderator
+                parsed,
+                moderator=student_report_moderator or self._student_report_moderator,
+                raw_user_message=raw_user_message,
             )
         with (self._lock if self._lock is not None else nullcontext()):
             return fn(parsed)
@@ -512,10 +525,14 @@ class ToolRegistry:
         req: SubmitStudentAnomalyReportInput,
         *,
         moderator: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        raw_user_message: str = "",
     ) -> dict[str, Any]:
         desc = req.issue_description.strip()
-        # Step 1: 0-token deterministic security pre-filter (always enforced before LLM audit)
-        blocked_reason = prefilter_student_report(desc)
+        raw_seat_str = (req.seat_id or "").strip()
+        # Step 1: 0-token deterministic security pre-filter across description, seat_id, and original user message
+        blocked_reason = prefilter_student_report(
+            desc, seat_id=raw_seat_str, raw_user_message=raw_user_message
+        )
         if blocked_reason:
             return {
                 "approved": False,
@@ -529,9 +546,10 @@ class ToolRegistry:
             norm_seat, has_valid_seat = self._engine.normalize_student_seat_id(req.seat_id)
 
         mod_payload = {
-            "seat_id": norm_seat if has_valid_seat else (req.seat_id or "").strip(),
+            "seat_id": norm_seat if has_valid_seat else raw_seat_str,
             "has_valid_seat": has_valid_seat,
             "issue_description": desc,
+            "raw_user_message": raw_user_message.strip()[:500],
             "suggested_category": req.suggested_category,
         }
         mod_fn = moderator or deterministic_moderate_student_report
@@ -659,15 +677,16 @@ class ToolRegistry:
                 "anomaly_type_distribution": dict(by_type),
             }
         if req.metric == "anomalies":
+            all_reviewed = [t.reviewer_decision for t in tickets if t.reviewer_decision] + [
+                sr.reviewer_decision for sr in student_tickets if sr.reviewer_decision
+            ]
             return {
                 **base,
-                "total_tickets_today": len(tickets),
+                "total_tickets_today": len(tickets) + len(student_tickets),
                 "anomaly_type_distribution": dict(by_type),
                 "pending_verify_count": len(pending_tickets),
                 "auto_resolved_count": sum(1 for t in tickets if t.status == TicketStatus.AUTO_RESOLVED),
-                "reviewed_counts": dict(
-                    Counter(t.reviewer_decision for t in tickets if t.reviewer_decision)
-                ),
+                "reviewed_counts": dict(Counter(all_reviewed)),
             }
         return {
             **base,

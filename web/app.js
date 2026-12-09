@@ -739,9 +739,12 @@
     ny,
     { scale = 2.4, mode = "anchor", source = "manual", seatId = null, pointerType = "mouse" } = {}
   ) {
-    const cx = Math.max(0, Math.min(1, Number(nx) || 0.5));
-    const cy = Math.max(0, Math.min(1, Number(ny) || 0.5));
-    const z = Math.max(1.2, Math.min(3.2, Number(scale) || 2.4));
+    const rawX = Number(nx);
+    const rawY = Number(ny);
+    const rawScale = Number(scale);
+    const cx = Math.max(0, Math.min(1, Number.isFinite(rawX) ? rawX : 0.5));
+    const cy = Math.max(0, Math.min(1, Number.isFinite(rawY) ? rawY : 0.5));
+    const z = Math.max(1.2, Math.min(3.2, Number.isFinite(rawScale) ? rawScale : 2.4));
     const minT = -(z - 1) * 100;
     let txPct;
     let tyPct;
@@ -760,10 +763,10 @@
     const spec = state.meta?.roi_config?.seats?.[seatId];
     if (!spec) return null;
     const polys = [];
-    if (Array.isArray(spec.desk_polys)) polys.push(...spec.desk_polys);
-    else if (Array.isArray(spec.desk_poly)) polys.push(spec.desk_poly);
-    if (Array.isArray(spec.person_polys)) polys.push(...spec.person_polys);
-    else if (Array.isArray(spec.seat_poly)) polys.push(spec.seat_poly);
+    if (Array.isArray(spec.desk_polys) && spec.desk_polys.length) polys.push(...spec.desk_polys);
+    else if (Array.isArray(spec.desk_poly) && spec.desk_poly.length) polys.push(spec.desk_poly);
+    if (Array.isArray(spec.person_polys) && spec.person_polys.length) polys.push(...spec.person_polys);
+    else if (Array.isArray(spec.seat_poly) && spec.seat_poly.length) polys.push(spec.seat_poly);
 
     let minX = Infinity;
     let minY = Infinity;
@@ -3004,10 +3007,11 @@
     const traceEl = document.createElement("div");
     traceEl.className = "trace-box";
     const cardsEl = document.createElement("div");
+    const reportEl = document.createElement("div");
     const ansEl = document.createElement("div");
     ansEl.className = "agent-answer";
     ansEl.textContent = "正在规划并调用工具...";
-    agentEl.append(traceEl, cardsEl, ansEl);
+    agentEl.append(traceEl, cardsEl, reportEl, ansEl);
     feed.appendChild(agentEl);
     feed.scrollTop = feed.scrollHeight;
 
@@ -3115,10 +3119,10 @@
           const rep = evt.data;
           const dispatched = Boolean(rep.dispatched && rep.ticket);
           const tk = rep.ticket || {};
-          cardsEl.className = "report-audit-wrap";
+          reportEl.className = "report-audit-wrap";
           if (dispatched) {
             const dedupTag = rep.deduplicated ? " · 已合并同类待处理工单" : "";
-            cardsEl.innerHTML = `
+            reportEl.innerHTML = `
               <div class="report-audit-card is-approved">
                 <div class="report-audit-head">
                   <strong>✅ 中台大模型审核通过 · 已派发馆员工单</strong>
@@ -3130,15 +3134,17 @@
                   <div class="report-audit-reason">审核依据：${escapeHtml(rep.reason || "符合场馆异常处置条件")}</div>
                 </div>
               </div>`;
-            // Sync local device snapshot immediately so /staff ticket workbench reflects it
+            // Sync local device snapshot safely with reqSeq + playing guard
+            const seqBefore = state.reqSeq;
             apiJson("/api/replay/state")
               .then((latest) => {
+                if (state.playing || seqBefore !== state.reqSeq) return;
                 state.snap = latest;
                 renderAll();
               })
               .catch(() => {});
           } else {
-            cardsEl.innerHTML = `
+            reportEl.innerHTML = `
               <div class="report-audit-card is-rejected">
                 <div class="report-audit-head">
                   <strong>🛡️ 中台大模型审核未派发工单</strong>

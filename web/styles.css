@@ -577,6 +577,11 @@ html, body {
   text-overflow: ellipsis;
 }
 
+.camera-zoom-hint.hidden,
+.camera-zoom-badge.hidden {
+  display: none;
+}
+
 .camera-zoom-hint {
   left: 50%;
   bottom: 12px;

@@ -319,7 +319,7 @@
     $("kpiPending").textContent = String(sum.total_pending ?? 0);
     $("kpiPendingSub").textContent = `误报 ${fp.pending ?? 0} · 用户反馈 ${fb.pending ?? 0}`;
     $("kpiNeedsHuman").textContent = String(sum.total_needs_human ?? 0);
-    $("kpiGuidance").textContent = String(sum.total_with_guidance ?? 0);
+    $("kpiGuidance").textContent = state.authenticated ? String(sum.total_with_guidance ?? 0) : "0";
     $("kpiResolved").textContent = String(sum.total_resolved ?? 0);
     $("kpiTotalSub").textContent = `历史总记录 ${(fp.total ?? 0) + (fb.total ?? 0)} 条`;
 

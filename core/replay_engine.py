@@ -35,7 +35,8 @@ from core.state_machine import AnomalyStateMachine
 T1_MIN_BOUNDS = (5, 120)
 T2_MIN_BOUNDS = (5, 120)
 ABSENCE_MIN_BOUNDS = (5, 240)
-MAX_STUDENT_REPORTS_PER_SESSION = 20
+MAX_PENDING_STUDENT_REPORTS = 20
+MAX_TOTAL_STUDENT_REPORTS = 50
 
 IMAGE_SOURCE_LABELS: dict[str, str] = {
     "clean": "原始去水印",
@@ -364,10 +365,10 @@ class LibraryReplayEngine:
         """Resolve a student-mentioned seat ID (e.g. '19', '019', 'LC2-E-019') against known profiles."""
         if not raw_seat_id:
             return "C200-东区", False
-        s = raw_seat_id.strip().upper()
+        s = re.sub(r"\s+", "", raw_seat_id.strip()).upper()
         if s in self._seat_profiles:
             return s, True
-        m = re.search(r"(\d{1,3})", s)
+        m = re.fullmatch(r"(?:LC2-E-|E-)?0*(\d{1,3})(?:号座|号位|座位|号)?", s)
         if m:
             num = int(m.group(1))
             cand = f"LC2-E-{num:03d}"
@@ -405,9 +406,14 @@ class LibraryReplayEngine:
             ):
                 return existing, True
 
-        if len(self._student_reports) >= MAX_STUDENT_REPORTS_PER_SESSION:
+        pending_cnt = sum(1 for r in self._student_reports if r.status == TicketStatus.PENDING_VERIFY)
+        if pending_cnt >= MAX_PENDING_STUDENT_REPORTS:
             raise OverflowError(
-                f"当前会话学生反馈工单数已达上限（{MAX_STUDENT_REPORTS_PER_SESSION} 条），请待管理员处理后再提交"
+                f"当前会话待处理学生反馈工单已达上限（{MAX_PENDING_STUDENT_REPORTS} 条），请待管理员处理后再提交"
+            )
+        if len(self._student_reports) >= MAX_TOTAL_STUDENT_REPORTS:
+            raise OverflowError(
+                f"当前会话累计学生反馈工单已达上限（{MAX_TOTAL_STUDENT_REPORTS} 条）"
             )
 
         self._student_report_seq += 1
