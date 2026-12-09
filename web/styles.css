@@ -730,6 +730,48 @@ html, body {
   color: #7c3aed;
 }
 
+.setting-hidden {
+  display: none !important;
+}
+
+/* Bottom-right GT correctness dot (controlled by global setting show_gt_comparison) */
+.seat-cell.gt-match::before,
+.seat-cell.gt-mismatch::before {
+  content: "";
+  position: absolute;
+  bottom: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.9);
+  pointer-events: none;
+}
+
+.seat-cell.gt-match::before {
+  background: #16a34a;
+}
+
+.seat-cell.gt-mismatch::before {
+  background: #dc2626;
+}
+
+.legend-sep {
+  color: var(--border-strong);
+  margin: 0 2px;
+}
+
+.gt-ico {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  vertical-align: middle;
+}
+
+.gt-ico-ok { background: #16a34a; }
+.gt-ico-err { background: #dc2626; }
+
 .hist-row {
   display: flex;
   justify-content: space-between;
@@ -2998,6 +3040,21 @@ html[data-theme="dark"] .seat-cell.has-anomaly {
   background: rgba(239, 68, 68, 0.28);
   color: #fca5a5;
   border-color: #ef4444;
+}
+
+html[data-theme="dark"] .seat-cell.gt-match::before,
+html[data-theme="dark"] .seat-cell.gt-mismatch::before {
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.85);
+}
+
+html[data-theme="dark"] .seat-cell.gt-match::before,
+html[data-theme="dark"] .gt-ico-ok {
+  background: #4ade80;
+}
+
+html[data-theme="dark"] .seat-cell.gt-mismatch::before,
+html[data-theme="dark"] .gt-ico-err {
+  background: #fb7185;
 }
 
 html[data-theme="dark"] .seat-cell.locate-target {

@@ -199,9 +199,11 @@
     const pillIcon = $("authStatusIcon");
     const pillLabel = $("authStatusLabel");
     const logoutBtn = $("btnLogout");
+    const settingLink = $("linkGlobalSetting");
 
     if (authBar) authBar.classList.toggle("hidden", state.authenticated);
     if (logoutBtn) logoutBtn.classList.toggle("hidden", !state.authenticated);
+    if (settingLink) settingLink.classList.toggle("hidden", !state.authenticated);
 
     if (authUnconf) authUnconf.classList.toggle("hidden", state.authenticated || state.configured);
     if (authForm) authForm.classList.toggle("hidden", state.authenticated || !state.configured);

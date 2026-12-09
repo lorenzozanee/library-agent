@@ -167,6 +167,26 @@ def evaluate_models_against_ground_truth(
     }
     gt_path.write_text(json.dumps(gt_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    # Also emit full 175-frame compact seat GT bundle for runtime UI comparison
+    all_gt_frames: dict[str, dict[str, int]] = {}
+    for k, seats_map in merged_gt.items():
+        all_gt_frames[str(int(k))] = seats_map
+    for k, (seats_map, _) in supplemental_frame_gt.items():
+        all_gt_frames.setdefault(str(int(k)), seats_map)
+    all_gt_payload = {
+        "total_frames": len(all_gt_frames),
+        "monitored_seats_per_frame": len(roi_seats),
+        "sources": {
+            "benchmark": len(merged_gt),
+            "seat_gt": len(supplemental_frame_gt),
+        },
+        "frames": {k: all_gt_frames[k] for k in sorted(all_gt_frames.keys(), key=int)},
+    }
+    (cleaned_dir / "c200_seat_gt_all.json").write_text(
+        json.dumps(all_gt_payload, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+
     models_report: dict[str, Any] = {}
     for m in ALL_MODELS:
         vis_name = f"c200_vision_{m}.json" if image_source == "clean" else f"c200_vision_{image_source}_{m}.json"

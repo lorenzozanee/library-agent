@@ -1518,7 +1518,7 @@ class TestToolsAndAgent(unittest.TestCase):
             # 7) Frontend playback wiring & version bump sanity check
             html_txt = (REPO_ROOT / "web/index.html").read_text(encoding="utf-8")
             js_txt = (REPO_ROOT / "web/app.js").read_text(encoding="utf-8")
-            self.assertIn("/app.js?v=14", html_txt)
+            self.assertRegex(html_txt, r"/app\.js\?v=\d+")
             self.assertIn("/api/replay/play", js_txt)
             self.assertIn("/api/replay/pause", js_txt)
             self.assertIn("playback_epoch", js_txt)
@@ -1527,6 +1527,128 @@ class TestToolsAndAgent(unittest.TestCase):
             with api_app._lock:
                 api_app._stop_shared_playback_locked()
             api_app._engine.jump_to(orig_pos)
+
+    def test_global_site_settings_auth_persistence_and_gt_fields(self) -> None:
+        """Verify /setting strict EVOLUTION_OWNER_TOKEN auth, global persistence & propagation,
+        and per-seat 175-frame ground_truth comparison fields in /api/replay/state.
+        """
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        from fastapi.testclient import TestClient
+
+        import api.app as api_app
+        from core.site_settings import SITE_SETTINGS_DEFAULTS, SiteSettingsStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_store = SiteSettingsStore(Path(tmpdir) / "site_settings.json")
+            orig_store = api_app._site_settings
+            api_app._site_settings = tmp_store
+            api_app._our_login_rate_limiter.reset()
+            client = TestClient(api_app.app)
+            try:
+                # 1) /setting HTML serves with no-store
+                r_page = client.get("/setting")
+                self.assertEqual(r_page.status_code, 200)
+                self.assertIn("no-store", r_page.headers.get("cache-control", ""))
+
+                # 2) Fail-closed 503 when EVOLUTION_OWNER_TOKEN is not configured
+                with patch.dict(os.environ, {"EVOLUTION_OWNER_TOKEN": "", "EVOLUTION_INTERNAL_TOKEN": "team-only-secret"}, clear=False):
+                    self.assertEqual(client.get("/api/settings/admin").status_code, 503)
+                    self.assertEqual(
+                        client.put("/api/settings/admin", json={"settings": {"show_gt_comparison": False}}).status_code,
+                        503,
+                    )
+                    self.assertEqual(client.post("/api/settings/admin/reset").status_code, 503)
+
+                # 3) Configured owner token: unauthenticated & team-only token MUST be rejected with 401
+                with patch.dict(
+                    os.environ,
+                    {"EVOLUTION_OWNER_TOKEN": "owner-secret-xyz", "EVOLUTION_INTERNAL_TOKEN": "team-only-secret"},
+                    clear=False,
+                ):
+                    self.assertEqual(client.get("/api/settings/admin").status_code, 401)
+                    self.assertEqual(
+                        client.get("/api/settings/admin", headers={"X-Owner-Token": "team-only-secret"}).status_code,
+                        401,
+                    )
+                    self.assertEqual(
+                        client.put(
+                            "/api/settings/admin",
+                            headers={"X-Owner-Token": "team-only-secret"},
+                            json={"settings": {"show_gt_comparison": False}},
+                        ).status_code,
+                        401,
+                    )
+
+                    # 4) Login once via /api/our/auth/login -> sets 1-year HttpOnly cookie unlocking /setting
+                    r_login = client.post("/api/our/auth/login", json={"token": "owner-secret-xyz"})
+                    self.assertEqual(r_login.status_code, 200)
+                    self.assertTrue(r_login.json()["authenticated"])
+
+                    r_admin = client.get("/api/settings/admin")
+                    self.assertEqual(r_admin.status_code, 200)
+                    self.assertIn("no-store", r_admin.headers.get("cache-control", ""))
+                    self.assertEqual(r_admin.json()["settings"], SITE_SETTINGS_DEFAULTS)
+
+                    # Reject unknown key & non-bool values with 400
+                    self.assertEqual(
+                        client.put("/api/settings/admin", json={"settings": {"unknown_flag": False}}).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        client.put("/api/settings/admin", json={"settings": {"show_gt_comparison": "false"}}).status_code,
+                        400,
+                    )
+
+                    # 5) Toggle setting -> persists to disk AND propagates globally to unauthenticated clients
+                    r_put = client.put(
+                        "/api/settings/admin",
+                        json={"settings": {"show_gt_comparison": False, "show_feedback_entry": False}},
+                    )
+                    self.assertEqual(r_put.status_code, 200)
+                    self.assertFalse(r_put.json()["settings"]["show_gt_comparison"])
+                    self.assertFalse(r_put.json()["settings"]["show_feedback_entry"])
+                    ver_after = r_put.json()["version"]
+                    self.assertGreater(ver_after, 1)
+
+                    # Separate unauthenticated client observes the global toggle immediately!
+                    anon_client = TestClient(api_app.app)
+                    r_pub = anon_client.get("/api/settings/public")
+                    self.assertEqual(r_pub.status_code, 200)
+                    self.assertFalse(r_pub.json()["settings"]["show_gt_comparison"])
+                    self.assertEqual(r_pub.json()["version"], ver_after)
+
+                    r_state = anon_client.get("/api/replay/state")
+                    self.assertEqual(r_state.status_code, 200)
+                    snap = r_state.json()
+                    self.assertFalse(snap["site_settings"]["show_gt_comparison"])
+                    self.assertEqual(snap["settings_version"], ver_after)
+
+                    # Verify per-seat ground_truth_state & vision_gt_match fields
+                    seats_by_id = {s["seat_id"]: s for s in snap["seats"]}
+                    self.assertIn(seats_by_id["LC2-E-070"]["ground_truth_state"], (0, 1, 2))
+                    self.assertIsInstance(seats_by_id["LC2-E-070"]["vision_gt_match"], bool)
+                    # BLIND / NO_CAMERA have None GT
+                    self.assertIsNone(seats_by_id["LC2-E-001"]["ground_truth_state"])
+                    self.assertIsNone(seats_by_id["LC2-E-001"]["vision_gt_match"])
+                    self.assertIsNone(seats_by_id["LC2-E-103"]["ground_truth_state"])
+                    self.assertIsNone(seats_by_id["LC2-E-103"]["vision_gt_match"])
+
+                    # Persistence survives reload from disk
+                    reloaded = SiteSettingsStore(Path(tmpdir) / "site_settings.json")
+                    self.assertFalse(reloaded.get_public_values()["show_gt_comparison"])
+                    self.assertEqual(reloaded.get_version(), ver_after)
+
+                    # 6) Reset defaults works and increments version
+                    r_reset = client.post("/api/settings/admin/reset")
+                    self.assertEqual(r_reset.status_code, 200)
+                    self.assertTrue(r_reset.json()["settings"]["show_gt_comparison"])
+                    self.assertGreater(r_reset.json()["version"], ver_after)
+            finally:
+                api_app._site_settings = orig_store
+                api_app._our_login_rate_limiter.reset()
 
 
 if __name__ == "__main__":

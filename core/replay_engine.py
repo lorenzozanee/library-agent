@@ -88,6 +88,7 @@ class LibraryReplayEngine:
         accuracy_reports: dict[str, dict[str, Any]] | None = None,
         default_image_source: str = "clean",
         feedback_store: Optional[FalsePositiveFeedbackStore] = None,
+        seat_gt_frames: Optional[dict[str, dict[str, int]]] = None,
     ) -> None:
         self._repo_root = repo_root
         self._booking_adapter = booking_adapter
@@ -115,6 +116,7 @@ class LibraryReplayEngine:
             self._accuracy_reports = {self._active_image_source: accuracy_report or {}}
         self._accuracy_report = self._accuracy_reports.get(self._active_image_source, {})
         self._feedback_store = feedback_store
+        self._seat_gt_frames: dict[str, dict[str, int]] = seat_gt_frames or {}
 
         self._active_model = (
             default_model
@@ -178,6 +180,7 @@ class LibraryReplayEngine:
             (m for m in ("yolo11x_ft", "yolo11x", "yolo11s_ft", "yolo11s") if m in default_models),
             next(iter(default_models)),
         )
+        seat_gt_frames = cls._load_c200_seat_gt(cleaned_dir, roi_config["seats"])
         return cls(
             repo_root=repo_root,
             booking_adapter=booking_adapter,
@@ -193,7 +196,59 @@ class LibraryReplayEngine:
             feedback_store=FalsePositiveFeedbackStore(
                 repo_root / "data/evolution/false_positive_reports"
             ),
+            seat_gt_frames=seat_gt_frames,
         )
+
+    @staticmethod
+    def _load_c200_seat_gt(
+        cleaned_dir: Path, roi_seats: dict[str, Any]
+    ) -> dict[str, dict[str, int]]:
+        """Load per-frame sanitized seat ground truth (prefer full 175-frame bundle)."""
+
+        def _sanitize(raw_map: dict[str, Any]) -> dict[str, int]:
+            out: dict[str, int] = {}
+            for sid, val in raw_map.items():
+                if sid not in roi_seats:
+                    continue
+                iv = int(val)
+                if roi_seats[sid].get("person_only") and iv == 2:
+                    iv = 0
+                out[sid] = iv
+            return out
+
+        all_gt_path = cleaned_dir / "c200_seat_gt_all.json"
+        if all_gt_path.exists():
+            try:
+                raw = json.loads(all_gt_path.read_text(encoding="utf-8"))
+                raw_frames = raw.get("frames") if isinstance(raw, dict) else None
+                if isinstance(raw_frames, dict) and raw_frames:
+                    return {str(int(k)): _sanitize(v) for k, v in raw_frames.items() if isinstance(v, dict)}
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+
+        frames_map: dict[str, dict[str, int]] = {}
+        seat_gt_dir = cleaned_dir.parent / "pic_clean_labeled" / "seat_gt"
+        if seat_gt_dir.exists():
+            for fp in sorted(seat_gt_dir.glob("frame_*.json")):
+                try:
+                    rec = json.loads(fp.read_text(encoding="utf-8"))
+                    fidx = str(int(rec["frame_index"]))
+                    if isinstance(rec.get("seat_states"), dict):
+                        frames_map[fidx] = _sanitize(rec["seat_states"])
+                except (OSError, json.JSONDecodeError, KeyError, ValueError):
+                    continue
+
+        bench_path = cleaned_dir / "c200_ground_truth.json"
+        if bench_path.exists():
+            try:
+                bench = json.loads(bench_path.read_text(encoding="utf-8")).get("frames") or {}
+                if isinstance(bench, dict):
+                    for k, v in bench.items():
+                        if isinstance(v, dict):
+                            frames_map[str(int(k))] = _sanitize(v)
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+        return frames_map
 
     @property
     def active_image_source(self) -> str:
@@ -722,6 +777,8 @@ class LibraryReplayEngine:
         vision_counts = {"0": 0, "1": 0, "2": 0, "-1": 0}
         anomaly_counts: dict[str, int] = {}
 
+        frame_gt_map = self._seat_gt_frames.get(str(frame["frame_index"])) or {}
+
         for sid in self._seat_ids:
             st = states[sid]
             prof = self._seat_profiles[sid]
@@ -733,6 +790,14 @@ class LibraryReplayEngine:
                 anomaly_counts[k] = anomaly_counts.get(k, 0) + 1
 
             merged = st.to_dict()
+            gt_val = frame_gt_map.get(sid)
+            merged["ground_truth_state"] = gt_val
+            if gt_val is None:
+                merged["vision_gt_match"] = None
+            else:
+                merged["vision_gt_match"] = bool(
+                    st.vision_state is not None and st.vision_state.value == gt_val
+                )
             merged["profile"] = {
                 "desk_type": prof["desk_type"],
                 "sub_zone": prof["sub_zone"],

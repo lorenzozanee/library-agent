@@ -39,6 +39,7 @@ from core.replay_engine import (
     T2_MIN_BOUNDS,
     parse_evidence_ref,
 )
+from core.site_settings import SiteSettingsStore
 from tools.registry import AgentRole, ToolRegistry
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -414,10 +415,14 @@ def _stop_shared_playback_locked() -> None:
 def _attach_playback_locked(snap: dict[str, Any], *, step_ignored: bool = False) -> dict[str, Any]:
     out = dict(snap)
     out["playback"] = _playback_status_locked()
+    pub_settings = _site_settings.get_public_payload()
+    out["site_settings"] = pub_settings["settings"]
+    out["settings_version"] = pub_settings["version"]
     if step_ignored:
         out["step_ignored"] = True
     return out
 _user_feedback_store = UserFeedbackStore(REPO_ROOT / "data/evolution/user_feedback")
+_site_settings = SiteSettingsStore(REPO_ROOT / "data/evolution/site_settings.json")
 _feedback_rate_limiter = _FeedbackRateLimiter()
 _our_login_rate_limiter = _FeedbackRateLimiter(
     window_sec=OUR_LOGIN_RATE_WINDOW_SEC,
@@ -536,6 +541,10 @@ class OurLoginRequest(BaseModel):
         return _coerce_internal_token(v)
 
 
+class SiteSettingsUpdateRequest(BaseModel):
+    settings: dict[str, Any] = Field(..., min_length=1)
+
+
 class UserFeedbackCreateRequest(BaseModel):
     category: Literal["BUG", "FEATURE", "UX"] = "BUG"
     title: str = Field(default="", max_length=120)
@@ -608,6 +617,8 @@ def get_meta() -> dict[str, Any]:
             "roi_config": _engine.roi_config,
             "rule_thresholds": _engine.serialize_rule_thresholds(_engine.rule_config),
             "default_rule_thresholds": _engine.serialize_rule_thresholds(_engine.default_rule_config),
+            "site_settings": _site_settings.get_public_values(),
+            "settings_version": _site_settings.get_version(),
             "highlights": HIGHLIGHTS,
             "frames_index": [
                 {"pos": idx, "frame_index": f["frame_index"], "timestamp": f["timestamp"]}
@@ -859,6 +870,44 @@ def our_auth_logout(request: Request) -> JSONResponse:
         secure=_is_https_request(request),
     )
     return resp
+
+
+@app.get("/api/settings/public")
+def get_public_site_settings() -> JSONResponse:
+    return JSONResponse(
+        _site_settings.get_public_payload(),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/settings/admin")
+def get_admin_site_settings(request: Request) -> JSONResponse:
+    _require_owner_auth(request)
+    return JSONResponse(
+        _site_settings.get_admin_payload(),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.put("/api/settings/admin")
+def update_admin_site_settings(
+    req: SiteSettingsUpdateRequest, request: Request
+) -> JSONResponse:
+    _require_owner_auth(request)
+    try:
+        updated = _site_settings.update(req.settings)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(updated, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/settings/admin/reset")
+def reset_admin_site_settings(request: Request) -> JSONResponse:
+    _require_owner_auth(request)
+    return JSONResponse(
+        _site_settings.reset_defaults(),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/evolution/false-positives")
@@ -1231,6 +1280,19 @@ def our_internal_page() -> FileResponse:
         raise HTTPException(status_code=404, detail="Internal workbench frontend not found")
     return FileResponse(
         str(our_path),
+        media_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/setting", include_in_schema=False)
+@app.get("/setting/", include_in_schema=False)
+def site_settings_page() -> FileResponse:
+    setting_path = WEB_DIR / "setting.html"
+    if not setting_path.exists():
+        raise HTTPException(status_code=404, detail="Global settings frontend not found")
+    return FileResponse(
+        str(setting_path),
         media_type="text/html",
         headers={"Cache-Control": "no-store"},
     )

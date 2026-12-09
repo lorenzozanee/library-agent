@@ -175,7 +175,31 @@
       .map((m) => `${m.message_id}:${m.auto_resolved_at || ""}`)
       .join("|");
     const pb = snap.playback || {};
-    return `${snap.pos}|${snap.active_image_source || "clean"}|${snap.active_model}|${th.t1_min}-${th.t2_min}-${th.absence_min}|pb:${pb.active ? 1 : 0}:${pb.epoch ?? ""}|${tSig}|${mSig}`;
+    const ss = snap.site_settings || {};
+    const sSig = `${snap.settings_version ?? ""}:${Object.keys(ss).sort().map((k) => `${k}=${ss[k] ? 1 : 0}`).join(",")}`;
+    return `${snap.pos}|${snap.active_image_source || "clean"}|${snap.active_model}|${th.t1_min}-${th.t2_min}-${th.absence_min}|pb:${pb.active ? 1 : 0}:${pb.epoch ?? ""}|ss:${sSig}|${tSig}|${mSig}`;
+  }
+
+  function getSiteSetting(key, fallback = true) {
+    const ss = state.snap?.site_settings || state.meta?.site_settings;
+    if (ss && typeof ss[key] === "boolean") return ss[key];
+    return fallback;
+  }
+
+  function applySiteSettings() {
+    const toggle = (el, visible) => {
+      if (!el) return;
+      el.classList.toggle("setting-hidden", !visible);
+    };
+    toggle($("modelBenchStrip"), getSiteSetting("show_model_bench_strip", true));
+    toggle($("imageSourceSwitch"), getSiteSetting("show_image_source_switch", true));
+    toggle($("thresholdBox"), getSiteSetting("show_threshold_controls", true));
+    toggle($("highlightsStrip"), getSiteSetting("show_timeline_highlights", true));
+    toggle($("btnOpenFeedback"), getSiteSetting("show_feedback_entry", true));
+    const showOur = getSiteSetting("show_our_portal_entry", true);
+    document.querySelectorAll(".librarian-internal-foot, .internal-our-hint-link").forEach((el) => {
+      el.classList.toggle("setting-hidden", !showOur);
+    });
   }
 
   // Serialize state-mutating replay requests so server `_lock` always observes exact client order
@@ -822,6 +846,9 @@
     grid.appendChild(aisle);
 
     const covCounts = { FULL: 0, PARTIAL: 0, BLIND: 0, NO_CAMERA: 0 };
+    const showGt = getSiteSetting("show_gt_comparison", true);
+    let gtMatchCount = 0;
+    let gtMismatchCount = 0;
     for (const s of snap.seats) {
       const pos = s.profile.layout_pos;
       const cell = document.createElement("button");
@@ -830,6 +857,15 @@
       const cov = s.vision_coverage || "NO_CAMERA";
       if (cov in covCounts) covCounts[cov]++;
       const hasAnom = s.anomaly_code !== 0;
+      const hasGt =
+        showGt &&
+        s.ground_truth_state !== null &&
+        s.ground_truth_state !== undefined &&
+        typeof s.vision_gt_match === "boolean";
+      if (hasGt) {
+        if (s.vision_gt_match) gtMatchCount++;
+        else gtMismatchCount++;
+      }
 
       const isLocated = state.locatedSeat === s.seat_id;
       cell.className = [
@@ -837,6 +873,7 @@
         `st-${s.booking_status}`,
         `cov-${cov}`,
         hasAnom ? "has-anomaly" : "",
+        hasGt ? (s.vision_gt_match ? "gt-match" : "gt-mismatch") : "",
         state.highlightedSeat === s.seat_id ? "highlight-pulse" : "",
         isLocated ? "locate-target" : "",
       ]
@@ -854,18 +891,30 @@
         cell.appendChild(pin);
       }
       const userTag = s.user_hash ? ` | 预约者:${s.user_hash}` : "";
-      cell.title = `${s.seat_id} | ${fmtBooking(s.booking_status)}${userTag} | 视觉:${fmtVision(s.vision_state)} | 异常:${fmtAnomaly(s.anomaly_code)} | ${COVERAGE_DESC[cov] || cov}`;
+      const gtTag = hasGt
+        ? ` | 真实:${fmtVision(s.ground_truth_state)}(${s.vision_gt_match ? "正确" : "错误"})`
+        : "";
+      cell.title = `${s.seat_id} | ${fmtBooking(s.booking_status)}${userTag} | 视觉:${fmtVision(s.vision_state)}${gtTag} | 异常:${fmtAnomaly(s.anomaly_code)} | ${COVERAGE_DESC[cov] || cov}`;
       cell.addEventListener("click", () => openSeatModal(s.seat_id));
       grid.appendChild(cell);
     }
 
     const covLegend = $("coverageLegend");
     if (covLegend) {
+      const gtLegendHtml =
+        showGt && (gtMatchCount > 0 || gtMismatchCount > 0)
+          ? `
+            <span class="legend-sep" aria-hidden="true">|</span>
+            <span><i class="gt-ico gt-ico-ok"></i> 识别正确(${gtMatchCount})</span>
+            <span><i class="gt-ico gt-ico-err"></i> 识别错误(${gtMismatchCount})</span>
+          `
+          : "";
       covLegend.innerHTML = `
         <span><i class="cov-ico cov-ico-full"></i> FULL 全可见(${covCounts.FULL})</span>
         <span><i class="cov-ico cov-ico-partial"></i> PARTIAL 仅判人(${covCounts.PARTIAL})</span>
         <span><i class="cov-ico cov-ico-blind">×</i> BLIND 盲区(${covCounts.BLIND})</span>
         <span><i class="cov-ico cov-ico-nocam">⊘</i> NO_CAMERA 无监控(${covCounts.NO_CAMERA})</span>
+        ${gtLegendHtml}
       `;
     }
   }
@@ -917,13 +966,17 @@
         const evidenceHtml = safeRef
           ? `<img class="evidence-thumb" src="${safeRef}" alt="${safeSeat} 局部原图" data-evidence-url="${safeRef}" />`
           : `<div class="evidence-thumb"></div>`;
+        const showLocateBtn = getSiteSetting("show_locate_seat_btn", true);
+        const locateBtnHtml = showLocateBtn
+          ? `<button class="act-btn locate" data-locate="${safeSeat}" title="跳转至实时态势平面图与实景画面高亮定位该座位">定位座位</button>`
+          : "";
         const actionsHtml = canReview
           ? `
             <div class="ticket-actions">
               <button class="act-btn confirm" data-tid="${safeTid}" data-ep="${safeEp}" data-dec="CONFIRMED">确认异常并处置</button>
               <button class="act-btn ignore" data-tid="${safeTid}" data-ep="${safeEp}" data-dec="IGNORED">忽略</button>
               <button class="act-btn fp" data-tid="${safeTid}" data-ep="${safeEp}" data-dec="FALSE_POSITIVE">误报驳回</button>
-              <button class="act-btn locate" data-locate="${safeSeat}" title="跳转至实时态势平面图与实景画面高亮定位该座位">定位座位</button>
+              ${locateBtnHtml}
               <button class="act-btn" data-inspect="${safeSeat}">看轨迹</button>
             </div>`
           : `
@@ -937,7 +990,7 @@
                     ? `<button class="act-btn revoke" data-revoke-tid="${safeTid}" data-ep="${safeEp}">撤回人工终审</button>`
                     : ""
                 }
-                <button class="act-btn locate" data-locate="${safeSeat}" title="跳转至实时态势平面图与实景画面高亮定位该座位">定位座位</button>
+                ${locateBtnHtml}
                 <button class="act-btn" data-inspect="${safeSeat}">看轨迹</button>
               </div>
             </div>`;
@@ -1975,6 +2028,7 @@
   }
 
   function renderAll() {
+    applySiteSettings();
     renderHeaderAndKpi();
     updatePlayButtonLabel();
     renderCamera();

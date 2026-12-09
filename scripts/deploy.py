@@ -235,12 +235,14 @@ def run_rsync_and_restart(
         f"systemctl is-active {service} && "
         "curl -fsS http://127.0.0.1:8000/api/health && echo '' && "
         "OUR_CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/our) && "
+        "SETTING_CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/setting) && "
         "READ_CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/api/evolution/summary) && "
         "WRITE_CODE=$(curl -sS -o /dev/null -w '%{http_code}' -X PUT "
         "-H 'Content-Type: application/json' -d '{\"guidance\":\"probe\"}' "
         "http://127.0.0.1:8000/api/evolution/feedback/__auth_probe__/guidance) && "
-        "echo \"our_code=${OUR_CODE} readonly_summary_code=${READ_CODE} unauth_write_code=${WRITE_CODE}\" && "
-        "test \"${OUR_CODE}\" = '200' && test \"${READ_CODE}\" = '200' && test \"${WRITE_CODE}\" = '401'"
+        "SETTING_ADMIN_CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/api/settings/admin) && "
+        "echo \"our_code=${OUR_CODE} setting_code=${SETTING_CODE} readonly_summary_code=${READ_CODE} unauth_write_code=${WRITE_CODE} unauth_setting_admin_code=${SETTING_ADMIN_CODE}\" && "
+        "test \"${OUR_CODE}\" = '200' && test \"${SETTING_CODE}\" = '200' && test \"${READ_CODE}\" = '200' && test \"${WRITE_CODE}\" = '401' && test \"${SETTING_ADMIN_CODE}\" = '401'"
     )
     print(f"→ 重启 {service} 并校验健康与鉴权...")
     subprocess.run(["ssh", host, verify_cmd], check=True)
