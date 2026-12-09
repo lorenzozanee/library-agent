@@ -1194,7 +1194,7 @@ class TestToolsAndAgent(unittest.TestCase):
             self.assertIn("id=\"btnClearFeedbackDraft\"", r.text)
             self.assertIn("id=\"btnThemeToggle\"", r.text)
             self.assertIn("zagent_theme_v1", r.text)
-            self.assertIn("/app.js?v=13", r.text)
+            self.assertIn("/app.js?v=14", r.text)
             self.assertIn("/styles.css?v=12", r.text)
             self.assertIn("找有插座连坐2h", r.text)
         our_resp = client.get("/our")
@@ -1273,6 +1273,86 @@ class TestToolsAndAgent(unittest.TestCase):
         events = list(orch._deterministic_fallback("reader", "电脑需要充电，找一个有插座的座位"))
         first_call = next(e for e in events if e["type"] == "tool_call")
         self.assertTrue(first_call["data"]["arguments"].get("has_power"))
+
+    @unittest.skipUnless(
+        (REPO_ROOT / "data/cleaned/c200_vision_yolo11x.json").exists(),
+        "Real C200 cleaned vision files not present",
+    )
+    def test_api_shared_playback_epoch_pause_and_preemption(self) -> None:
+        """Shared playback epoch ensures any client pause/jump halts other clients' step loops."""
+        from fastapi.testclient import TestClient
+        import api.app as api_app
+
+        orig_pos = api_app._engine.current_pos
+        client = TestClient(api_app.app)
+        try:
+            # 1) Start from pos=10 and acquire shared playback epoch
+            r_j = client.post("/api/replay/jump", json={"pos": 10})
+            self.assertEqual(r_j.status_code, 200)
+            self.assertFalse(r_j.json()["playback"]["active"])
+
+            r_play = client.post("/api/replay/play", json={"restart_if_at_end": True})
+            self.assertEqual(r_play.status_code, 200)
+            pb = r_play.json()["playback"]
+            self.assertTrue(pb["active"])
+            ep1 = pb["epoch"]
+
+            # 2) Valid epoch advances frame
+            r_step1 = client.post("/api/replay/step", json={"delta": 1, "playback_epoch": ep1})
+            self.assertEqual(r_step1.status_code, 200)
+            self.assertEqual(r_step1.json()["pos"], 11)
+            self.assertFalse(r_step1.json().get("step_ignored", False))
+            self.assertTrue(r_step1.json()["playback"]["active"])
+
+            # 3) Another client clicks Pause -> stale epoch step MUST be ignored and not advance clock
+            r_pause = client.post("/api/replay/pause")
+            self.assertEqual(r_pause.status_code, 200)
+            self.assertFalse(r_pause.json()["playback"]["active"])
+            self.assertGreater(r_pause.json()["playback"]["epoch"], ep1)
+
+            r_stale = client.post("/api/replay/step", json={"delta": 1, "playback_epoch": ep1})
+            self.assertEqual(r_stale.status_code, 200)
+            self.assertTrue(r_stale.json().get("step_ignored"))
+            self.assertEqual(r_stale.json()["pos"], 11)
+
+            # 4) Another client jumps timeline during active playback -> old epoch halted immediately
+            r_play2 = client.post("/api/replay/play", json={"restart_if_at_end": True})
+            ep2 = r_play2.json()["playback"]["epoch"]
+            r_jump_preempt = client.post("/api/replay/jump", json={"pos": 25})
+            self.assertFalse(r_jump_preempt.json()["playback"]["active"])
+            r_stale2 = client.post("/api/replay/step", json={"delta": 1, "playback_epoch": ep2})
+            self.assertTrue(r_stale2.json().get("step_ignored"))
+            self.assertEqual(r_stale2.json()["pos"], 25)
+
+            # 5) Restart from final frame atomically jumps to pos=0 and activates playback
+            last_pos = r_jump_preempt.json()["total_frames"] - 1
+            client.post("/api/replay/jump", json={"pos": last_pos})
+            r_restart = client.post("/api/replay/play", json={"restart_if_at_end": True})
+            self.assertEqual(r_restart.json()["pos"], 0)
+            self.assertTrue(r_restart.json()["playback"]["active"])
+            ep3 = r_restart.json()["playback"]["epoch"]
+
+            # 6) Expired lease TTL automatically marks playback inactive and rejects stale step
+            with api_app._lock:
+                api_app._playback_last_touch_mono -= api_app.PLAYBACK_LEASE_TTL_SEC + 1.0
+            r_state = client.get("/api/replay/state")
+            self.assertFalse(r_state.json()["playback"]["active"])
+            r_expired = client.post("/api/replay/step", json={"delta": 1, "playback_epoch": ep3})
+            self.assertTrue(r_expired.json().get("step_ignored"))
+            self.assertEqual(r_expired.json()["pos"], 0)
+
+            # 7) Frontend playback wiring & version bump sanity check
+            html_txt = (REPO_ROOT / "web/index.html").read_text(encoding="utf-8")
+            js_txt = (REPO_ROOT / "web/app.js").read_text(encoding="utf-8")
+            self.assertIn("/app.js?v=14", html_txt)
+            self.assertIn("/api/replay/play", js_txt)
+            self.assertIn("/api/replay/pause", js_txt)
+            self.assertIn("playback_epoch", js_txt)
+            self.assertIn("visibilitychange", js_txt)
+        finally:
+            with api_app._lock:
+                api_app._stop_shared_playback_locked()
+            api_app._engine.jump_to(orig_pos)
 
 
 if __name__ == "__main__":
