@@ -35,3 +35,6 @@ build/
 *.engine
 *.mp4
 *.avi
+
+# Versioned web demo media (real-environment assumption walkthrough)
+!web/media/**/*.mp4

@@ -1894,5 +1894,24 @@ def site_settings_page() -> FileResponse:
     )
 
 
+@app.get("/media/ai_seat_flow_short.mp4", include_in_schema=False)
+def real_env_demo_video() -> FileResponse:
+    """Serve the real-environment assumption demo clip with range support.
+
+    Registered before the catch-all StaticFiles mount so the browser never gets a
+    304 on a conditional range request (which stalls HTML5 <video> playback).
+    ``no-store`` is deliberate: this route also ignores ``If-None-Match``, so a
+    browser-revalidated 304 can never reach the media element.
+    """
+    video_path = WEB_DIR / "media" / "ai_seat_flow_short.mp4"
+    if not video_path.exists():
+        raise HTTPException(status_code=404, detail="Demo video not found")
+    return FileResponse(
+        str(video_path),
+        media_type="video/mp4",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 if WEB_DIR.exists():
     app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")

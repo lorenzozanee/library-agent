@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>交大主馆 C200 东区 · 自习座位智能感知与协同调度智能体</title>
   <script src="/theme-init.js?v=1"></script>
-  <link rel="stylesheet" href="/styles.css?v=16" />
+  <link rel="stylesheet" href="/styles.css?v=21" />
 </head>
 <body>
   <!-- Top Global Causal Replay Header -->
@@ -287,7 +287,23 @@
               <h2>读者自然语言智能找座与异常反馈（覆盖 C200 东区 108 座）</h2>
               <span class="panel-meta">智能体语义规划 · 只读找座 + 中台大模型审核设施/环境报修 · 一期不代预约</span>
             </div>
-            <span class="whitelist-badge">🔒 安全护栏模式</span>
+            <div class="panel-head-actions">
+              <button
+                type="button"
+                class="real-env-btn"
+                id="btnRealEnvAssumption"
+                aria-expanded="false"
+                aria-controls="realEnvFloat"
+                title="查看一期真实环境下交我办 AI 找座的完整流程演示"
+              >
+                <svg class="real-env-btn-ico" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <rect x="2.2" y="4.2" width="15.6" height="11.6" rx="2.4" stroke="currentColor" stroke-width="1.6"/>
+                  <path d="M8.4 7.9l4.3 2.6-4.3 2.6V7.9Z" fill="currentColor"/>
+                </svg>
+                <span>真实环境假设</span>
+              </button>
+              <span class="whitelist-badge">🔒 安全护栏模式</span>
+            </div>
           </div>
 
           <div class="quick-prompts" data-role="reader">
@@ -525,9 +541,27 @@
     </div>
   </div>
 
+  <!-- Real-Environment Assumption Floating Demo Player (reader panel entry) -->
+  <div class="real-env-float hidden" id="realEnvFloat" role="dialog" aria-modal="false" aria-label="真实环境假设演示视频">
+    <div class="real-env-float-head">
+      <span class="real-env-float-title">真实环境假设 · AI 找座流程</span>
+      <button type="button" class="real-env-float-close" id="btnCloseRealEnv" aria-label="关闭演示视频">✕</button>
+    </div>
+    <video
+      class="real-env-video"
+      id="realEnvVideo"
+      src="/media/ai_seat_flow_short.mp4"
+      playsinline
+      muted
+      preload="metadata"
+      controls
+    ></video>
+    <p class="real-env-hint">播完可再次点击播放 · 点击视频以外区域关闭</p>
+  </div>
+
   <!-- Transient Toast Feedback -->
   <div class="toast-banner hidden" id="toastBanner" role="status" aria-live="polite"></div>
 
-  <script src="/app.js?v=22"></script>
+  <script src="/app.js?v=29"></script>
 </body>
 </html>

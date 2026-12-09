@@ -90,6 +90,15 @@ SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
         "default": True,
     },
     {
+        "key": "show_real_env_assumption",
+        "type": "bool",
+        "group": "reader_demo",
+        "group_label": "读者端演示入口",
+        "label": "读者找座面板「真实环境假设」演示按钮",
+        "description": "控制读者找座面板标题栏是否展示「真实环境假设」按钮；点击后在按钮旁弹出悬浮小窗播放一期真实环境找座流程演示视频（播完停留可重播，点击视频外区域关闭）。",
+        "default": True,
+    },
+    {
         "key": "show_feedback_entry",
         "type": "bool",
         "group": "portal_entry",

@@ -261,6 +261,8 @@
     toggle($("thresholdBox"), getSiteSetting("show_threshold_controls", true));
     toggle($("highlightsStrip"), getSiteSetting("show_timeline_highlights", true));
     toggle($("btnOpenFeedback"), getSiteSetting("show_feedback_entry", true));
+    toggle($("btnRealEnvAssumption"), getSiteSetting("show_real_env_assumption", true));
+    if (!getSiteSetting("show_real_env_assumption", true)) closeRealEnvOverlay();
     const showOur = getSiteSetting("show_our_portal_entry", true);
     document.querySelectorAll(".librarian-internal-foot, .internal-our-hint-link").forEach((el) => {
       el.classList.toggle("setting-hidden", !showOur);
@@ -2654,6 +2656,86 @@
     };
   }
 
+  function closeRealEnvOverlay() {
+    const float = $("realEnvFloat");
+    if (!float || float.classList.contains("hidden")) return;
+    try {
+      $("realEnvVideo")?.pause();
+    } catch {}
+    float.classList.add("hidden");
+    $("btnRealEnvAssumption")?.setAttribute("aria-expanded", "false");
+    $("realEnvVideo")?.removeEventListener("loadedmetadata", positionRealEnvFloat);
+    document.removeEventListener("pointerdown", onRealEnvOutsidePointer, true);
+  }
+
+  // Anchor the floating player beside its trigger, clamped into the viewport and
+  // shrinking the clip when the viewport is too short to fit it at natural size.
+  function positionRealEnvFloat() {
+    const float = $("realEnvFloat");
+    const btn = $("btnRealEnvAssumption");
+    const video = $("realEnvVideo");
+    if (!float || !btn || !video) return;
+
+    const rect = btn.getBoundingClientRect();
+    // Trigger hidden (other view / mobile tab): leave it alone, the caller closes it.
+    if (!rect.width && !rect.height) return;
+
+    video.style.height = "";
+    const margin = 10;
+    const gap = 8;
+    const navEl = $("mobileBottomNav");
+    const navVisible = navEl && getComputedStyle(navEl).display !== "none";
+    const bottomInset = margin + (navVisible ? navEl.offsetHeight : 0);
+    const viewBottom = window.innerHeight - bottomInset;
+
+    const belowTop = rect.bottom + gap;
+    const belowAvail = viewBottom - belowTop;
+    const aboveAvail = rect.top - gap - margin;
+    const placeAbove = belowAvail < float.offsetHeight && aboveAvail > belowAvail;
+    const avail = Math.max(160, placeAbove ? aboveAvail : belowAvail);
+
+    let fh = float.offsetHeight;
+    if (fh > avail) {
+      const chromeH = fh - video.offsetHeight;
+      const nextVideoH = Math.max(120, avail - chromeH);
+      video.style.height = `${Math.round(nextVideoH)}px`;
+      fh = float.offsetHeight;
+    }
+
+    const fw = float.offsetWidth;
+    let left = rect.right - fw;
+    left = Math.max(margin, Math.min(left, window.innerWidth - fw - margin));
+    let top = placeAbove ? rect.top - gap - fh : belowTop;
+    top = Math.max(margin, Math.min(top, viewBottom - fh));
+    float.style.left = `${Math.round(left)}px`;
+    float.style.top = `${Math.round(top)}px`;
+  }
+
+  function onRealEnvOutsidePointer(e) {
+    if (e.target?.closest?.("#realEnvFloat, #btnRealEnvAssumption")) return;
+    closeRealEnvOverlay();
+  }
+
+  function openRealEnvOverlay() {
+    const float = $("realEnvFloat");
+    const video = $("realEnvVideo");
+    if (!float || !video) return;
+    float.classList.remove("hidden");
+    $("btnRealEnvAssumption")?.setAttribute("aria-expanded", "true");
+    positionRealEnvFloat();
+    document.addEventListener("pointerdown", onRealEnvOutsidePointer, true);
+    // Video intrinsic size arrives after metadata loads; re-anchor so it never covers the trigger.
+    if (video.readyState < 1) {
+      video.addEventListener("loadedmetadata", positionRealEnvFloat, { once: true });
+    }
+    $("btnCloseRealEnv")?.focus({ preventScroll: true });
+    try {
+      video.currentTime = 0;
+      const played = video.play();
+      if (played && typeof played.catch === "function") played.catch(() => {});
+    } catch {}
+  }
+
   function closeBookingMapModal() {
     state.bookingMapCtx = null;
     $("bookingMapModal")?.classList.add("hidden");
@@ -3606,6 +3688,10 @@
     } else {
       document.title = "交大主馆 C200 东区 · 自习座位智能感知与协同调度智能体";
     }
+
+    // The demo player is anchored to the reader panel; drop it when that panel hides.
+    const btn = $("btnRealEnvAssumption");
+    if (!btn || btn.offsetParent === null) closeRealEnvOverlay();
   }
 
   function navigatePortalMode(mode, { push = true, mobileTab = null } = {}) {
@@ -3807,6 +3893,21 @@
     });
 
     $("btnCloseJwbModal")?.addEventListener("click", closeBookingMapModal);
+    $("btnRealEnvAssumption")?.addEventListener("click", () => {
+      const float = $("realEnvFloat");
+      if (float && !float.classList.contains("hidden")) closeRealEnvOverlay();
+      else openRealEnvOverlay();
+    });
+    $("btnCloseRealEnv")?.addEventListener("click", closeRealEnvOverlay);
+    let realEnvResizeRaf = 0;
+    window.addEventListener("resize", () => {
+      if ($("realEnvFloat")?.classList.contains("hidden")) return;
+      if (realEnvResizeRaf) cancelAnimationFrame(realEnvResizeRaf);
+      realEnvResizeRaf = requestAnimationFrame(() => {
+        realEnvResizeRaf = 0;
+        positionRealEnvFloat();
+      });
+    });
     $("bookingMapModal")?.addEventListener("click", (e) => {
       if (e.target === $("bookingMapModal")) closeBookingMapModal();
     });
@@ -3905,6 +4006,7 @@
       if (e.key === "Escape") {
         if (e.isComposing || e.keyCode === 229) return;
         if (!$("userFeedbackModal")?.classList.contains("hidden")) closeUserFeedbackModal();
+        else if (!$("realEnvFloat")?.classList.contains("hidden")) closeRealEnvOverlay();
         else if (!$("fpRejectModal")?.classList.contains("hidden")) closeFpRejectModal();
         else if (!$("bookingMapModal")?.classList.contains("hidden")) closeBookingMapModal();
         else if (state.modalOpen) closeSeatModal();

@@ -1870,6 +1870,13 @@ class TestToolsAndAgent(unittest.TestCase):
                     self.assertEqual(r_admin.status_code, 200)
                     self.assertIn("no-store", r_admin.headers.get("cache-control", ""))
                     self.assertEqual(r_admin.json()["settings"], SITE_SETTINGS_DEFAULTS)
+                    self.assertIs(
+                        r_admin.json()["settings"]["show_real_env_assumption"], True
+                    )
+                    self.assertIn(
+                        "show_real_env_assumption",
+                        [item["key"] for item in r_admin.json()["items"]],
+                    )
 
                     # Reject unknown key, non-bool for bool key, bool/out-of-range/inverted bounds for zoom numbers
                     self.assertEqual(
@@ -1924,6 +1931,7 @@ class TestToolsAndAgent(unittest.TestCase):
                             "settings": {
                                 "show_gt_comparison": False,
                                 "show_feedback_entry": False,
+                                "show_real_env_assumption": False,
                                 "camera_zoom_min": 2.6,
                                 "camera_zoom_max": 9.5,
                             }
@@ -1932,6 +1940,7 @@ class TestToolsAndAgent(unittest.TestCase):
                     self.assertEqual(r_put.status_code, 200)
                     self.assertFalse(r_put.json()["settings"]["show_gt_comparison"])
                     self.assertFalse(r_put.json()["settings"]["show_feedback_entry"])
+                    self.assertFalse(r_put.json()["settings"]["show_real_env_assumption"])
                     self.assertEqual(r_put.json()["settings"]["camera_zoom_min"], 2.6)
                     self.assertEqual(r_put.json()["settings"]["camera_zoom_max"], 9.5)
                     ver_after = r_put.json()["version"]
@@ -1942,6 +1951,7 @@ class TestToolsAndAgent(unittest.TestCase):
                     r_pub = anon_client.get("/api/settings/public")
                     self.assertEqual(r_pub.status_code, 200)
                     self.assertFalse(r_pub.json()["settings"]["show_gt_comparison"])
+                    self.assertFalse(r_pub.json()["settings"]["show_real_env_assumption"])
                     self.assertEqual(r_pub.json()["settings"]["camera_zoom_min"], 2.6)
                     self.assertEqual(r_pub.json()["settings"]["camera_zoom_max"], 9.5)
                     self.assertEqual(r_pub.json()["version"], ver_after)
@@ -1981,6 +1991,30 @@ class TestToolsAndAgent(unittest.TestCase):
             finally:
                 api_app._site_settings = orig_store
                 api_app.reset_all_rate_limiters()
+
+    def test_real_env_demo_video_route_is_cacheless_and_range_capable(self) -> None:
+        """The reader demo clip must be served with range support and no-store so
+        conditional range requests never 304 and stall HTML5 <video> playback.
+        """
+        from fastapi.testclient import TestClient
+
+        import api.app as api_app
+
+        client = TestClient(api_app.app)
+        r_full = client.get("/media/ai_seat_flow_short.mp4")
+        self.assertEqual(r_full.status_code, 200)
+        self.assertEqual(r_full.headers.get("content-type"), "video/mp4")
+        self.assertEqual(r_full.headers.get("cache-control"), "no-store")
+        self.assertEqual(r_full.headers.get("accept-ranges"), "bytes")
+        self.assertEqual(r_full.headers.get("x-content-type-options"), "nosniff")
+
+        etag = r_full.headers.get("etag")
+        r_cond = client.get(
+            "/media/ai_seat_flow_short.mp4",
+            headers={"Range": "bytes=0-1023", "If-None-Match": etag},
+        )
+        self.assertEqual(r_cond.status_code, 206)
+        self.assertTrue(r_cond.headers.get("content-range", "").startswith("bytes 0-1023/"))
 
     def test_our_readonly_visibility_and_preview_counts(self) -> None:
         """Verify per-record hidden_from_readonly across all 4 channels (FP + BUG/FEATURE/UX),
