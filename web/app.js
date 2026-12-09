@@ -42,8 +42,69 @@
   const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(jpeg|png|webp|gif);base64,/i;
   const INTERNAL_TOKEN_STORAGE_KEY = "zagent_evo_internal_token";
   const FEEDBACK_DRAFT_STORAGE_KEY = "zagent_feedback_draft_v1";
+  const THEME_STORAGE_KEY = "zagent_theme_v1";
   const VALID_FB_CATEGORIES = new Set(["BUG", "FEATURE", "UX"]);
   const VALID_FB_ROLES = new Set(["librarian", "reader", "visitor"]);
+
+  function getActiveTheme() {
+    return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  }
+
+  function syncThemeButtons(theme) {
+    const isDark = theme === "dark";
+    document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", isDark ? "true" : "false");
+      btn.setAttribute("title", isDark ? "当前为夜间模式，点击切换日间模式" : "当前为日间模式，点击切换夜间模式");
+      const ico = btn.querySelector(".theme-toggle-ico");
+      const lbl = btn.querySelector(".theme-toggle-label");
+      if (ico) ico.textContent = isDark ? "☀️" : "🌙";
+      if (lbl) lbl.textContent = isDark ? "日间" : "夜间";
+    });
+  }
+
+  function applyTheme(theme, persist = true) {
+    const normalized = theme === "dark" ? "dark" : "light";
+    if (normalized === "dark") {
+      document.documentElement.dataset.theme = "dark";
+    } else {
+      delete document.documentElement.dataset.theme;
+    }
+    if (persist) {
+      try {
+        window.localStorage?.setItem(THEME_STORAGE_KEY, normalized);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    syncThemeButtons(normalized);
+    return normalized;
+  }
+
+  function initThemeToggle() {
+    let saved = "light";
+    try {
+      if (window.localStorage?.getItem(THEME_STORAGE_KEY) === "dark") {
+        saved = "dark";
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    applyTheme(saved, false);
+    document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
+      if (btn.dataset.themeBound === "1") return;
+      btn.dataset.themeBound = "1";
+      btn.addEventListener("click", () => {
+        const next = getActiveTheme() === "dark" ? "light" : "dark";
+        applyTheme(next, true);
+        showToast(next === "dark" ? "已切换至夜间模式" : "已切换至日间模式", 1800);
+      });
+    });
+    window.addEventListener("storage", (e) => {
+      if (e.key === THEME_STORAGE_KEY || e.key === null) {
+        applyTheme(e.newValue === "dark" ? "dark" : "light", false);
+      }
+    });
+  }
 
   function loadSavedInternalToken() {
     try {
@@ -1642,6 +1703,7 @@
   function bindFeedbackUiOnce() {
     if (feedbackUiBound) return;
     feedbackUiBound = true;
+    initThemeToggle();
     fpUploader.bind();
     fbUploader.bind();
 
@@ -1829,7 +1891,7 @@
             </div>
             ${
               !isApology && resolved
-                ? `<div class="ticket-meta" style="color:#059669;font-weight:600">✓ ${escapeHtml(m.auto_resolve_reason)}（${escapeHtml(fmtTime(m.auto_resolved_at))}）</div>`
+                ? `<div class="ticket-meta" style="color:var(--emerald);font-weight:600">✓ ${escapeHtml(m.auto_resolve_reason)}（${escapeHtml(fmtTime(m.auto_resolved_at))}）</div>`
                 : !isApology && m.grace_deadline
                 ? `<div class="ticket-meta">宽限期至 ${escapeHtml(fmtTime(m.grace_deadline))} · 回座或刷闸机暂离将自动消警</div>`
                 : ""
@@ -2572,7 +2634,7 @@
                   <strong>${escapeHtml(r.suggested_slot || r.available_window)}</strong>
                   ${
                     r.available_window && r.suggested_slot && r.available_window !== r.suggested_slot
-                      ? `<span style="color:#15803d">（可连坐 ${escapeHtml(r.available_window)}）</span>`
+                      ? `<span style="color:var(--emerald)">（可连坐 ${escapeHtml(r.available_window)}）</span>`
                       : ""
                   }
                 </div>
@@ -2677,7 +2739,7 @@
           state.playTimer = setTimeout(scheduleNextTick, ms);
         } catch (err) {
           console.error("Playback restart from start failed:", err);
-          stopPlay();
+          if (seq === state.reqSeq) stopPlay();
         }
       });
       return;

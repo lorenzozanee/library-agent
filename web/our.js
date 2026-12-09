@@ -1,5 +1,6 @@
 (() => {
   const INTERNAL_TOKEN_STORAGE_KEY = "zagent_evo_internal_token";
+  const THEME_STORAGE_KEY = "zagent_theme_v1";
   const VALID_TABS = new Set(["fp", "BUG", "FEATURE", "UX"]);
   const VALID_STATUSES = new Set(["ALL", "PENDING", "NEEDS_HUMAN", "RESOLVED", "REJECTED"]);
 
@@ -1055,7 +1056,68 @@
     });
   }
 
+  function getActiveTheme() {
+    return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  }
+
+  function syncThemeButtons(theme) {
+    const isDark = theme === "dark";
+    document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", isDark ? "true" : "false");
+      btn.setAttribute("title", isDark ? "当前为夜间模式，点击切换日间模式" : "当前为日间模式，点击切换夜间模式");
+      const ico = btn.querySelector(".theme-toggle-ico");
+      const lbl = btn.querySelector(".theme-toggle-label");
+      if (ico) ico.textContent = isDark ? "☀️" : "🌙";
+      if (lbl) lbl.textContent = isDark ? "日间" : "夜间";
+    });
+  }
+
+  function applyTheme(theme, persist = true) {
+    const normalized = theme === "dark" ? "dark" : "light";
+    if (normalized === "dark") {
+      document.documentElement.dataset.theme = "dark";
+    } else {
+      delete document.documentElement.dataset.theme;
+    }
+    if (persist) {
+      try {
+        window.localStorage?.setItem(THEME_STORAGE_KEY, normalized);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    syncThemeButtons(normalized);
+    return normalized;
+  }
+
+  function initThemeToggle() {
+    let saved = "light";
+    try {
+      if (window.localStorage?.getItem(THEME_STORAGE_KEY) === "dark") {
+        saved = "dark";
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    applyTheme(saved, false);
+    document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
+      if (btn.dataset.themeBound === "1") return;
+      btn.dataset.themeBound = "1";
+      btn.addEventListener("click", () => {
+        const next = getActiveTheme() === "dark" ? "light" : "dark";
+        applyTheme(next, true);
+        showToast(next === "dark" ? "已切换至夜间模式" : "已切换至日间模式", 1800);
+      });
+    });
+    window.addEventListener("storage", (e) => {
+      if (e.key === THEME_STORAGE_KEY || e.key === null) {
+        applyTheme(e.newValue === "dark" ? "dark" : "light", false);
+      }
+    });
+  }
+
   async function bootstrap() {
+    initThemeToggle();
     bindEvents();
     showAuthScreen({ loading: true, configured: true });
     try {

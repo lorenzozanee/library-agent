@@ -4,7 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>自进化内部工作台 (/our) · SJTU ZAGENT</title>
-  <link rel="stylesheet" href="/our.css?v=2" />
+  <script>
+    try {
+      if (localStorage.getItem("zagent_theme_v1") === "dark") {
+        document.documentElement.dataset.theme = "dark";
+      }
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="/our.css?v=3" />
 </head>
 <body>
   <!-- Auth Gate (Visible until server session cookie or token is verified) -->
@@ -12,7 +19,20 @@
     <section class="auth-card" aria-labelledby="authTitle">
       <div class="auth-brand">
         <span class="brand-badge">SJTU · ZAGENT</span>
-        <span class="internal-pill">INTERNAL · /our</span>
+        <div class="auth-brand-right">
+          <button
+            type="button"
+            class="theme-toggle-btn"
+            data-theme-toggle
+            aria-pressed="false"
+            aria-label="切换夜间或日间模式"
+            title="切换日间 / 夜间模式"
+          >
+            <span class="theme-toggle-ico" aria-hidden="true">🌙</span>
+            <span class="theme-toggle-label">夜间</span>
+          </button>
+          <span class="internal-pill">INTERNAL · /our</span>
+        </div>
       </div>
       <h1 id="authTitle">自进化内部工作台</h1>
       <p class="auth-sub" id="authSubtitle">
@@ -68,6 +88,18 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <button
+            type="button"
+            class="theme-toggle-btn"
+            id="btnThemeToggle"
+            data-theme-toggle
+            aria-pressed="false"
+            aria-label="切换夜间或日间模式"
+            title="切换日间 / 夜间模式"
+          >
+            <span class="theme-toggle-ico" aria-hidden="true">🌙</span>
+            <span class="theme-toggle-label">夜间</span>
+          </button>
           <a href="/staff" class="ghost-btn">← 馆员工作台</a>
           <button type="button" class="ghost-btn" id="btnRefreshAll">↻ 刷新</button>
           <button type="button" class="ghost-btn danger-ghost" id="btnLogout">退出登录</button>
@@ -195,6 +227,6 @@
   <!-- Toast Notification -->
   <div class="toast-banner hidden" id="ourToast" role="status" aria-live="polite"></div>
 
-  <script src="/our.js?v=2"></script>
+  <script src="/our.js?v=3"></script>
 </body>
 </html>
