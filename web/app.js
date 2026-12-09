@@ -20,6 +20,8 @@
     chatHistory: { reader: [], librarian: [] },
     streaming: { reader: false, librarian: false },
     highlightedSeat: null,
+    locatedSeat: null,
+    locateTimer: null,
     updatingRules: false,
     thresholdDirty: false,
     submittingReview: false,
@@ -829,18 +831,28 @@
       if (cov in covCounts) covCounts[cov]++;
       const hasAnom = s.anomaly_code !== 0;
 
+      const isLocated = state.locatedSeat === s.seat_id;
       cell.className = [
         "seat-cell",
         `st-${s.booking_status}`,
         `cov-${cov}`,
         hasAnom ? "has-anomaly" : "",
         state.highlightedSeat === s.seat_id ? "highlight-pulse" : "",
+        isLocated ? "locate-target" : "",
       ]
         .filter(Boolean)
         .join(" ");
+      cell.dataset.seatId = s.seat_id;
       cell.style.gridColumn = String(col);
       cell.style.gridRow = String(row);
       cell.textContent = s.seat_id.split("-").pop();
+      if (isLocated) {
+        const pin = document.createElement("span");
+        pin.className = row <= 1 ? "seat-locate-pin pin-below" : "seat-locate-pin";
+        pin.setAttribute("aria-hidden", "true");
+        pin.textContent = "在此";
+        cell.appendChild(pin);
+      }
       const userTag = s.user_hash ? ` | 预约者:${s.user_hash}` : "";
       cell.title = `${s.seat_id} | ${fmtBooking(s.booking_status)}${userTag} | 视觉:${fmtVision(s.vision_state)} | 异常:${fmtAnomaly(s.anomaly_code)} | ${COVERAGE_DESC[cov] || cov}`;
       cell.addEventListener("click", () => openSeatModal(s.seat_id));
@@ -911,6 +923,7 @@
               <button class="act-btn confirm" data-tid="${safeTid}" data-ep="${safeEp}" data-dec="CONFIRMED">确认异常并处置</button>
               <button class="act-btn ignore" data-tid="${safeTid}" data-ep="${safeEp}" data-dec="IGNORED">忽略</button>
               <button class="act-btn fp" data-tid="${safeTid}" data-ep="${safeEp}" data-dec="FALSE_POSITIVE">误报驳回</button>
+              <button class="act-btn locate" data-locate="${safeSeat}" title="跳转至实时态势平面图与实景画面高亮定位该座位">定位座位</button>
               <button class="act-btn" data-inspect="${safeSeat}">看轨迹</button>
             </div>`
           : `
@@ -924,6 +937,7 @@
                     ? `<button class="act-btn revoke" data-revoke-tid="${safeTid}" data-ep="${safeEp}">撤回人工终审</button>`
                     : ""
                 }
+                <button class="act-btn locate" data-locate="${safeSeat}" title="跳转至实时态势平面图与实景画面高亮定位该座位">定位座位</button>
                 <button class="act-btn" data-inspect="${safeSeat}">看轨迹</button>
               </div>
             </div>`;
@@ -1026,10 +1040,67 @@
       });
     });
 
+    list.querySelectorAll("button[data-locate]").forEach((btn) => {
+      btn.addEventListener("click", () => locateSeatOnFloorplan(btn.dataset.locate));
+    });
+
     list.querySelectorAll("button[data-inspect]").forEach((btn) => {
       btn.addEventListener("click", () => openSeatModal(btn.dataset.inspect));
     });
     list.scrollTop = prevScrollTop;
+  }
+
+  function locateSeatOnFloorplan(seatId) {
+    if (!seatId || !state.snap) return;
+    if (state.locateTimer) {
+      clearTimeout(state.locateTimer);
+      state.locateTimer = null;
+    }
+
+    // Ensure command/floorplan pane is visible (on mobile switch from librarian tab to camera+floorplan tab)
+    const ws = document.querySelector(".workspace");
+    if (state.pageMode === "reader") {
+      navigatePortalMode("staff", { push: true, mobileTab: "camera" });
+    } else if (ws && ws.dataset.mobileTab !== "camera" && window.innerWidth <= 1080) {
+      applyPageMode(state.pageMode, "camera");
+    }
+
+    state.highlightedSeat = seatId;
+    state.locatedSeat = seatId;
+    renderFloorplan();
+    drawCameraOverlay();
+
+    const seatObj = (state.snap.seats || []).find((s) => s.seat_id === seatId);
+    const shortId = seatId.split("-").pop();
+    const hasCameraRoi = Boolean(state.meta?.roi_config?.seats?.[seatId]);
+
+    requestAnimationFrame(() => {
+      const targetCell = document.querySelector(
+        `#floorplanGrid .seat-cell[data-seat-id="${CSS.escape(seatId)}"]`
+      );
+      if (targetCell) {
+        targetCell.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+        targetCell.focus({ preventScroll: true });
+      } else {
+        const panel = document.querySelector(".panel-floorplan");
+        if (panel) panel.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    });
+
+    const covHint = seatObj && !hasCameraRoi ? "（该座属盲区/无监控，已在平面图高亮）" : "（平面图与实景画面已同步高亮）";
+    showToast(`📍 已定位 ${seatId}（${shortId} 号座）${covHint}`, 4200);
+
+    state.locateTimer = setTimeout(() => {
+      state.locateTimer = null;
+      if (state.locatedSeat === seatId) {
+        state.locatedSeat = null;
+        if (!state.modalOpen && state.highlightedSeat === seatId) {
+          state.highlightedSeat = null;
+        }
+        renderFloorplan();
+        drawCameraOverlay();
+      }
+    }, 6000);
   }
 
   function submitTicketReview(tid, ep, dec, note, siblingBtns = [], attachments = [], internalToken = "") {

@@ -620,7 +620,7 @@ html, body {
 /* ==================== 108-Seat Interactive Floorplan ==================== */
 .floorplan-wrap {
   overflow-x: auto;
-  padding: 4px 0;
+  padding: 10px 4px 8px;
 }
 
 .floorplan-grid {
@@ -826,6 +826,75 @@ html, body {
 .seat-cell.highlight-pulse {
   outline: 2.5px solid var(--sjtu);
   outline-offset: 1px;
+}
+
+.seat-cell.locate-target {
+  z-index: 6;
+  outline: 2.5px solid #2563eb;
+  outline-offset: 1px;
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.28), 0 6px 16px rgba(37, 99, 235, 0.35);
+  animation: seatLocatePulse 1.05s ease-in-out infinite;
+  scroll-margin-top: calc(var(--topbar-h, 132px) + 42px);
+  scroll-margin-bottom: 42px;
+}
+
+.seat-locate-pin {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 6px);
+  transform: translateX(-50%);
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #ffffff;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.45);
+  animation: seatPinBounce 0.9s ease-in-out infinite;
+  z-index: 8;
+}
+
+.seat-locate-pin::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 100%;
+  transform: translateX(-50%);
+  border-width: 4px 4px 0 4px;
+  border-style: solid;
+  border-color: #2563eb transparent transparent transparent;
+}
+
+.seat-locate-pin.pin-below {
+  bottom: auto;
+  top: calc(100% + 6px);
+}
+
+.seat-locate-pin.pin-below::after {
+  top: auto;
+  bottom: 100%;
+  border-width: 0 4px 4px 4px;
+  border-color: transparent transparent #2563eb transparent;
+}
+
+@keyframes seatLocatePulse {
+  0%, 100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.34), 0 6px 14px rgba(37, 99, 235, 0.28);
+  }
+  50% {
+    transform: scale(1.08);
+    box-shadow: 0 0 0 7px rgba(37, 99, 235, 0.16), 0 8px 20px rgba(37, 99, 235, 0.42);
+  }
+}
+
+@keyframes seatPinBounce {
+  0%, 100% { transform: translate(-50%, 0); }
+  50% { transform: translate(-50%, -3px); }
 }
 
 /* ==================== Librarian Workbench ==================== */
@@ -1191,6 +1260,8 @@ html, body {
 .act-btn.ignore:hover { background: #f1f5f9; }
 .act-btn.fp { border-color: var(--amber); color: var(--amber); }
 .act-btn.fp:hover { background: var(--amber-soft); }
+.act-btn.locate { border-color: #2563eb; color: #1d4ed8; background: #eff6ff; }
+.act-btn.locate:hover { background: #2563eb; color: #ffffff; }
 
 /* ==================== Reader View & SSE Chat ==================== */
 .reader-grid {
@@ -2927,6 +2998,35 @@ html[data-theme="dark"] .seat-cell.has-anomaly {
   background: rgba(239, 68, 68, 0.28);
   color: #fca5a5;
   border-color: #ef4444;
+}
+
+html[data-theme="dark"] .seat-cell.locate-target {
+  outline-color: #60a5fa;
+  box-shadow: 0 0 0 4px rgba(96, 165, 250, 0.34), 0 6px 18px rgba(59, 130, 246, 0.45);
+}
+
+html[data-theme="dark"] .seat-locate-pin {
+  background: #3b82f6;
+  color: #ffffff;
+}
+
+html[data-theme="dark"] .seat-locate-pin::after {
+  border-color: #3b82f6 transparent transparent transparent;
+}
+
+html[data-theme="dark"] .seat-locate-pin.pin-below::after {
+  border-color: transparent transparent #3b82f6 transparent;
+}
+
+html[data-theme="dark"] .act-btn.locate {
+  border-color: rgba(96, 165, 250, 0.55);
+  color: #93c5fd;
+  background: rgba(37, 99, 235, 0.2);
+}
+
+html[data-theme="dark"] .act-btn.locate:hover {
+  background: #3b82f6;
+  color: #ffffff;
 }
 
 html[data-theme="dark"] .sw-free {
