@@ -776,7 +776,10 @@ def review_ticket(ticket_id: str, req: TicketReviewRequest, request: Request) ->
             msg = str(exc)
             status_code = 409 if ("already closed" in msg or "episode mismatch" in msg) else 400
             raise HTTPException(status_code=status_code, detail=msg) from exc
-        resp: dict[str, Any] = {"ticket": tk.to_dict(), "snapshot": _engine.get_snapshot()}
+        resp: dict[str, Any] = {
+            "ticket": tk.to_dict(),
+            "snapshot": _attach_playback_locked(_engine.get_snapshot()),
+        }
         if req.decision == "FALSE_POSITIVE":
             resp["trust_level"] = trust_level
         return resp
@@ -801,7 +804,7 @@ def revoke_ticket_review(
         return {
             "ticket": tk.to_dict(),
             "deleted_false_positive_reports": deleted_reports,
-            "snapshot": _engine.get_snapshot(),
+            "snapshot": _attach_playback_locked(_engine.get_snapshot()),
         }
 
 

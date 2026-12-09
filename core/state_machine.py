@@ -53,6 +53,10 @@ class AnomalyStateMachine:
         self._booking_reminder_counts: dict[str, int] = {}
         self._anomaly5_cooldown_until: dict[str, datetime] = {}
         self._pending_anomaly5: dict[str, _PendingAnomaly5] = {}
+        # Suppression maps installed by human reviews (cleared on booking/state change or revocation)
+        self._suppressed_ep34_sessions: dict[str, tuple[Optional[str], Optional[datetime], str]] = {}
+        self._suppressed_ep34_episodes: dict[str, tuple[Optional[str], Optional[datetime], str]] = {}
+        self._suppressed_unreserved_vision: dict[str, tuple[VisionState, datetime, str]] = {}
         self._ticket_seq = 0
         self._msg_seq = 0
 
@@ -68,6 +72,9 @@ class AnomalyStateMachine:
         self._booking_reminder_counts.clear()
         self._anomaly5_cooldown_until.clear()
         self._pending_anomaly5.clear()
+        self._suppressed_ep34_sessions.clear()
+        self._suppressed_ep34_episodes.clear()
+        self._suppressed_unreserved_vision.clear()
         self._ticket_seq = 0
         self._msg_seq = 0
 
@@ -371,6 +378,36 @@ class AnomalyStateMachine:
             return state
 
         active_ticket = self._get_active_ticket(seat_id)
+
+        # Maintain / expire review suppression states strictly against live booking & vision transitions
+        sup_sess = self._suppressed_ep34_sessions.get(seat_id)
+        if sup_sess is not None and (
+            booking.booking_status != BookingStatus.CHECKED_IN
+            or booking.reservation_token != sup_sess[0]
+            or booking.booking_status_since != sup_sess[1]
+        ):
+            self._suppressed_ep34_sessions.pop(seat_id, None)
+
+        sup_ep = self._suppressed_ep34_episodes.get(seat_id)
+        if sup_ep is not None and (
+            booking.booking_status != BookingStatus.CHECKED_IN
+            or booking.reservation_token != sup_ep[0]
+            or booking.booking_status_since != sup_ep[1]
+            or (
+                vision.vision_state == VisionState.OCCUPIED
+                and vision.confidence >= 0.35
+                and not vision.health_alert
+            )
+        ):
+            self._suppressed_ep34_episodes.pop(seat_id, None)
+
+        sup_uv = self._suppressed_unreserved_vision.get(seat_id)
+        if sup_uv is not None:
+            if booking.booking_status in (BookingStatus.CHECKED_IN, BookingStatus.TEMP_LEAVE):
+                self._suppressed_unreserved_vision.pop(seat_id, None)
+            elif vision.vision_state != VisionState.UNCERTAIN and not vision.health_alert:
+                if vision.vision_state != sup_uv[0] or vision.vision_state_since != sup_uv[1]:
+                    self._suppressed_unreserved_vision.pop(seat_id, None)
 
         # Pause new visual anomaly triggers on persistent UNCERTAIN (-1),
         # while still honoring booking-side auto-resolution of existing tickets.
@@ -733,6 +770,14 @@ class AnomalyStateMachine:
                     state.active_ticket_id = existing.ticket_id
                 return state
 
+            sup_uv_now = self._suppressed_unreserved_vision.get(seat_id)
+            if (
+                sup_uv_now is not None
+                and vision.vision_state == sup_uv_now[0]
+                and vision.vision_state_since == sup_uv_now[1]
+            ):
+                return state
+
             self._close_active_if_superseded(seat_id, episode_id, at, "升级为新预约霸座冲突工单")
             state.anomaly_code = AnomalyCode.UNRESERVED_PERSON
             dur_min = max(0.0, (at - eff_start).total_seconds() / 60.0)
@@ -774,6 +819,14 @@ class AnomalyStateMachine:
         # 5) Anomaly 1 (unreserved person) & Anomaly 2 (unreserved items)
         # ---------------------------------------------------------------------
         if booking.booking_status == BookingStatus.FREE:
+            sup_uv_now = self._suppressed_unreserved_vision.get(seat_id)
+            if (
+                sup_uv_now is not None
+                and vision.vision_state == sup_uv_now[0]
+                and vision.vision_state_since == sup_uv_now[1]
+            ):
+                return state
+
             if vision.vision_state == VisionState.OCCUPIED:
                 eff_start = self._unreserved_eff_start(seat_id, vision, at)
                 elapsed = max(0.0, (at - eff_start).total_seconds())
@@ -875,6 +928,9 @@ class AnomalyStateMachine:
                         state.active_ticket_id = existing.ticket_id
                     return state
 
+                if seat_id in self._suppressed_ep34_sessions or seat_id in self._suppressed_ep34_episodes:
+                    return state
+
                 if self._reached(elapsed, threshold):
                     self._close_active_if_superseded(seat_id, episode_id, at, "转为签后长时间未见在座工单")
                     state.anomaly_code = code
@@ -956,6 +1012,29 @@ class AnomalyStateMachine:
         if st and st.active_ticket_id == ticket_id:
             st.active_ticket_id = None
             st.anomaly_code = AnomalyCode.NORMAL
+        if tk.anomaly_code in (AnomalyCode.CHECKED_IN_EMPTY, AnomalyCode.CHECKED_IN_LONG_LEAVE):
+            sup_tok = st.reservation_token if st is not None else tk.reservation_token
+            sup_bk_since = st.booking_status_since if st is not None else None
+            if decision == "FALSE_POSITIVE":
+                self._suppressed_ep34_sessions[tk.seat_id] = (sup_tok, sup_bk_since, ticket_id)
+                self._suppressed_ep34_episodes.pop(tk.seat_id, None)
+            else:
+                self._suppressed_ep34_episodes[tk.seat_id] = (sup_tok, sup_bk_since, ticket_id)
+        elif tk.anomaly_code in (
+            AnomalyCode.UNRESERVED_ITEMS,
+            AnomalyCode.UNRESERVED_PERSON,
+            AnomalyCode.LEFT_WITHOUT_TEMP_LEAVE,
+        ):
+            if (
+                st is not None
+                and st.vision_state in (VisionState.OCCUPIED, VisionState.ITEMS_ONLY)
+                and st.vision_state_since is not None
+            ):
+                self._suppressed_unreserved_vision[tk.seat_id] = (
+                    st.vision_state,
+                    st.vision_state_since,
+                    ticket_id,
+                )
         if decision == "FALSE_POSITIVE":
             self._send_false_positive_apology(ticket=tk, sent_at=now)
         return tk
@@ -989,6 +1068,14 @@ class AnomalyStateMachine:
 
         was_false_positive = tk.status == TicketStatus.FALSE_POSITIVE
         seat_id = tk.seat_id
+        for sup_map in (
+            self._suppressed_ep34_sessions,
+            self._suppressed_ep34_episodes,
+            self._suppressed_unreserved_vision,
+        ):
+            sup_entry = sup_map.get(seat_id)
+            if sup_entry is not None and sup_entry[2] == ticket_id:
+                sup_map.pop(seat_id, None)
         st = self._states.get(seat_id)
         existing_active = self._get_active_ticket(seat_id)
 

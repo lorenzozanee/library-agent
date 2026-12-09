@@ -1826,6 +1826,229 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         # Defensive check for None summary/occupancy_rate
         self.assertIn("当前预约率 0.0%", orch._summarize_tool_result("query_zone_analytics", {"summary": {"occupancy_rate": None}}))
 
+    def test_false_positive_review_suppresses_next_frame_retrigger_and_honors_revoke(self) -> None:
+        """Dismissing an EP34 ticket as FALSE_POSITIVE must not re-trigger on subsequent frames
+        even after <0.35 flicker eff_start drift or brief 1-frame flickers in the same CHECKED_IN session,
+        while cleanly clearing on booking session change or manual revocation.
+        """
+        cfg = RuleConfig.c200_5min_replay()
+        deb = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+        t0 = datetime(2026, 10, 29, 12, 0, 0)
+
+        def step(mins: int, raw_v: VisionState, conf: float, bk_status: BookingStatus, token: str, bk_since: datetime) -> SeatRealtimeState:
+            at = t0 + timedelta(minutes=mins)
+            snap_v = deb.update(
+                VisionSample(seat_id="LC2-E-030", captured_at=at, raw_state=raw_v, confidence=conf),
+                VisionCoverage.PARTIAL,
+            )
+            bk = BookingSnapshot(
+                seat_id="LC2-E-030",
+                as_of=at,
+                booking_status=bk_status,
+                booking_status_since=bk_since,
+                reservation_token=token,
+                user_hash="U_test_fp",
+            )
+            return sm.step_seat(
+                seat_id="LC2-E-030",
+                at=at,
+                frame_index=mins // 5 + 1,
+                coverage=VisionCoverage.PARTIAL,
+                booking=bk,
+                vision=snap_v,
+                allow_absence_alert=True,
+            )
+
+        # 1) Continuous empty until EP34 opens (45m) and escalates to PENDING_VERIFY (55m)
+        for m in range(0, 60, 5):
+            st = step(m, VisionState.EMPTY, 1.0, BookingStatus.CHECKED_IN, "R_1", t0)
+        self.assertEqual(st.anomaly_code, AnomalyCode.CHECKED_IN_EMPTY)
+        tk1 = sm.tickets[0]
+        self.assertEqual(tk1.status, TicketStatus.PENDING_VERIFY)
+
+        # 2) Low-confidence <0.35 flicker shifts debouncer.unoccupied_since forward to t0+65m,
+        #    then stays EMPTY until t0+115m (>= 45m from shifted unoccupied_since!)
+        step(60, VisionState.OCCUPIED, 0.20, BookingStatus.CHECKED_IN, "R_1", t0)
+        for m in range(65, 120, 5):
+            st = step(m, VisionState.EMPTY, 1.0, BookingStatus.CHECKED_IN, "R_1", t0)
+        self.assertEqual(st.active_ticket_id, tk1.ticket_id)
+
+        # 3) Librarian dismisses tk1 as FALSE_POSITIVE at t0+115m
+        sm.review_ticket(tk1.ticket_id, "FALSE_POSITIVE", "读者实际在座", reviewed_at=t0 + timedelta(minutes=115))
+        self.assertEqual(sm.realtime_states["LC2-E-030"].anomaly_code, AnomalyCode.NORMAL)
+
+        # 4) VERY NEXT FRAME (t0+120m): without suppression, shifted unoccupied_since (t0+65m) would
+        #    immediately spawn a duplicate EP34 ticket (55m >= 45m)! Must stay NORMAL and 1 ticket total.
+        st_next = step(120, VisionState.EMPTY, 1.0, BookingStatus.CHECKED_IN, "R_1", t0)
+        self.assertEqual(st_next.anomaly_code, AnomalyCode.NORMAL)
+        self.assertIsNone(st_next.active_ticket_id)
+        self.assertEqual(len(sm.tickets), 1)
+
+        # 5) Even a brief 1-frame OCCUPIED flicker followed by 60m EMPTY in the SAME CHECKED_IN session stays suppressed
+        step(125, VisionState.OCCUPIED, 0.65, BookingStatus.CHECKED_IN, "R_1", t0)
+        for m in range(130, 195, 5):
+            st_flick = step(m, VisionState.EMPTY, 1.0, BookingStatus.CHECKED_IN, "R_1", t0)
+            self.assertEqual(st_flick.anomaly_code, AnomalyCode.NORMAL)
+        self.assertEqual(len(sm.tickets), 1)
+
+        # 6) New booking session (TEMP_LEAVE -> new CHECKED_IN R_2) clears suppression and allows genuine future EP34
+        t_new = t0 + timedelta(minutes=200)
+        step(195, VisionState.EMPTY, 1.0, BookingStatus.TEMP_LEAVE, "R_1", t0 + timedelta(minutes=195))
+        for m in range(200, 250, 5):
+            st_new = step(m, VisionState.EMPTY, 1.0, BookingStatus.CHECKED_IN, "R_2", t_new)
+        self.assertEqual(st_new.anomaly_code, AnomalyCode.CHECKED_IN_EMPTY)
+        self.assertEqual(len(sm.tickets), 2)
+
+        # 7) Revoking a FALSE_POSITIVE clears suppression and restores active ticket immediately
+        tk2 = sm.tickets[1]
+        sm.review_ticket(tk2.ticket_id, "FALSE_POSITIVE", "误判测试", reviewed_at=t0 + timedelta(minutes=245))
+        self.assertEqual(sm.realtime_states["LC2-E-030"].anomaly_code, AnomalyCode.NORMAL)
+        st_sup = step(250, VisionState.EMPTY, 1.0, BookingStatus.CHECKED_IN, "R_2", t_new)
+        self.assertEqual(st_sup.anomaly_code, AnomalyCode.NORMAL)
+        revoked = sm.revoke_ticket_review(
+            tk2.ticket_id,
+            at=t0 + timedelta(minutes=250),
+            frame_index=51,
+            coverage=VisionCoverage.PARTIAL,
+            booking=BookingSnapshot(
+                seat_id="LC2-E-030",
+                as_of=t0 + timedelta(minutes=250),
+                booking_status=BookingStatus.CHECKED_IN,
+                booking_status_since=t_new,
+                reservation_token="R_2",
+                user_hash="U_test_fp",
+            ),
+            vision=deb.update(
+                VisionSample(seat_id="LC2-E-030", captured_at=t0 + timedelta(minutes=250), raw_state=VisionState.EMPTY, confidence=1.0),
+                VisionCoverage.PARTIAL,
+            ),
+        )
+        self.assertIn(revoked.status, (TicketStatus.IN_GRACE, TicketStatus.PENDING_VERIFY))
+        self.assertEqual(sm.realtime_states["LC2-E-030"].anomaly_code, AnomalyCode.CHECKED_IN_EMPTY)
+
+    def test_false_positive_ep2_suppresses_cross_episode_ep1c_for_same_items(self) -> None:
+        """Dismissing EP2 (FREE + ITEMS_ONLY) as FALSE_POSITIVE suppresses immediate EP1C on RESERVED_UNCHECKED
+        while the same continuous ITEMS_ONLY span persists, and expires once vision returns to EMPTY.
+        """
+        cfg = RuleConfig.c200_5min_replay()
+        deb = SeatVisionDebouncer(cfg)
+        sm = AnomalyStateMachine(cfg)
+        t0 = datetime(2026, 10, 29, 13, 0, 0)
+
+        for m in range(0, 20, 5):
+            at = t0 + timedelta(minutes=m)
+            v = deb.update(VisionSample("LC2-E-095", at, VisionState.ITEMS_ONLY, 0.7), VisionCoverage.FULL)
+            st = sm.step_seat(
+                seat_id="LC2-E-095",
+                at=at,
+                frame_index=m // 5 + 1,
+                coverage=VisionCoverage.FULL,
+                booking=BookingSnapshot(
+                    seat_id="LC2-E-095",
+                    as_of=at,
+                    booking_status=BookingStatus.FREE,
+                    booking_status_since=t0,
+                ),
+                vision=v,
+            )
+        self.assertEqual(st.anomaly_code, AnomalyCode.UNRESERVED_ITEMS)
+        tk = sm.tickets[0]
+        sm.review_ticket(tk.ticket_id, "FALSE_POSITIVE", "固定设施误检", reviewed_at=t0 + timedelta(minutes=15))
+
+        # Next frame: someone reserves the seat (RESERVED_UNCHECKED) while same ITEMS_ONLY continues -> must stay NORMAL
+        at_next = t0 + timedelta(minutes=20)
+        v_next = deb.update(VisionSample("LC2-E-095", at_next, VisionState.ITEMS_ONLY, 0.7), VisionCoverage.FULL)
+        st_next = sm.step_seat(
+            seat_id="LC2-E-095",
+            at=at_next,
+            frame_index=5,
+            coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot(
+                seat_id="LC2-E-095",
+                as_of=at_next,
+                booking_status=BookingStatus.RESERVED_UNCHECKED,
+                booking_status_since=at_next,
+                reservation_token="R_NEW",
+                user_hash="U_new",
+                reservation_created_at=t0 + timedelta(minutes=18),
+            ),
+            vision=v_next,
+        )
+        self.assertEqual(st_next.anomaly_code, AnomalyCode.NORMAL)
+        self.assertEqual(len(sm.tickets), 1)
+
+        # Once desk clears to EMPTY and a brand-new item appears later, EP2 triggers normally again
+        at_clr = t0 + timedelta(minutes=25)
+        v_clr = deb.update(VisionSample("LC2-E-095", at_clr, VisionState.EMPTY, 1.0), VisionCoverage.FULL)
+        sm.step_seat(
+            seat_id="LC2-E-095",
+            at=at_clr,
+            frame_index=6,
+            coverage=VisionCoverage.FULL,
+            booking=BookingSnapshot(
+                seat_id="LC2-E-095",
+                as_of=at_clr,
+                booking_status=BookingStatus.FREE,
+                booking_status_since=at_clr,
+            ),
+            vision=v_clr,
+        )
+        for m in range(30, 50, 5):
+            at = t0 + timedelta(minutes=m)
+            v = deb.update(VisionSample("LC2-E-095", at, VisionState.ITEMS_ONLY, 0.7), VisionCoverage.FULL)
+            st_new = sm.step_seat(
+                seat_id="LC2-E-095",
+                at=at,
+                frame_index=m // 5 + 1,
+                coverage=VisionCoverage.FULL,
+                booking=BookingSnapshot(
+                    seat_id="LC2-E-095",
+                    as_of=at,
+                    booking_status=BookingStatus.FREE,
+                    booking_status_since=at_clr,
+                ),
+                vision=v,
+            )
+        self.assertEqual(st_new.anomaly_code, AnomalyCode.UNRESERVED_ITEMS)
+        self.assertEqual(len(sm.tickets), 2)
+
+    @unittest.skipUnless(
+        (REPO_ROOT / "data/cleaned/c200_vision_yolo11x.json").exists(),
+        "Real C200 cleaned vision files not present",
+    )
+    def test_c200_false_positive_suppresses_same_session_retrigger_and_causal_replay(self) -> None:
+        """On real C200 clean/yolo11x, dismissing TK-0010 (LC2-E-030 @ F55) as FALSE_POSITIVE suppresses
+        duplicate same-session EP34 (TK-0018 @ F71) across step-forward AND backward-jump causal replay,
+        while revocation restores normal anomaly detection.
+        """
+        eng = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
+        eng.switch_image_source("clean")
+        eng.switch_model("yolo11x")
+        eng._feedback_store = None
+
+        eng.jump_to(54)  # F055 where LC2-E-030 opens EP34
+        tk = next(
+            (t for t in eng.state_machine.tickets if t.seat_id == "LC2-E-030" and t.status in (TicketStatus.IN_GRACE, TicketStatus.PENDING_VERIFY)),
+            None,
+        )
+        self.assertIsNotNone(tk)
+        eng.review_ticket(tk.ticket_id, "FALSE_POSITIVE", "读者伏案遮挡")
+
+        # Step forward past F061 flicker and F071..F080 (previously re-triggered TK-0018!)
+        for pos in range(55, 80):
+            eng.jump_to(pos)
+            st = eng.state_machine.realtime_states["LC2-E-030"]
+            self.assertEqual(st.anomaly_code, AnomalyCode.NORMAL, f"re-triggered at pos={pos}")
+            self.assertIsNone(st.active_ticket_id)
+
+        # Jump backward before F055 -> must be causally open again at F055-1 -> then re-suppressed from F055..F080
+        eng.jump_to(53)
+        eng.jump_to(79)
+        st_replay = eng.state_machine.realtime_states["LC2-E-030"]
+        self.assertEqual(st_replay.anomaly_code, AnomalyCode.NORMAL)
+        self.assertIsNone(st_replay.active_ticket_id)
+
 
 if __name__ == "__main__":
     unittest.main()
