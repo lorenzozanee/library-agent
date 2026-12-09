@@ -35,6 +35,7 @@ SYNC_DIRS: tuple[str, ...] = (
     "web",
     "tests",
     "scripts",
+    "deploy",
 )
 SYNC_FILES: tuple[str, ...] = ("AGENTS.md",)
 DATA_CLEANED_DIRS: tuple[str, ...] = ("data/cleaned", "data/cleaned_ai_restore")
@@ -202,6 +203,7 @@ def run_rsync_and_restart(
     remote_dir: str,
     service: str,
     include_data_cleaned: bool,
+    apply_infra: bool = False,
 ) -> None:
     excludes = ["--exclude=__pycache__/", "--exclude=*.pyc", "--exclude=.DS_Store"]
     dirs_to_sync = list(SYNC_DIRS)
@@ -230,6 +232,26 @@ def run_rsync_and_restart(
         print(f"→ 同步文件 {rel_file} ...")
         subprocess.run(cmd, check=True)
 
+    if apply_infra:
+        infra_cmd = (
+            f"install -m 644 {remote_dir}/deploy/nginx/00-library-agent-security.conf "
+            "/etc/nginx/conf.d/00-library-agent-security.conf && "
+            f"install -m 644 {remote_dir}/deploy/nginx/library-agent.conf "
+            "/etc/nginx/sites-available/default && "
+            "nginx -t && systemctl reload nginx && "
+            "if [ -d /etc/fail2ban/jail.d ]; then "
+            f"install -m 644 {remote_dir}/deploy/fail2ban/filter.d/nginx-bad-probe.conf "
+            "/etc/fail2ban/filter.d/nginx-bad-probe.conf && "
+            f"install -m 644 {remote_dir}/deploy/fail2ban/jail.d/library-agent.conf "
+            "/etc/fail2ban/jail.d/library-agent.conf && "
+            "systemctl restart fail2ban; fi && "
+            f"install -m 644 {remote_dir}/deploy/ssh/99-hardening.conf "
+            "/etc/ssh/sshd_config.d/99-hardening.conf && "
+            "sshd -t && (systemctl reload ssh || systemctl reload sshd || true)"
+        )
+        print("→ 同步并校验服务器安全基础设施配置 (Nginx / Fail2ban / SSH)...")
+        subprocess.run(["ssh", host, infra_cmd], check=True)
+
     verify_cmd = (
         f"systemctl restart {service} && sleep 2 && "
         f"systemctl is-active {service} && "
@@ -241,8 +263,20 @@ def run_rsync_and_restart(
         "-H 'Content-Type: application/json' -d '{\"guidance\":\"probe\"}' "
         "http://127.0.0.1:8000/api/evolution/feedback/__auth_probe__/guidance) && "
         "SETTING_ADMIN_CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/api/settings/admin) && "
-        "echo \"our_code=${OUR_CODE} setting_code=${SETTING_CODE} readonly_summary_code=${READ_CODE} unauth_write_code=${WRITE_CODE} unauth_setting_admin_code=${SETTING_ADMIN_CODE}\" && "
-        "test \"${OUR_CODE}\" = '200' && test \"${SETTING_CODE}\" = '200' && test \"${READ_CODE}\" = '200' && test \"${WRITE_CODE}\" = '401' && test \"${SETTING_ADMIN_CODE}\" = '401'"
+        "OPENAPI_CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/openapi.json) && "
+        "ROBOTS_CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/robots.txt) && "
+        "CSRF_CODE=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "
+        "-H 'Origin: https://evil.example' http://127.0.0.1:8000/api/replay/pause) && "
+        "HDRS=$(curl -sS -D - -o /dev/null http://127.0.0.1:8000/staff) && "
+        "echo \"$HDRS\" | grep -qi '^x-frame-options: *DENY' && "
+        "echo \"$HDRS\" | grep -qi '^content-security-policy:.*script-src' && "
+        "echo \"our_code=${OUR_CODE} setting_code=${SETTING_CODE} readonly_summary_code=${READ_CODE} "
+        "unauth_write_code=${WRITE_CODE} unauth_setting_admin_code=${SETTING_ADMIN_CODE} "
+        "openapi_code=${OPENAPI_CODE} robots_code=${ROBOTS_CODE} csrf_code=${CSRF_CODE}\" && "
+        "test \"${OUR_CODE}\" = '200' && test \"${SETTING_CODE}\" = '200' && "
+        "test \"${READ_CODE}\" = '200' && test \"${WRITE_CODE}\" = '401' && "
+        "test \"${SETTING_ADMIN_CODE}\" = '401' && test \"${OPENAPI_CODE}\" = '404' && "
+        "test \"${ROBOTS_CODE}\" = '200' && test \"${CSRF_CODE}\" = '403'"
     )
     print(f"→ 重启 {service} 并校验健康与鉴权...")
     subprocess.run(["ssh", host, verify_cmd], check=True)
@@ -263,6 +297,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--skip-dirty-check",
         action="store_true",
         help="跳过本地未提交改动检查（默认开启以防误发在途代码）",
+    )
+    parser.add_argument(
+        "--apply-infra",
+        action="store_true",
+        help="同步并应用 deploy/ 中的 Nginx、Fail2ban 与 SSH 加固配置",
     )
     parser.add_argument(
         "--allow-pending-reason",
@@ -311,6 +350,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         remote_dir=args.remote_dir,
         service=args.service,
         include_data_cleaned=args.include_data_cleaned,
+        apply_infra=args.apply_infra,
     )
     print("✅ 部署完成，服务健康检查与内部鉴权门禁均已通过。")
     return 0
