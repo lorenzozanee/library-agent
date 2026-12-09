@@ -235,9 +235,12 @@ def run_rsync_and_restart(
         f"systemctl is-active {service} && "
         "curl -fsS http://127.0.0.1:8000/api/health && echo '' && "
         "OUR_CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/our) && "
-        "UNAUTH_CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/api/evolution/summary) && "
-        "echo \"our_code=${OUR_CODE} unauth_summary_code=${UNAUTH_CODE}\" && "
-        "test \"${OUR_CODE}\" = '200' && test \"${UNAUTH_CODE}\" = '401'"
+        "READ_CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/api/evolution/summary) && "
+        "WRITE_CODE=$(curl -sS -o /dev/null -w '%{http_code}' -X PUT "
+        "-H 'Content-Type: application/json' -d '{\"guidance\":\"probe\"}' "
+        "http://127.0.0.1:8000/api/evolution/feedback/__auth_probe__/guidance) && "
+        "echo \"our_code=${OUR_CODE} readonly_summary_code=${READ_CODE} unauth_write_code=${WRITE_CODE}\" && "
+        "test \"${OUR_CODE}\" = '200' && test \"${READ_CODE}\" = '200' && test \"${WRITE_CODE}\" = '401'"
     )
     print(f"→ 重启 {service} 并校验健康与鉴权...")
     subprocess.run(["ssh", host, verify_cmd], check=True)

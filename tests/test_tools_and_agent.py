@@ -292,10 +292,10 @@ class TestToolsAndAgent(unittest.TestCase):
         client = TestClient(api_app.app)
         orig_store = api_app._engine._feedback_store
         orig_pos = api_app._engine.current_pos
-        test_tok = "zagent_test_internal_token_fp_route"
-        auth_headers = {"X-Internal-Token": test_tok}
+        test_tok = "zagent_test_owner_token_fp_route"
+        auth_headers = {"X-Owner-Token": test_tok}
         with tempfile.TemporaryDirectory() as td, patch.dict(
-            os.environ, {"EVOLUTION_INTERNAL_TOKEN": test_tok}
+            os.environ, {"EVOLUTION_OWNER_TOKEN": test_tok}
         ):
             api_app._engine._feedback_store = FalsePositiveFeedbackStore(Path(td))
             try:
@@ -437,11 +437,11 @@ class TestToolsAndAgent(unittest.TestCase):
         orig_fp = api_app._engine._feedback_store
         orig_fb = api_app._user_feedback_store
         orig_pos = api_app._engine.current_pos
-        test_tok = "zagent_test_internal_token_fb_att"
-        auth_headers = {"X-Internal-Token": test_tok}
+        test_tok = "zagent_test_owner_token_fb_att"
+        auth_headers = {"X-Owner-Token": test_tok}
 
         with tempfile.TemporaryDirectory() as td, patch.dict(
-            os.environ, {"EVOLUTION_INTERNAL_TOKEN": test_tok}
+            os.environ, {"EVOLUTION_OWNER_TOKEN": test_tok}
         ):
             fp_dir = Path(td) / "fp"
             fb_dir = Path(td) / "fb"
@@ -788,11 +788,14 @@ class TestToolsAndAgent(unittest.TestCase):
                     self.assertNotIn(secret_tok, json.dumps(fp_int_rec, ensure_ascii=False))
                     fp_id = fp_int_rec["report_id"]
 
-                # Unset or empty env var safely downgrades any provided token to EXTERNAL
+                # Unset or empty env vars safely downgrade any provided token to EXTERNAL
                 with patch.dict(os.environ, {}, clear=False):
                     os.environ.pop("EVOLUTION_INTERNAL_TOKEN", None)
+                    os.environ.pop("EVOLUTION_OWNER_TOKEN", None)
                     self.assertEqual(api_app._resolve_trust_level(secret_tok), "EXTERNAL")
-                with patch.dict(os.environ, {"EVOLUTION_INTERNAL_TOKEN": ""}):
+                with patch.dict(
+                    os.environ, {"EVOLUTION_INTERNAL_TOKEN": "", "EVOLUTION_OWNER_TOKEN": ""}
+                ):
                     self.assertEqual(api_app._resolve_trust_level(secret_tok), "EXTERNAL")
 
                 # Revoking ticket removes supplementary screenshot too
@@ -830,8 +833,9 @@ class TestToolsAndAgent(unittest.TestCase):
         orig_fp = api_app._engine._feedback_store
         orig_fb = api_app._user_feedback_store
         orig_pos = api_app._engine.current_pos
-        tok_v1 = "zagent_our_secret_v1_2026"
-        tok_v2 = "zagent_our_secret_v2_rotated"
+        team_tok = "zagent_team_submission_only_2026"
+        owner_v1 = "zagent_our_owner_secret_v1_2026"
+        owner_v2 = "zagent_our_owner_secret_v2_rotated"
 
         with tempfile.TemporaryDirectory() as td:
             api_app._engine._feedback_store = FalsePositiveFeedbackStore(Path(td) / "fp")
@@ -841,34 +845,66 @@ class TestToolsAndAgent(unittest.TestCase):
             try:
                 client = TestClient(api_app.app)
 
-                # 1) Fail-closed when EVOLUTION_INTERNAL_TOKEN is not configured
-                with patch.dict(os.environ, {"EVOLUTION_INTERNAL_TOKEN": ""}):
+                # 1) Read-only access works even when EVOLUTION_OWNER_TOKEN is unconfigured;
+                #    login and ALL write operations fail-closed with 503.
+                with patch.dict(
+                    os.environ, {"EVOLUTION_INTERNAL_TOKEN": team_tok, "EVOLUTION_OWNER_TOKEN": ""}
+                ):
                     st = client.get("/api/our/auth/status")
                     self.assertEqual(st.status_code, 200)
                     self.assertEqual(st.json(), {"authenticated": False, "configured": False})
-                    r_503 = client.post("/api/our/auth/login", json={"token": tok_v1})
+                    r_503 = client.post("/api/our/auth/login", json={"token": owner_v1})
                     self.assertEqual(r_503.status_code, 503)
-                    self.assertNotIn("EVOLUTION_INTERNAL_TOKEN", r_503.text)
-                    self.assertEqual(client.get("/api/evolution/summary").status_code, 503)
-                    self.assertEqual(client.get("/api/evolution/feedback?status=ALL").status_code, 503)
+                    self.assertNotIn("EVOLUTION_OWNER_TOKEN", r_503.text)
+                    self.assertEqual(client.get("/api/evolution/summary").status_code, 200)
+                    self.assertEqual(client.get("/api/evolution/feedback?status=ALL").status_code, 200)
+                    self.assertEqual(
+                        client.put(
+                            "/api/evolution/feedback/FB-ANY/guidance", json={"guidance": "blocked"}
+                        ).status_code,
+                        503,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/api/evolution/false-positives/FP-ANY/resolve",
+                            json={"status": "REJECTED"},
+                        ).status_code,
+                        503,
+                    )
 
-                # Seed one feedback item (with attachment) and one FP report (with attachment)
+                # Seed one feedback item (with contact & attachment) and one FP report (with attachment)
                 import base64 as _b64
 
                 png_b64 = "data:image/png;base64," + _b64.b64encode(b"\x89PNG\r\n\x1a\nOUR_TEST").decode("ascii")
-                with patch.dict(os.environ, {"EVOLUTION_INTERNAL_TOKEN": tok_v1}):
+                with patch.dict(
+                    os.environ,
+                    {"EVOLUTION_INTERNAL_TOKEN": team_tok, "EVOLUTION_OWNER_TOKEN": owner_v1},
+                ):
                     r_fb = client.post(
                         "/api/evolution/feedback",
                         json={
                             "category": "BUG",
                             "title": "测试 Bug",
                             "description": "按钮偶发错位",
+                            "contact": "tester@sjtu.edu.cn",
                             "attachments": [{"filename": "b.png", "data_url": png_b64}],
                         },
                     )
                     self.assertEqual(r_fb.status_code, 200)
                     fb_id = r_fb.json()["feedback"]["feedback_id"]
                     self.assertEqual(r_fb.json()["feedback"]["trust_level"], "EXTERNAL")
+
+                    # Team token still works for trusted feedback submission
+                    r_team_fb = client.post(
+                        "/api/evolution/feedback",
+                        json={
+                            "category": "UX",
+                            "description": "团队口令提交可信反馈",
+                            "internal_token": team_tok,
+                        },
+                    )
+                    self.assertEqual(r_team_fb.status_code, 200)
+                    self.assertEqual(r_team_fb.json()["feedback"]["trust_level"], "INTERNAL")
 
                     snap = client.post("/api/replay/jump", json={"pos": 79}).json()
                     open_tk = next(t for t in snap["tickets"] if t["status"] == "PENDING_VERIFY")
@@ -884,33 +920,98 @@ class TestToolsAndAgent(unittest.TestCase):
                     self.assertEqual(r_fp.status_code, 200)
                     fp_id = api_app._engine.feedback_store.list_reports(status="ALL")[0]["report_id"]
 
-                    # 2) Unauthenticated calls to ALL internal endpoints (including images & FP writes) fail 401
+                    # 2) Unauthenticated /our read endpoints succeed (200), redacting contact;
+                    #    ALL write endpoints fail 401; team token is ALSO rejected (401) for /our operations!
                     self.assertEqual(
                         client.get("/api/our/auth/status").json(),
                         {"authenticated": False, "configured": True},
                     )
+                    self.assertEqual(client.get("/api/evolution/summary").status_code, 200)
+                    self.assertEqual(client.get("/api/evolution/false-positives?status=ALL").status_code, 200)
+                    self.assertEqual(
+                        client.get(f"/api/evolution/false-positives/{fp_id}/evidence.jpg").status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        client.get(f"/api/evolution/false-positives/{fp_id}/attachments/1").status_code,
+                        200,
+                    )
+                    r_fb_ro = client.get("/api/evolution/feedback?status=ALL")
+                    self.assertEqual(r_fb_ro.status_code, 200)
+                    ro_item = next(it for it in r_fb_ro.json()["items"] if it["feedback_id"] == fb_id)
+                    self.assertEqual(ro_item["contact"], "")
+                    self.assertTrue(ro_item.get("contact_redacted"))
+                    self.assertEqual(
+                        client.get(f"/api/evolution/feedback/{fb_id}/attachments/1").status_code,
+                        200,
+                    )
+
                     for method, url, payload in [
-                        ("GET", "/api/evolution/summary", None),
-                        ("GET", "/api/evolution/false-positives?status=ALL", None),
-                        ("GET", f"/api/evolution/false-positives/{fp_id}/evidence.jpg", None),
-                        ("GET", f"/api/evolution/false-positives/{fp_id}/attachments/1", None),
                         ("PUT", f"/api/evolution/false-positives/{fp_id}/guidance", {"guidance": "未授权"}),
                         ("POST", f"/api/evolution/false-positives/{fp_id}/resolve", {"status": "REJECTED"}),
-                        ("GET", "/api/evolution/feedback?status=ALL", None),
-                        ("GET", f"/api/evolution/feedback/{fb_id}/attachments/1", None),
                         ("PUT", f"/api/evolution/feedback/{fb_id}/guidance", {"guidance": "未授权注入"}),
                         ("POST", f"/api/evolution/feedback/{fb_id}/resolve", {"status": "REJECTED"}),
                     ]:
                         resp = client.request(method, url, json=payload)
                         self.assertEqual(resp.status_code, 401, f"{method} {url} should be 401")
+                        # Team token must NOT authorize /our write endpoints via either header
+                        for hdr_name in ("X-Internal-Token", "X-Owner-Token"):
+                            resp_team = client.request(
+                                method, url, json=payload, headers={hdr_name: team_tok}
+                            )
+                            self.assertEqual(
+                                resp_team.status_code,
+                                401,
+                                f"{method} {url} must reject team token via {hdr_name} with 401",
+                            )
+                    api_app._our_login_rate_limiter.reset()
 
-                    # Wrong token login fails 401 and does not set session cookie
-                    r_bad = client.post("/api/our/auth/login", json={"token": "wrong-token"})
-                    self.assertEqual(r_bad.status_code, 401)
-                    self.assertNotIn(api_app.OUR_SESSION_COOKIE_NAME, r_bad.headers.get("set-cookie", ""))
+                    # Team token via headers keeps feedback contact redacted
+                    for hdr_name in ("X-Internal-Token", "X-Owner-Token"):
+                        r_team_fb_ro = client.get(
+                            "/api/evolution/feedback?status=ALL", headers={hdr_name: team_tok}
+                        )
+                        self.assertEqual(r_team_fb_ro.status_code, 200)
+                        t_item = next(
+                            it for it in r_team_fb_ro.json()["items"] if it["feedback_id"] == fb_id
+                        )
+                        self.assertEqual(t_item["contact"], "")
+                        self.assertTrue(t_item.get("contact_redacted"))
+                    api_app._our_login_rate_limiter.reset()
 
-                    # 3) Valid login sets HttpOnly, SameSite=lax, Max-Age persistent cookie without leaking raw token
-                    r_ok = client.post("/api/our/auth/login", json={"token": f"  {tok_v1}  "})
+                    # Legacy cookie signed with EVOLUTION_INTERNAL_TOKEN is rejected everywhere on /our
+                    legacy_cookie = api_app._issue_our_session_cookie(team_tok)
+                    client.cookies.set(api_app.OUR_SESSION_COOKIE_NAME, legacy_cookie)
+                    self.assertEqual(
+                        client.get("/api/our/auth/status").json(),
+                        {"authenticated": False, "configured": True},
+                    )
+                    self.assertEqual(
+                        client.put(
+                            f"/api/evolution/feedback/{fb_id}/guidance",
+                            json={"guidance": "legacy-cookie-blocked"},
+                        ).status_code,
+                        401,
+                    )
+                    r_legacy_fb = client.get("/api/evolution/feedback?status=ALL")
+                    legacy_item = next(
+                        it for it in r_legacy_fb.json()["items"] if it["feedback_id"] == fb_id
+                    )
+                    self.assertEqual(legacy_item["contact"], "")
+                    self.assertTrue(legacy_item.get("contact_redacted"))
+                    client.cookies.clear()
+
+                    # Team token login & wrong token login both fail 401 without setting cookie
+                    for bad_login in ("wrong-token", team_tok):
+                        r_bad = client.post("/api/our/auth/login", json={"token": bad_login})
+                        self.assertEqual(r_bad.status_code, 401)
+                        self.assertNotIn(
+                            api_app.OUR_SESSION_COOKIE_NAME, r_bad.headers.get("set-cookie", "")
+                        )
+
+                    # 3) Valid owner login sets HttpOnly, SameSite=lax, Max-Age persistent cookie without leaking raw token
+                    api_app._our_login_rate_limiter.reset()
+                    r_ok = client.post("/api/our/auth/login", json={"token": f"  {owner_v1}  "})
                     self.assertEqual(r_ok.status_code, 200)
                     self.assertTrue(r_ok.json()["authenticated"])
                     self.assertEqual(r_ok.headers.get("cache-control"), "no-store")
@@ -919,20 +1020,20 @@ class TestToolsAndAgent(unittest.TestCase):
                     self.assertIn("HttpOnly", set_cookie)
                     self.assertIn("SameSite=lax", set_cookie)
                     self.assertIn(f"Max-Age={api_app.OUR_SESSION_MAX_AGE_SEC}", set_cookie)
-                    self.assertNotIn(tok_v1, set_cookie)
+                    self.assertNotIn(owner_v1, set_cookie)
 
                     # Cookie expiry validation (expired server-side payload rejected even with valid HMAC)
                     self.assertTrue(
                         api_app._verify_our_session_cookie(
-                            api_app._issue_our_session_cookie(tok_v1, now_ts=1000.0),
-                            tok_v1,
+                            api_app._issue_our_session_cookie(owner_v1, now_ts=1000.0),
+                            owner_v1,
                             now_ts=2000.0,
                         )
                     )
                     self.assertFalse(
                         api_app._verify_our_session_cookie(
-                            api_app._issue_our_session_cookie(tok_v1, now_ts=1000.0),
-                            tok_v1,
+                            api_app._issue_our_session_cookie(owner_v1, now_ts=1000.0),
+                            owner_v1,
                             now_ts=1000.0 + api_app.OUR_SESSION_MAX_AGE_SEC + 1,
                         )
                     )
@@ -952,14 +1053,31 @@ class TestToolsAndAgent(unittest.TestCase):
                     self.assertFalse(api_app._is_https_request(_mock_https_req("http", "127.0.0.1", "https, http")))
                     self.assertTrue(api_app._is_https_request(_mock_https_req("http", "127.0.0.1", "http, https")))
 
-                    # Cookie alone authenticates status, reads, evidence image, and guidance writes
+                    # Owner cookie authenticates status, reveals full contact, and unlocks writes
                     self.assertEqual(
                         client.get("/api/our/auth/status").json(),
                         {"authenticated": True, "configured": True},
                     )
-                    # Explicit wrong X-Internal-Token header must NOT silently fall back to valid cookie
+                    r_fb_auth = client.get("/api/evolution/feedback?status=ALL")
+                    auth_item = next(it for it in r_fb_auth.json()["items"] if it["feedback_id"] == fb_id)
+                    self.assertEqual(auth_item["contact"], "tester@sjtu.edu.cn")
+                    self.assertFalse(auth_item.get("contact_redacted", False))
+
+                    # Explicit wrong X-Owner-Token / X-Internal-Token header must NOT silently fall back to valid cookie
                     self.assertEqual(
-                        client.get("/api/evolution/summary", headers={"X-Internal-Token": "wrong-hdr"}).status_code,
+                        client.put(
+                            f"/api/evolution/feedback/{fb_id}/guidance",
+                            json={"guidance": "bad-hdr"},
+                            headers={"X-Owner-Token": "wrong-hdr"},
+                        ).status_code,
+                        401,
+                    )
+                    self.assertEqual(
+                        client.put(
+                            f"/api/evolution/feedback/{fb_id}/guidance",
+                            json={"guidance": "team-hdr"},
+                            headers={"X-Internal-Token": team_tok},
+                        ).status_code,
                         401,
                     )
                     fp_list_resp = client.get("/api/evolution/false-positives?status=ALL")
@@ -969,13 +1087,24 @@ class TestToolsAndAgent(unittest.TestCase):
                     self.assertEqual(r_ev.status_code, 200)
                     self.assertIn("no-store", r_ev.headers.get("cache-control", ""))
 
-                    # Authenticated cookie automatically tags public feedback & ticket FP as INTERNAL when token omitted
+                    # Authenticated owner cookie OR explicit owner token tags public feedback & ticket FP as INTERNAL
                     r_auto_int = client.post(
                         "/api/evolution/feedback",
                         json={"category": "UX", "description": "已登录 /our 后自动带内部身份"},
                     )
                     self.assertEqual(r_auto_int.status_code, 200)
                     self.assertEqual(r_auto_int.json()["feedback"]["trust_level"], "INTERNAL")
+
+                    r_owner_body = client.post(
+                        "/api/evolution/feedback",
+                        json={
+                            "category": "UX",
+                            "description": "显式传 owner token 也标为内部",
+                            "internal_token": owner_v1,
+                        },
+                    )
+                    self.assertEqual(r_owner_body.status_code, 200)
+                    self.assertEqual(r_owner_body.json()["feedback"]["trust_level"], "INTERNAL")
 
                     self.assertEqual(
                         client.post(
@@ -1139,43 +1268,84 @@ class TestToolsAndAgent(unittest.TestCase):
                         404,
                     )
 
-                    # 5) Logout clears cookie and revokes access immediately
+                    # 5) Logout clears cookie and revokes write access immediately (while reads stay 200)
                     r_out = client.post("/api/our/auth/logout")
                     self.assertEqual(r_out.status_code, 200)
                     self.assertIn(f"{api_app.OUR_SESSION_COOKIE_NAME}=", r_out.headers.get("set-cookie", ""))
-                    self.assertEqual(client.get("/api/evolution/summary").status_code, 401)
-
-                    # 6) Token rotation immediately invalidates previously issued cookies
-                    self.assertEqual(
-                        client.post("/api/our/auth/login", json={"token": tok_v1}).status_code, 200
-                    )
                     self.assertEqual(client.get("/api/evolution/summary").status_code, 200)
-                with patch.dict(os.environ, {"EVOLUTION_INTERNAL_TOKEN": tok_v2}):
-                    self.assertEqual(client.get("/api/evolution/summary").status_code, 401)
+                    self.assertEqual(
+                        client.put(
+                            f"/api/evolution/feedback/{fb_id}/guidance", json={"guidance": "已登出"}
+                        ).status_code,
+                        401,
+                    )
 
-                    # 7) Successful logins do not consume failure quota; brute-forcing login OR X-Internal-Token hits 429
+                    # 6) Owner token rotation immediately invalidates previously issued cookies
+                    self.assertEqual(
+                        client.post("/api/our/auth/login", json={"token": owner_v1}).status_code, 200
+                    )
+                    self.assertTrue(client.get("/api/our/auth/status").json()["authenticated"])
+                with patch.dict(
+                    os.environ,
+                    {"EVOLUTION_INTERNAL_TOKEN": team_tok, "EVOLUTION_OWNER_TOKEN": owner_v2},
+                ):
+                    self.assertFalse(client.get("/api/our/auth/status").json()["authenticated"])
+                    self.assertEqual(
+                        client.put(
+                            f"/api/evolution/feedback/{fb_id}/guidance", json={"guidance": "旧cookie"}
+                        ).status_code,
+                        401,
+                    )
+
+                    # 7) Successful logins do not consume failure quota; brute-forcing login OR header hits 429
                     api_app._our_login_rate_limiter.reset()
                     for _ in range(api_app.OUR_LOGIN_MAX_FAILS_PER_WINDOW + 2):
                         self.assertEqual(
-                            client.post("/api/our/auth/login", json={"token": tok_v2}).status_code,
+                            client.post("/api/our/auth/login", json={"token": owner_v2}).status_code,
                             200,
                         )
                     client.post("/api/our/auth/logout")
 
-                    # Exhaust failure quota via X-Internal-Token brute-forcing on status/summary
+                    # Exhaust failure quota via X-Owner-Token brute-forcing on GET /api/evolution/feedback (P0 oracle guard)
                     for _ in range(api_app.OUR_LOGIN_MAX_FAILS_PER_WINDOW):
-                        self.assertEqual(
-                            client.get("/api/evolution/summary", headers={"X-Internal-Token": "guess"}).status_code,
-                            401,
+                        r_probe = client.get(
+                            "/api/evolution/feedback?status=ALL",
+                            headers={"X-Owner-Token": "guess"},
                         )
-                    r_hdr_rl = client.get("/api/our/auth/status", headers={"X-Internal-Token": "guess"})
+                        self.assertEqual(r_probe.status_code, 200)
+                        probe_item = next(
+                            it for it in r_probe.json()["items"] if it["feedback_id"] == fb_id
+                        )
+                        self.assertEqual(probe_item["contact"], "")
+                        self.assertTrue(probe_item.get("contact_redacted"))
+                    # Next header attempt on GET /api/evolution/feedback or status hits 429
+                    r_fb_rl = client.get(
+                        "/api/evolution/feedback?status=ALL",
+                        headers={"X-Owner-Token": "guess"},
+                    )
+                    self.assertEqual(r_fb_rl.status_code, 429)
+                    # Unauthenticated read-only browsing (no header) still works 200 even while IP is header-throttled
+                    self.assertEqual(client.get("/api/evolution/feedback?status=ALL").status_code, 200)
+                    r_hdr_rl = client.get("/api/our/auth/status", headers={"X-Owner-Token": "guess"})
                     self.assertEqual(r_hdr_rl.status_code, 429)
                     self.assertIn("口令验证失败次数过多", r_hdr_rl.json()["detail"])
                     self.assertNotIn("反馈", r_hdr_rl.json()["detail"])
-                    # Even valid token is blocked until window clears
-                    r_rl = client.post("/api/our/auth/login", json={"token": tok_v2})
+                    # Even valid owner token is blocked until window clears
+                    r_rl = client.post("/api/our/auth/login", json={"token": owner_v2})
                     self.assertEqual(r_rl.status_code, 429)
                     self.assertTrue(int(r_rl.headers.get("retry-after", "0")) >= 1)
+
+                # When EVOLUTION_OWNER_TOKEN is unset, seeded feedback contact stays redacted
+                with patch.dict(
+                    os.environ, {"EVOLUTION_INTERNAL_TOKEN": team_tok, "EVOLUTION_OWNER_TOKEN": ""}
+                ):
+                    r_unconf_fb = client.get("/api/evolution/feedback?status=ALL")
+                    self.assertEqual(r_unconf_fb.status_code, 200)
+                    u_item = next(
+                        it for it in r_unconf_fb.json()["items"] if it["feedback_id"] == fb_id
+                    )
+                    self.assertEqual(u_item["contact"], "")
+                    self.assertTrue(u_item.get("contact_redacted"))
             finally:
                 api_app._engine._feedback_store = orig_fp
                 api_app._user_feedback_store = orig_fb
@@ -1201,8 +1371,12 @@ class TestToolsAndAgent(unittest.TestCase):
         self.assertEqual(our_resp.status_code, 200)
         self.assertIn("data-theme-toggle", our_resp.text)
         self.assertIn("zagent_theme_v1", our_resp.text)
-        self.assertIn("/our.css?v=3", our_resp.text)
-        self.assertIn("/our.js?v=3", our_resp.text)
+        self.assertIn('id="ownerAuthBar"', our_resp.text)
+        self.assertIn('id="btnAuthStatusPill"', our_resp.text)
+        self.assertNotIn("仅限你", our_resp.text)
+        self.assertNotIn("个人专属", our_resp.text)
+        self.assertIn("/our.css?v=4", our_resp.text)
+        self.assertIn("/our.js?v=4", our_resp.text)
         js_resp = client.get("/app.js")
         self.assertEqual(js_resp.status_code, 200)
         self.assertIn("zagent_feedback_draft_v1", js_resp.text)

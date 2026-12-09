@@ -168,8 +168,11 @@ def _get_configured_internal_token() -> str:
     return os.environ.get("EVOLUTION_INTERNAL_TOKEN", "").strip()
 
 
-def _is_valid_internal_token(provided_token: str) -> bool:
-    expected = _get_configured_internal_token()
+def _get_configured_owner_token() -> str:
+    return os.environ.get("EVOLUTION_OWNER_TOKEN", "").strip()
+
+
+def _constant_time_token_match(expected: str, provided_token: str) -> bool:
     if not provided_token or provided_token == _INVALID_TOKEN_SENTINEL:
         return False
     given = provided_token.strip()
@@ -178,6 +181,17 @@ def _is_valid_internal_token(provided_token: str) -> bool:
     exp_digest = hashlib.sha256(expected.encode("utf-8")).digest()
     giv_digest = hashlib.sha256(given.encode("utf-8")).digest()
     return hmac.compare_digest(exp_digest, giv_digest)
+
+
+def _is_valid_owner_token(provided_token: str) -> bool:
+    return _constant_time_token_match(_get_configured_owner_token(), provided_token)
+
+
+def _is_valid_internal_token(provided_token: str) -> bool:
+    """Match either team submission token (EVOLUTION_INTERNAL_TOKEN) or owner token."""
+    match_team = _constant_time_token_match(_get_configured_internal_token(), provided_token)
+    match_owner = _constant_time_token_match(_get_configured_owner_token(), provided_token)
+    return bool(match_team or match_owner)
 
 
 def _issue_our_session_cookie(expected_token: str, now_ts: float | None = None) -> str:
@@ -220,53 +234,56 @@ def _is_https_request(request: Request) -> bool:
     return False
 
 
-def _is_internal_request_authenticated(
+def _is_owner_request_authenticated(
     request: Request, *, enforce_header_rate_limit: bool = True
 ) -> bool:
-    """Verify internal team access via X-Internal-Token header or HttpOnly signed session cookie.
+    """Verify /our write privilege via EVOLUTION_OWNER_TOKEN (header or HttpOnly session cookie).
 
-    When X-Internal-Token is explicitly supplied, it is validated strictly (no cookie fallback)
-    and invalid attempts are rate-limited to prevent brute-forcing via header endpoints.
+    Team submission token (EVOLUTION_INTERNAL_TOKEN) is intentionally NOT accepted here.
+    When X-Owner-Token or X-Internal-Token is explicitly supplied, it is validated strictly
+    against EVOLUTION_OWNER_TOKEN (no cookie fallback) and invalid attempts are rate-limited.
     """
-    expected = _get_configured_internal_token()
+    expected = _get_configured_owner_token()
     if not expected:
         return False
-    header_tok = (request.headers.get("x-internal-token") or "").strip()
+    owner_hdr = (request.headers.get("x-owner-token") or "").strip()
+    internal_hdr = (request.headers.get("x-internal-token") or "").strip()
+    header_tok = owner_hdr if owner_hdr else internal_hdr
     if header_tok:
         if enforce_header_rate_limit:
             client_ip = _extract_client_ip(request)
             hit_ts = _our_login_rate_limiter.check_and_record(client_ip)
-            if _is_valid_internal_token(header_tok):
+            if _is_valid_owner_token(header_tok):
                 _our_login_rate_limiter.unrecord(client_ip, hit_ts)
                 return True
             return False
-        return _is_valid_internal_token(header_tok)
+        return _is_valid_owner_token(header_tok)
     cookie_val = (request.cookies.get(OUR_SESSION_COOKIE_NAME) or "").strip()
     if cookie_val:
         return _verify_our_session_cookie(cookie_val, expected)
     return False
 
 
-def _require_internal_auth(request: Request) -> None:
-    if not _get_configured_internal_token():
+def _require_owner_auth(request: Request) -> None:
+    if not _get_configured_owner_token():
         raise HTTPException(
             status_code=503,
-            detail="服务端尚未配置内部访问口令，内部自进化通道未启用",
+            detail="服务端尚未配置操作口令，当前仅支持只读浏览",
         )
-    if not _is_internal_request_authenticated(request, enforce_header_rate_limit=True):
+    if not _is_owner_request_authenticated(request, enforce_header_rate_limit=True):
         raise HTTPException(
             status_code=401,
-            detail="需要通过内部口令验证后方可访问自进化内部数据",
+            detail="需要验证内部操作口令后方可执行此操作",
         )
 
 
 def _resolve_trust_level(provided_token: str, request: Request | None = None) -> TrustLevel:
-    """Constant-time check against fixed EVOLUTION_INTERNAL_TOKEN in .env.
+    """Constant-time check against EVOLUTION_INTERNAL_TOKEN (or EVOLUTION_OWNER_TOKEN) in .env.
 
     Empty or mismatched tokens NEVER block submission — they downgrade to
     EXTERNAL so untrusted callers still complete submission and enter full
     multi-layer triage & anti-abuse gates. When no explicit token is supplied
-    in the body, an authenticated /our session cookie (or X-Internal-Token)
+    in the body, an authenticated /our owner session cookie (or owner header)
     is honored automatically; explicitly provided wrong/malformed tokens never
     fall back to the session cookie.
     """
@@ -275,7 +292,7 @@ def _resolve_trust_level(provided_token: str, request: Request | None = None) ->
     given = (provided_token or "").strip()
     if given:
         return "INTERNAL" if _is_valid_internal_token(given) else "EXTERNAL"
-    if request is not None and _is_internal_request_authenticated(
+    if request is not None and _is_owner_request_authenticated(
         request, enforce_header_rate_limit=False
     ):
         return "INTERNAL"
@@ -790,9 +807,9 @@ def revoke_ticket_review(
 
 @app.get("/api/our/auth/status")
 def our_auth_status(request: Request) -> JSONResponse:
-    configured = bool(_get_configured_internal_token())
+    configured = bool(_get_configured_owner_token())
     authenticated = (
-        _is_internal_request_authenticated(request, enforce_header_rate_limit=True)
+        _is_owner_request_authenticated(request, enforce_header_rate_limit=True)
         if configured
         else False
     )
@@ -804,16 +821,16 @@ def our_auth_status(request: Request) -> JSONResponse:
 
 @app.post("/api/our/auth/login")
 def our_auth_login(req: OurLoginRequest, request: Request) -> JSONResponse:
-    expected = _get_configured_internal_token()
+    expected = _get_configured_owner_token()
     if not expected:
         raise HTTPException(
             status_code=503,
-            detail="服务端尚未配置内部访问口令，无法登录内部工作台",
+            detail="服务端尚未配置操作口令，当前仅支持只读浏览",
         )
     client_ip = _extract_client_ip(request)
     hit_ts = _our_login_rate_limiter.check_and_record(client_ip)
-    if not _is_valid_internal_token(req.token):
-        raise HTTPException(status_code=401, detail="内部口令不正确，请核对后重试")
+    if not _is_valid_owner_token(req.token):
+        raise HTTPException(status_code=401, detail="操作口令不正确，请核对后重试")
     _our_login_rate_limiter.unrecord(client_ip, hit_ts)
     resp = JSONResponse({"authenticated": True}, headers={"Cache-Control": "no-store"})
     resp.set_cookie(
@@ -843,10 +860,8 @@ def our_auth_logout(request: Request) -> JSONResponse:
 
 @app.get("/api/evolution/false-positives")
 def list_false_positive_reports(
-    request: Request,
     status: Literal["PENDING", "RESOLVED", "NEEDS_HUMAN", "REJECTED", "ALL"] = Query(default="PENDING"),
 ) -> JSONResponse:
-    _require_internal_auth(request)
     with _lock:
         store = _engine.feedback_store
     if store is None:
@@ -862,8 +877,7 @@ def list_false_positive_reports(
 
 
 @app.get("/api/evolution/false-positives/{report_id}/evidence.jpg")
-def get_false_positive_evidence_image(report_id: str, request: Request) -> Response:
-    _require_internal_auth(request)
+def get_false_positive_evidence_image(report_id: str) -> Response:
     with _lock:
         store = _engine.feedback_store
     if store is None:
@@ -918,8 +932,7 @@ def get_false_positive_evidence_image(report_id: str, request: Request) -> Respo
 
 
 @app.get("/api/evolution/false-positives/{report_id}/attachments/{attachment_index}")
-def get_false_positive_attachment(report_id: str, attachment_index: int, request: Request) -> Response:
-    _require_internal_auth(request)
+def get_false_positive_attachment(report_id: str, attachment_index: int) -> Response:
     if attachment_index < 1 or attachment_index > MAX_IMAGE_ATTACHMENTS:
         raise HTTPException(status_code=404, detail="Attachment not found")
     with _lock:
@@ -945,7 +958,7 @@ def get_false_positive_attachment(report_id: str, attachment_index: int, request
 def resolve_false_positive_report(
     report_id: str, req: EvolutionResolveRequest, request: Request
 ) -> JSONResponse:
-    _require_internal_auth(request)
+    _require_owner_auth(request)
     with _lock:
         store = _engine.feedback_store
     if store is None:
@@ -971,7 +984,7 @@ def resolve_false_positive_report(
 def update_false_positive_guidance(
     report_id: str, req: EvolutionGuidanceRequest, request: Request
 ) -> JSONResponse:
-    _require_internal_auth(request)
+    _require_owner_auth(request)
     with _lock:
         store = _engine.feedback_store
     if store is None:
@@ -1041,8 +1054,19 @@ def list_user_feedback(
     status: Literal["PENDING", "RESOLVED", "NEEDS_HUMAN", "REJECTED", "ALL"] = Query(default="PENDING"),
     category: Literal["BUG", "FEATURE", "UX", "ALL"] = Query(default="ALL"),
 ) -> JSONResponse:
-    _require_internal_auth(request)
+    is_owner = _is_owner_request_authenticated(request, enforce_header_rate_limit=True)
     items = _user_feedback_store.list_feedback(status=status, category=category)
+    if not is_owner:
+        sanitized: list[dict[str, Any]] = []
+        for it in items:
+            if it.get("contact"):
+                copy_it = dict(it)
+                copy_it["contact"] = ""
+                copy_it["contact_redacted"] = True
+                sanitized.append(copy_it)
+            else:
+                sanitized.append(it)
+        items = sanitized
     return JSONResponse(
         {
             "status_filter": status,
@@ -1055,8 +1079,7 @@ def list_user_feedback(
 
 
 @app.get("/api/evolution/feedback/{feedback_id}/attachments/{attachment_index}")
-def get_user_feedback_attachment(feedback_id: str, attachment_index: int, request: Request) -> Response:
-    _require_internal_auth(request)
+def get_user_feedback_attachment(feedback_id: str, attachment_index: int) -> Response:
     if attachment_index < 1 or attachment_index > MAX_IMAGE_ATTACHMENTS:
         raise HTTPException(status_code=404, detail="Attachment not found")
     try:
@@ -1078,7 +1101,7 @@ def get_user_feedback_attachment(feedback_id: str, attachment_index: int, reques
 def resolve_user_feedback(
     feedback_id: str, req: EvolutionResolveRequest, request: Request
 ) -> JSONResponse:
-    _require_internal_auth(request)
+    _require_owner_auth(request)
     try:
         updated = _user_feedback_store.update_evolution_status(
             feedback_id,
@@ -1100,7 +1123,7 @@ def resolve_user_feedback(
 def update_user_feedback_guidance(
     feedback_id: str, req: EvolutionGuidanceRequest, request: Request
 ) -> JSONResponse:
-    _require_internal_auth(request)
+    _require_owner_auth(request)
     try:
         updated = _user_feedback_store.update_internal_guidance(feedback_id, req.guidance)
     except KeyError as exc:
@@ -1113,8 +1136,7 @@ def update_user_feedback_guidance(
 
 
 @app.get("/api/evolution/summary")
-def get_evolution_summary(request: Request) -> JSONResponse:
-    _require_internal_auth(request)
+def get_evolution_summary() -> JSONResponse:
     with _lock:
         fp_store = _engine.feedback_store
         fb_store = _user_feedback_store
