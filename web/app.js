@@ -19,6 +19,9 @@
     ticketFilter: "PENDING_VERIFY",
     chatHistory: { reader: [], librarian: [] },
     streaming: { reader: false, librarian: false },
+    chatAbort: { reader: null, librarian: null },
+    chatSeq: { reader: 0, librarian: 0 },
+    chatTurn: { reader: null, librarian: null },
     highlightedSeat: null,
     locatedSeat: null,
     locateTimer: null,
@@ -3266,9 +3269,53 @@
   }
 
   // ==================== SSE Agent Chat ====================
+  function chatFormEls(role) {
+    const form = $(role === "reader" ? "readerChatForm" : "librarianChatForm");
+    if (!form) return null;
+    return {
+      form,
+      input: form.querySelector('input[type="text"]'),
+      btn: form.querySelector('button[type="submit"]'),
+    };
+  }
+
+  // Embedded-LLM composer: while a reply streams the button is a pause control;
+  // typing a new message flips it back to send so it can interrupt and resend.
+  function updateChatComposer(role) {
+    const els = chatFormEls(role);
+    if (!els || !els.btn || !els.input) return;
+    const pauseMode = Boolean(state.streaming[role]) && !els.input.value.trim();
+    els.btn.textContent = pauseMode ? "⏸ 暂停" : "发送";
+    els.btn.setAttribute("aria-label", pauseMode ? "暂停当前回答" : "发送消息");
+  }
+
   async function sendAgentMessage(role, text) {
-    if (!text.trim() || state.streaming[role]) return;
+    if (!text.trim()) return;
+    // Interrupt-and-resend keeps one conversation context: the interrupted turn's
+    // question and partial answer stay in history before the next request is sent.
+    if (state.streaming[role]) {
+      const prev = state.chatTurn[role];
+      if (prev && prev.text.trim()) {
+        state.chatHistory[role].push({ role: "user", content: prev.text });
+        if (prev.fullAnswer) {
+          state.chatHistory[role].push({ role: "assistant", content: prev.fullAnswer });
+        }
+        if (prev.traceEl) {
+          if (!prev.answerStarted && prev.ansEl) prev.ansEl.textContent = "";
+          prev.traceEl.insertAdjacentHTML(
+            "beforeend",
+            `<div class="trace-step"><span class="trace-badge tb-fb">PAUSED</span><span>已被新消息打断，上下文已保留</span></div>`
+          );
+        }
+      }
+      state.chatAbort[role]?.abort();
+    }
+    const seq = ++state.chatSeq[role];
+    const controller = new AbortController();
+    state.chatAbort[role] = controller;
+    state.chatTurn[role] = { text, fullAnswer: "" };
     state.streaming[role] = true;
+    updateChatComposer(role);
 
     const feed = $(role === "reader" ? "readerChatFeed" : "librarianChatFeed");
     const userEl = document.createElement("div");
@@ -3288,11 +3335,20 @@
     agentEl.append(traceEl, cardsEl, reportEl, ansEl);
     feed.appendChild(agentEl);
     feed.scrollTop = feed.scrollHeight;
+    const turn = state.chatTurn[role];
+    if (turn) {
+      turn.traceEl = traceEl;
+      turn.ansEl = ansEl;
+      turn.answerStarted = false;
+    }
 
     let fullAnswer = "";
+    let answerStarted = false;
+    let turnFailed = false;
     try {
       const res = await fetch(`/api/agent/${role}/chat/stream`, {
         method: "POST",
+        signal: controller.signal,
         headers: {
           "Content-Type": "application/json",
           "X-Device-Id": DEVICE_ID,
@@ -3321,9 +3377,9 @@
       const reader = res.body.getReader();
       const decoder = new TextDecoder("utf-8");
       let buf = "";
-      let answerStarted = false;
 
       const handleChunk = (chunk) => {
+        if (state.chatSeq[role] !== seq) return;
         const line = chunk.trim();
         if (!line.startsWith("data:")) return;
         let evt;
@@ -3433,8 +3489,10 @@
           if (!answerStarted) {
             ansEl.innerHTML = "";
             answerStarted = true;
+            if (turn) turn.answerStarted = true;
           }
           fullAnswer += evt.data.text || "";
+          if (state.chatTurn[role]) state.chatTurn[role].fullAnswer = fullAnswer;
           ansEl.innerHTML = renderSafeMarkdown(fullAnswer);
         } else if (evt.type === "done") {
           traceEl.insertAdjacentHTML(
@@ -3454,13 +3512,32 @@
         for (const chunk of parts) handleChunk(chunk);
       }
       if (buf.trim()) handleChunk(buf);
-
-      state.chatHistory[role].push({ role: "user", content: text });
-      if (fullAnswer) state.chatHistory[role].push({ role: "assistant", content: fullAnswer });
     } catch (err) {
-      ansEl.textContent = `请求失败：${err.message}`;
+      if (err && (err.name === "AbortError" || controller.signal.aborted)) {
+        if (state.chatSeq[role] === seq) {
+          if (!answerStarted) ansEl.textContent = "";
+          traceEl.insertAdjacentHTML(
+            "beforeend",
+            `<div class="trace-step"><span class="trace-badge tb-fb">PAUSED</span><span>已暂停本轮生成，可继续输入新需求</span></div>`
+          );
+        }
+      } else {
+        turnFailed = true;
+        ansEl.textContent = `请求失败：${err.message}`;
+      }
     } finally {
-      state.streaming[role] = false;
+      // Only the latest turn owns streaming state and history; an interrupted turn
+      // was already committed by the newer sendAgentMessage call.
+      if (state.chatSeq[role] === seq) {
+        state.streaming[role] = false;
+        state.chatAbort[role] = null;
+        state.chatTurn[role] = null;
+        if (!turnFailed) {
+          state.chatHistory[role].push({ role: "user", content: text });
+          if (fullAnswer) state.chatHistory[role].push({ role: "assistant", content: fullAnswer });
+        }
+        updateChatComposer(role);
+      }
     }
   }
 
@@ -3853,19 +3930,42 @@
     }
 
     // Chat forms & quick prompts
+    const submitChat = (role, inputId) => {
+      const inp = $(inputId);
+      const val = inp.value;
+      // Empty submit (e.g. a second Enter after sending) is a no-op; pausing is
+      // bound to a deliberate button activation below, never to implicit submit.
+      if (!val.trim()) {
+        updateChatComposer(role);
+        return;
+      }
+      inp.value = "";
+      sendAgentMessage(role, val);
+      updateChatComposer(role);
+    };
     $("readerChatForm").addEventListener("submit", (e) => {
       e.preventDefault();
-      const inp = $("readerInput");
-      const val = inp.value;
-      inp.value = "";
-      sendAgentMessage("reader", val);
+      submitChat("reader", "readerInput");
     });
     $("librarianChatForm").addEventListener("submit", (e) => {
       e.preventDefault();
-      const inp = $("librarianInput");
-      const val = inp.value;
-      inp.value = "";
-      sendAgentMessage("librarian", val);
+      submitChat("librarian", "librarianInput");
+    });
+    ["reader", "librarian"].forEach((role) => {
+      const els = chatFormEls(role);
+      els?.input?.addEventListener("input", () => updateChatComposer(role));
+      els?.btn?.addEventListener("click", (e) => {
+        if (!state.streaming[role] || els.input.value.trim()) return;
+        // A pointer click, or Enter/Space while the button itself is focused, is a
+        // deliberate pause. Implicit form submission from the text input may also
+        // fire a detail=0 click on the default button: never let that abort a turn.
+        const deliberate = e.detail > 0 || document.activeElement === els.btn;
+        e.preventDefault();
+        if (!deliberate) return;
+        state.chatAbort[role]?.abort();
+        updateChatComposer(role);
+      });
+      updateChatComposer(role);
     });
     document.querySelectorAll(".quick-prompts").forEach((grp) => {
       const role = grp.dataset.role;
