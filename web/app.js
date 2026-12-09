@@ -1218,10 +1218,12 @@
 
     list.innerHTML = filtered
       .map((tk) => {
+        const isStudentReport = tk.source === "STUDENT_REPORT";
+        const hasValidSeat = tk.has_valid_seat !== false;
         const canReview = tk.status === "PENDING_VERIFY" || tk.status === "IN_GRACE";
         const canRevoke = ["CONFIRMED", "IGNORED", "FALSE_POSITIVE"].includes(tk.status);
         const safeRef =
-          typeof tk.evidence_img_ref === "string" && EVIDENCE_REF_RE.test(tk.evidence_img_ref)
+          !isStudentReport && typeof tk.evidence_img_ref === "string" && EVIDENCE_REF_RE.test(tk.evidence_img_ref)
             ? escapeHtml(tk.evidence_img_ref)
             : "";
         const safeSeat = escapeHtml(tk.seat_id);
@@ -1229,21 +1231,38 @@
         const safeEp = escapeHtml(tk.episode_id);
         const safeStatus = escapeHtml(tk.status);
         const safePrio = escapeHtml(tk.priority);
-        const evidenceHtml = safeRef
+        const srIconMap = {
+          FACILITY_FAULT: "⚡",
+          ENVIRONMENT_ISSUE: "🌡️",
+          ORDER_DISTURBANCE: "📢",
+          OTHER_VALID: "📝",
+        };
+        const evidenceHtml = isStudentReport
+          ? `<div class="evidence-thumb student-report-thumb" title="学生问答反馈（经中台大模型审核通过）">
+               <span class="sr-thumb-ico" aria-hidden="true">${srIconMap[tk.category] || "📝"}</span>
+               <span class="sr-thumb-lbl">${escapeHtml(tk.category_label || "学生反馈")}</span>
+             </div>`
+          : safeRef
           ? `<img class="evidence-thumb" src="${safeRef}" alt="${safeSeat} 局部原图" data-evidence-url="${safeRef}" />`
           : `<div class="evidence-thumb"></div>`;
-        const showLocateBtn = getSiteSetting("show_locate_seat_btn", true);
+        const showLocateBtn = getSiteSetting("show_locate_seat_btn", true) && hasValidSeat;
         const locateBtnHtml = showLocateBtn
           ? `<button class="act-btn locate" data-locate="${safeSeat}" title="跳转至实时态势平面图与实景画面高亮定位该座位">定位座位</button>`
           : "";
+        const inspectBtnHtml = hasValidSeat
+          ? `<button class="act-btn" data-inspect="${safeSeat}">看轨迹</button>`
+          : "";
+        const fpBtnHtml = isStudentReport
+          ? ""
+          : `<button class="act-btn fp" data-tid="${safeTid}" data-ep="${safeEp}" data-dec="FALSE_POSITIVE">误报驳回</button>`;
         const actionsHtml = canReview
           ? `
             <div class="ticket-actions">
               <button class="act-btn confirm" data-tid="${safeTid}" data-ep="${safeEp}" data-dec="CONFIRMED">确认异常并处置</button>
               <button class="act-btn ignore" data-tid="${safeTid}" data-ep="${safeEp}" data-dec="IGNORED">忽略</button>
-              <button class="act-btn fp" data-tid="${safeTid}" data-ep="${safeEp}" data-dec="FALSE_POSITIVE">误报驳回</button>
+              ${fpBtnHtml}
               ${locateBtnHtml}
-              <button class="act-btn" data-inspect="${safeSeat}">看轨迹</button>
+              ${inspectBtnHtml}
             </div>`
           : `
             <div class="ticket-closed-bar">
@@ -1257,7 +1276,7 @@
                     : ""
                 }
                 ${locateBtnHtml}
-                <button class="act-btn" data-inspect="${safeSeat}">看轨迹</button>
+                ${inspectBtnHtml}
               </div>
             </div>`;
 
@@ -1268,19 +1287,27 @@
             ? `始于 ${escapeHtml(startedStr)}（触发 ${escapeHtml(createdStr)}）`
             : `触发 ${escapeHtml(createdStr)}`;
         const userMeta = tk.user_hash ? ` | 预约者 ${escapeHtml(tk.user_hash)}` : "";
+        const auditHtml =
+          isStudentReport && tk.moderation_reason
+            ? `<div class="student-report-audit">🛡️ 中台审核：${escapeHtml(tk.moderation_reason)}</div>`
+            : "";
+        const metaLineHtml = isStudentReport
+          ? `${safeTid} | 提交于 ${escapeHtml(createdStr)} | 来源：学生问答窗口`
+          : `${safeTid} | ${timeRangeMeta} | 持续 ${escapeHtml(tk.duration_min)}min | 置信 ${(Number(tk.confidence || 0) * 100).toFixed(0)}%${userMeta}`;
 
         return `
-          <div class="ticket-card prio-${safePrio}">
+          <div class="ticket-card prio-${safePrio}${isStudentReport ? " is-student-report" : ""}">
             <div class="ticket-head">
-              <span class="ticket-seat mono">${safeSeat} · ${escapeHtml(tk.anomaly_title)}</span>
+              <span class="ticket-seat mono">${isStudentReport ? '<span class="student-report-tag">学生反馈</span>' : ""}${safeSeat} · ${escapeHtml(tk.anomaly_title)}</span>
               <span class="status-tag status-${safeStatus}">${escapeHtml(statusLabel[tk.status] || tk.status)}</span>
             </div>
             <div class="ticket-body">
               ${evidenceHtml}
               <div>
                 <div class="ticket-summary">${escapeHtml(tk.summary)}</div>
+                ${auditHtml}
                 <div class="ticket-meta mono">
-                  ${safeTid} | ${timeRangeMeta} | 持续 ${escapeHtml(tk.duration_min)}min | 置信 ${(Number(tk.confidence || 0) * 100).toFixed(0)}%${userMeta}
+                  ${metaLineHtml}
                 </div>
               </div>
             </div>
@@ -3084,6 +3111,44 @@
               if (rec) openBookingMapModal(rec);
             });
           });
+        } else if (evt.type === "report_ticket" && evt.data) {
+          const rep = evt.data;
+          const dispatched = Boolean(rep.dispatched && rep.ticket);
+          const tk = rep.ticket || {};
+          cardsEl.className = "report-audit-wrap";
+          if (dispatched) {
+            const dedupTag = rep.deduplicated ? " · 已合并同类待处理工单" : "";
+            cardsEl.innerHTML = `
+              <div class="report-audit-card is-approved">
+                <div class="report-audit-head">
+                  <strong>✅ 中台大模型审核通过 · 已派发馆员工单</strong>
+                  <span class="mono">${escapeHtml(tk.ticket_id)}</span>
+                </div>
+                <div class="report-audit-body">
+                  <div><b>位置与类型：</b>${escapeHtml(tk.seat_id)} · ${escapeHtml(tk.category_label || "异常反馈")}${escapeHtml(dedupTag)}</div>
+                  <div><b>工单摘要：</b>${escapeHtml(tk.summary || "")}</div>
+                  <div class="report-audit-reason">审核依据：${escapeHtml(rep.reason || "符合场馆异常处置条件")}</div>
+                </div>
+              </div>`;
+            // Sync local device snapshot immediately so /staff ticket workbench reflects it
+            apiJson("/api/replay/state")
+              .then((latest) => {
+                state.snap = latest;
+                renderAll();
+              })
+              .catch(() => {});
+          } else {
+            cardsEl.innerHTML = `
+              <div class="report-audit-card is-rejected">
+                <div class="report-audit-head">
+                  <strong>🛡️ 中台大模型审核未派发工单</strong>
+                  <span class="mono">已拦截</span>
+                </div>
+                <div class="report-audit-body">
+                  <div class="report-audit-reason">审核说明：${escapeHtml(rep.reason || "内容不属于需馆员介入的场馆/座位异常")}</div>
+                </div>
+              </div>`;
+          }
         } else if (evt.type === "delta") {
           if (!answerStarted) {
             ansEl.innerHTML = "";

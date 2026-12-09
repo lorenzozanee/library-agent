@@ -21,6 +21,8 @@ from core.models import (
     BookingStatus,
     DebouncedVisionSnapshot,
     SeatRealtimeState,
+    StudentReportCategory,
+    StudentReportTicket,
     TicketStatus,
     VerifyTicket,
     VisionCoverage,
@@ -33,6 +35,7 @@ from core.state_machine import AnomalyStateMachine
 T1_MIN_BOUNDS = (5, 120)
 T2_MIN_BOUNDS = (5, 120)
 ABSENCE_MIN_BOUNDS = (5, 240)
+MAX_STUDENT_REPORTS_PER_SESSION = 20
 
 IMAGE_SOURCE_LABELS: dict[str, str] = {
     "clean": "原始去水印",
@@ -137,6 +140,9 @@ class LibraryReplayEngine:
         self._saved_reviews: dict[
             tuple[str, str, tuple[int, int, int, int], str], tuple[str, str, int, datetime]
         ] = {}
+        # Student-reported facility/environment/order tickets (independent of video timeline resets)
+        self._student_reports: list[StudentReportTicket] = []
+        self._student_report_seq: int = 0
 
         # Bootstrap directly to initial_pos (default frame 0)
         self.jump_to(initial_pos)
@@ -349,6 +355,80 @@ class LibraryReplayEngine:
     @property
     def feedback_store(self) -> Optional[FalsePositiveFeedbackStore]:
         return self._feedback_store
+
+    @property
+    def student_reports(self) -> list[StudentReportTicket]:
+        return self._student_reports
+
+    def normalize_student_seat_id(self, raw_seat_id: Optional[str]) -> tuple[str, bool]:
+        """Resolve a student-mentioned seat ID (e.g. '19', '019', 'LC2-E-019') against known profiles."""
+        if not raw_seat_id:
+            return "C200-东区", False
+        s = raw_seat_id.strip().upper()
+        if s in self._seat_profiles:
+            return s, True
+        m = re.search(r"(\d{1,3})", s)
+        if m:
+            num = int(m.group(1))
+            cand = f"LC2-E-{num:03d}"
+            if cand in self._seat_profiles:
+                return cand, True
+        return "C200-东区", False
+
+    def create_student_report_ticket(
+        self,
+        *,
+        seat_id: Optional[str],
+        category: StudentReportCategory,
+        summary: str,
+        raw_message: str,
+        moderation_reason: str,
+        priority: str = "NORMAL",
+        zone: str = "主馆二楼 C200-东区（E）",
+    ) -> tuple[StudentReportTicket, bool]:
+        """Create (or deduplicate) a librarian ticket from an LLM-approved student chat report."""
+        norm_seat, has_valid_seat = self.normalize_student_seat_id(seat_id)
+        clean_summary = (summary or raw_message or "").strip()[:240]
+        clean_raw = (raw_message or "").strip()[:500]
+        clean_reason = (moderation_reason or "").strip()[:240]
+        prio = "HIGH" if str(priority).upper() == "HIGH" else "NORMAL"
+
+        for existing in reversed(self._student_reports):
+            if (
+                existing.status == TicketStatus.PENDING_VERIFY
+                and existing.seat_id == norm_seat
+                and existing.category == category
+                and (
+                    existing.summary[:36] == clean_summary[:36]
+                    or existing.raw_message.strip() == clean_raw
+                )
+            ):
+                return existing, True
+
+        if len(self._student_reports) >= MAX_STUDENT_REPORTS_PER_SESSION:
+            raise OverflowError(
+                f"当前会话学生反馈工单数已达上限（{MAX_STUDENT_REPORTS_PER_SESSION} 条），请待管理员处理后再提交"
+            )
+
+        self._student_report_seq += 1
+        now = self.current_time
+        tk = StudentReportTicket(
+            ticket_id=f"SR-{self._student_report_seq:04d}",
+            episode_id=f"SR-EP-{self._student_report_seq:04d}",
+            seat_id=norm_seat,
+            has_valid_seat=has_valid_seat,
+            category=category,
+            summary=clean_summary,
+            raw_message=clean_raw,
+            moderation_reason=clean_reason,
+            created_at=now,
+            updated_at=now,
+            status=TicketStatus.PENDING_VERIFY,
+            priority=prio,
+            zone=zone,
+        )
+        self._student_reports.append(tk)
+        return tk, False
 
     def _apply_frame(self, pos: int) -> None:
         frame = self.frames[pos]
@@ -563,8 +643,30 @@ class LibraryReplayEngine:
         expected_episode_id: Optional[str] = None,
         attachments: Optional[Sequence[ImageAttachmentInput]] = None,
         trust_level: TrustLevel = "EXTERNAL",
-    ) -> VerifyTicket:
+    ) -> VerifyTicket | StudentReportTicket:
         clean_note = (note or "").strip()
+        student_tk = next((t for t in self._student_reports if t.ticket_id == ticket_id), None)
+        if student_tk is not None:
+            if expected_episode_id is not None and student_tk.episode_id != expected_episode_id:
+                raise ValueError(
+                    f"Ticket {ticket_id} episode mismatch (stale ticket after replay/rule update)"
+                )
+            if student_tk.status != TicketStatus.PENDING_VERIFY:
+                raise ValueError(
+                    f"Ticket {ticket_id} is already closed with status {student_tk.status.value}"
+                )
+            if decision == "FALSE_POSITIVE":
+                raise ValueError("学生反馈工单无需标定视觉误报，请选择「确认异常并处置」或「忽略」")
+            if decision not in ("CONFIRMED", "IGNORED"):
+                raise ValueError(f"Invalid decision {decision}; expected one of ['CONFIRMED', 'IGNORED']")
+            now = self.current_time
+            student_tk.status = TicketStatus(decision)
+            student_tk.reviewer_decision = decision
+            student_tk.reviewer_note = clean_note
+            student_tk.updated_at = now
+            student_tk.closed_at = now
+            return student_tk
+
         if decision == "FALSE_POSITIVE" and not clean_note:
             raise ValueError("误报驳回必须填写驳回原因")
         matched = next((t for t in self._sm.tickets if t.ticket_id == ticket_id), None)
@@ -657,7 +759,24 @@ class LibraryReplayEngine:
         self,
         ticket_id: str,
         expected_episode_id: Optional[str] = None,
-    ) -> tuple[VerifyTicket, int]:
+    ) -> tuple[VerifyTicket | StudentReportTicket, int]:
+        student_tk = next((t for t in self._student_reports if t.ticket_id == ticket_id), None)
+        if student_tk is not None:
+            if expected_episode_id is not None and student_tk.episode_id != expected_episode_id:
+                raise ValueError(
+                    f"Ticket {ticket_id} episode mismatch (stale ticket after replay/rule update)"
+                )
+            if student_tk.status not in (TicketStatus.CONFIRMED, TicketStatus.IGNORED):
+                raise ValueError(
+                    f"Ticket {ticket_id} with status {student_tk.status.value} cannot be revoked"
+                )
+            student_tk.status = TicketStatus.PENDING_VERIFY
+            student_tk.reviewer_decision = None
+            student_tk.reviewer_note = ""
+            student_tk.closed_at = None
+            student_tk.updated_at = self.current_time
+            return student_tk, 0
+
         matched = next((t for t in self._sm.tickets if t.ticket_id == ticket_id), None)
         if matched is None:
             raise KeyError(f"Unknown ticket_id: {ticket_id}")
@@ -837,13 +956,17 @@ class LibraryReplayEngine:
             seats_list.append(merged)
 
         tickets = []
+        for sr in reversed(self._student_reports):
+            tickets.append(sr.to_dict())
         for t in reversed(self._sm.tickets):
             td = t.to_dict()
             ref = td.get("evidence_img_ref")
             if isinstance(ref, str) and ref.startswith("/api/evidence/") and "?source=" not in ref:
                 td["evidence_img_ref"] = f"{ref}?source={self._active_image_source}"
             tickets.append(td)
-        pending_verify_count = sum(1 for t in self._sm.tickets if t.status == TicketStatus.PENDING_VERIFY)
+        pending_verify_count = sum(
+            1 for t in self._sm.tickets if t.status == TicketStatus.PENDING_VERIFY
+        ) + sum(1 for sr in self._student_reports if sr.status == TicketStatus.PENDING_VERIFY)
         in_grace_count = sum(1 for t in self._sm.tickets if t.status == TicketStatus.IN_GRACE)
 
         model_acc_raw = (self._accuracy_report.get("models") or {}).get(self._active_model)

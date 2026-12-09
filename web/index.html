@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>交大主馆 C200 东区 · 自习座位智能感知与协同调度智能体</title>
   <script src="/theme-init.js?v=1"></script>
-  <link rel="stylesheet" href="/styles.css?v=14" />
+  <link rel="stylesheet" href="/styles.css?v=15" />
 </head>
 <body>
   <!-- Top Global Causal Replay Header -->
@@ -284,10 +284,10 @@
         <article class="panel panel-reader-chat">
           <div class="panel-head">
             <div>
-              <h2>读者自然语言智能找座（覆盖 C200 东区 108 座）</h2>
-              <span class="panel-meta">智能体语义规划 · 只读工具白名单隔离 · 一期仅推荐不代预约</span>
+              <h2>读者自然语言智能找座与异常反馈（覆盖 C200 东区 108 座）</h2>
+              <span class="panel-meta">智能体语义规划 · 只读找座 + 中台大模型审核设施/环境报修 · 一期不代预约</span>
             </div>
-            <span class="whitelist-badge">🔒 只读安全模式</span>
+            <span class="whitelist-badge">🔒 安全护栏模式</span>
           </div>
 
           <div class="quick-prompts" data-role="reader">
@@ -296,18 +296,19 @@
             <button class="prompt-chip" data-q="今天下午两点到五点，有没有不西晒、靠窗的座位？">下午2-5点靠窗不西晒</button>
             <button class="prompt-chip" data-q="现在想找一个临近过道、视野开阔的空位，坐2小时">临过道视野开阔2h</button>
             <button class="prompt-chip" data-q="晚上7点到10点还有能连坐3小时的靠窗单人卡座吗？">晚7-10点靠窗连坐3h</button>
+            <button class="prompt-chip prompt-chip-report" data-q="LC2-E-019 的电源插座松动充不了电了，请帮我反馈给管理员维修">⚡ 报修 019 号座插座故障</button>
           </div>
 
           <div class="chat-feed reader-feed" id="readerChatFeed">
             <div class="welcome-bubble">
-              <strong>你好！我是 C200 东区智能找座助手。</strong>
-              <p>直接用自然语言告诉我你的需求（时间段、连坐时长、电源插座、单人隔板/长桌、靠窗采光、避开柱子等），我将实时查询当前因果时刻（<span class="mono" id="welcomeClock">08:05</span>）全区 108 座排期并展示智能体规划步骤。</p>
+              <strong>你好！我是 C200 东区智能找座与异常反馈助手。</strong>
+              <p>直接用自然语言告诉我找座需求（时间段、连坐时长、插座、单人隔板/长桌、靠窗采光、避柱等），我将实时查询当前因果时刻（<span class="mono" id="welcomeClock">08:05</span>）全区 108 座排期；如遇<strong>插座损坏、灯具故障、桌椅松动或环境异常</strong>也可直接在此反馈，经中台大模型审核通过后将自动生成工单派发给管理员。</p>
             </div>
           </div>
 
           <form class="chat-form" id="readerChatForm">
-            <input type="text" id="readerInput" placeholder="例：帮我找个有插座、安静靠窗、避开柱子、能连坐3小时的单人位..." autocomplete="off" />
-            <button type="submit" class="primary-btn">智能找座</button>
+            <input type="text" id="readerInput" placeholder="例：找有插座连坐3h单人位，或反馈「LC2-E-019 插座坏了」..." autocomplete="off" />
+            <button type="submit" class="primary-btn">发送</button>
           </form>
         </article>
 
@@ -527,6 +528,6 @@
   <!-- Transient Toast Feedback -->
   <div class="toast-banner hidden" id="toastBanner" role="status" aria-live="polite"></div>
 
-  <script src="/app.js?v=19"></script>
+  <script src="/app.js?v=20"></script>
 </body>
 </html>

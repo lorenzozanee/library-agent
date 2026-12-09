@@ -94,3 +94,23 @@ class QueryZoneAnalyticsInput(BaseModel):
         default="overview",
         description="统计维度：overview(综合) / occupancy(系统预约率) / anomalies(异常分布) / pending_tickets(待核验工单队列) / hotspots(高频占座热点)。",
     )
+
+
+class SubmitStudentAnomalyReportInput(BaseModel):
+    seat_id: Optional[str] = Field(
+        default=None,
+        max_length=32,
+        description="涉及的座位编号（如 'LC2-E-019' 或 '019'）；若为区域级环境/秩序问题可留空。",
+    )
+    issue_description: str = Field(
+        ...,
+        min_length=2,
+        max_length=400,
+        description="学生反馈的具体异常现象，如插座损坏、台灯闪烁、桌椅松动、空调过冷、喧哗占座等。",
+    )
+    suggested_category: Optional[
+        Literal["FACILITY_FAULT", "ENVIRONMENT_ISSUE", "ORDER_DISTURBANCE", "OTHER_VALID"]
+    ] = Field(
+        default=None,
+        description="初步异常分类：FACILITY_FAULT(设施报修) / ENVIRONMENT_ISSUE(环境异常) / ORDER_DISTURBANCE(现场秩序) / OTHER_VALID(其他合理异常)。",
+    )

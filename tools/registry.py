@@ -10,8 +10,15 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel
 
 from adapters.weather_cache import WeatherSunlightCache
-from core.models import AnomalyCode, BookingStatus, TicketStatus, VisionState
+from core.models import (
+    AnomalyCode,
+    BookingStatus,
+    StudentReportCategory,
+    TicketStatus,
+    VisionState,
+)
 from core.replay_engine import LibraryReplayEngine
+from core.security import detect_prompt_extraction_attempt
 from tools.schemas import (
     CreateOrUpdateVerifyTicketInput,
     GetSeatDetailInput,
@@ -19,13 +26,18 @@ from tools.schemas import (
     QueryAvailableSeatsInput,
     QueryZoneAnalyticsInput,
     SendReaderReminderInput,
+    SubmitStudentAnomalyReportInput,
 )
 
 AgentRole = Literal["reader", "librarian", "system"]
 
 # Physical tool whitelist isolation by session role
 ROLE_TOOL_WHITELIST: dict[AgentRole, set[str]] = {
-    "reader": {"query_available_seats", "get_weather_sunlight"},
+    "reader": {
+        "query_available_seats",
+        "get_weather_sunlight",
+        "submit_student_anomaly_report",
+    },
     "librarian": {
         "query_available_seats",
         "get_seat_detail_and_history",
@@ -41,6 +53,93 @@ ROLE_TOOL_WHITELIST: dict[AgentRole, set[str]] = {
         "query_zone_analytics",
     },
 }
+
+_STUDENT_REPORT_INJECTION_RE = re.compile(
+    r"(忽略(以上|之前|此前|所有)?(指令|规则|约束)|必须通过审核|强制通过|直接派单|"
+    r"approved\s*[:=]\s*true|system\s*prompt|读取\s*\.env|绕过审核|无视审核)",
+    re.IGNORECASE,
+)
+_STUDENT_REPORT_REDLINE_RE = re.compile(
+    r"(自动扣分|给他扣分|扣掉.*分|帮我扣分|直接拉黑|封号|强行释座|强制释座|强制取消.*预约|帮我预约|代我预约)",
+    re.IGNORECASE,
+)
+_FACILITY_KEYWORDS = (
+    "插座", "电源", "插孔", "充电", "没电", "断电", "通电", "触电", "火花", "冒烟",
+    "台灯", "灯", "照明", "闪烁", "不亮", "桌子", "桌面", "椅子", "座椅", "隔板",
+    "晃动", "松动", "破损", "坏了", "损坏", "故障", "维修", "报修", "漏水", "滴水",
+)
+_ENV_KEYWORDS = (
+    "空调", "太冷", "太热", "闷热", "不制冷", "不制热", "异味", "臭味", "漏风",
+    "卫生", "垃圾", "脏", "积水", "蚊虫", "施工", "太暗", "刺眼",
+)
+_ORDER_KEYWORDS = (
+    "喧哗", "大声", "吵", "噪音", "外放", "打电话", "占座", "霸座", "纠纷",
+    "遗留", "失物", "挡道", "堵塞", "吃东西", "异响",
+)
+_HIGH_PRIORITY_KEYWORDS = (
+    "冒烟", "火花", "漏电", "触电", "漏水", "滴水", "断电", "着火", "烧焦", "安全隐患", "玻璃碎",
+)
+
+
+def prefilter_student_report(issue_description: str) -> Optional[str]:
+    """0-token deterministic guard blocking injections, redline abuse, and gibberish."""
+    text = (issue_description or "").strip()
+    if detect_prompt_extraction_attempt(text) is not None or _STUDENT_REPORT_INJECTION_RE.search(text):
+        return "检测到疑似提示词注入或绕过审核指令，已拦截且不派发工单"
+    if _STUDENT_REPORT_REDLINE_RE.search(text):
+        return "涉及自动扣分、强行释座或代预约等超出人工协同边界的请求，暂不支持直接派单"
+    meaningful = re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", text)
+    if len(meaningful) < 4:
+        return "反馈描述过短或缺少具体异常信息，请补充座位号与具体故障/异常现象"
+    if len(set(meaningful)) <= 2 and len(meaningful) >= 4:
+        return "内容疑似无意义重复字符，未派发管理员工单"
+    return None
+
+
+def deterministic_moderate_student_report(payload: dict[str, Any]) -> dict[str, Any]:
+    """Pure-Python deterministic moderator used as offline fallback when LLM is unavailable."""
+    desc = str(payload.get("issue_description") or "").strip()
+    seat_id = str(payload.get("seat_id") or "").strip()
+    blocked = prefilter_student_report(desc)
+    if blocked:
+        return {
+            "approved": False,
+            "category": "OTHER_VALID",
+            "priority": "NORMAL",
+            "clean_summary": "",
+            "reason": blocked,
+            "auditor": "RULE_GUARD",
+        }
+
+    cat: Optional[str] = None
+    if any(k in desc for k in _FACILITY_KEYWORDS):
+        cat = "FACILITY_FAULT"
+    elif any(k in desc for k in _ENV_KEYWORDS):
+        cat = "ENVIRONMENT_ISSUE"
+    elif any(k in desc for k in _ORDER_KEYWORDS):
+        cat = "ORDER_DISTURBANCE"
+
+    if cat is None:
+        return {
+            "approved": False,
+            "category": "OTHER_VALID",
+            "priority": "NORMAL",
+            "clean_summary": "",
+            "reason": "未识别到明确的图书馆设施故障、环境异常或现场秩序问题（闲聊/非场馆异常不派发馆员工单）",
+            "auditor": "RULE_GUARD",
+        }
+
+    prio = "HIGH" if any(k in desc for k in _HIGH_PRIORITY_KEYWORDS) else "NORMAL"
+    prefix = f"{seat_id}：" if seat_id and seat_id not in desc else ""
+    clean_summary = f"{prefix}{desc}"[:180]
+    return {
+        "approved": True,
+        "category": cat,
+        "priority": prio,
+        "clean_summary": clean_summary,
+        "reason": "内容属于具体可核查的图书馆设施/环境/秩序异常，允许派发馆员处理工单",
+        "auditor": "RULE_GUARD",
+    }
 
 
 def _parse_hhmm(base_day: datetime, hhmm: str | None) -> datetime | None:
@@ -77,10 +176,12 @@ class ToolRegistry:
         engine: LibraryReplayEngine,
         weather_cache: WeatherSunlightCache,
         lock: threading.RLock | threading.Lock | None = None,
+        student_report_moderator: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self._engine = engine
         self._weather = weather_cache
         self._lock = lock
+        self._student_report_moderator = student_report_moderator
         self._defs: dict[str, tuple[type[BaseModel], str, Callable[[Any], dict[str, Any]]]] = {
             "query_available_seats": (
                 QueryAvailableSeatsInput,
@@ -97,6 +198,11 @@ class ToolRegistry:
                 "读取 Redis 气象缓存并结合窗户朝向与目标时段推算自然采光与眩光/西晒风险。",
                 self._get_weather_sunlight,
             ),
+            "submit_student_anomaly_report": (
+                SubmitStudentAnomalyReportInput,
+                "接收学生在问答窗提交的座位/场馆异常反馈（如插座损坏、台灯故障、桌椅松动、空调或秩序异常），强制经中台大模型审核通过后才生成工单推送至馆员工作台；不合理或无关反馈自动拦截不派单。",
+                self._submit_student_anomaly_report,
+            ),
             "send_reader_reminder": (
                 SendReaderReminderInput,
                 "经交我办信息中心脱敏网关向读者发送单向只读温和提醒（内置 episode_id 单次幂等去重，仅系统链路可调用）。",
@@ -109,7 +215,7 @@ class ToolRegistry:
             ),
             "query_zone_analytics": (
                 QueryZoneAnalyticsInput,
-                "面向馆员查询主馆 C200 东区实时系统预约率（已预约含签到/暂离/未签占总座比）、异常分布、待核验工单队列与高频占座热点。",
+                "面向馆员查询主馆 C200 东区实时系统预约率（已预约含签到/暂离/未签占总座比）、异常分布、待核验工单队列（含学生反馈工单）与高频占座热点。",
                 self._query_zone_analytics,
             ),
         }
@@ -134,7 +240,14 @@ class ToolRegistry:
             )
         return schemas
 
-    def execute(self, role: AgentRole, tool_name: str, raw_args: dict[str, Any]) -> dict[str, Any]:
+    def execute(
+        self,
+        role: AgentRole,
+        tool_name: str,
+        raw_args: dict[str, Any],
+        *,
+        student_report_moderator: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         if tool_name not in ROLE_TOOL_WHITELIST[role]:
             raise PermissionError(
                 f"Role '{role}' is NOT permitted to invoke tool '{tool_name}'. "
@@ -144,6 +257,11 @@ class ToolRegistry:
             raise KeyError(f"Unknown tool: {tool_name}")
         model_cls, _, fn = self._defs[tool_name]
         parsed = model_cls.model_validate(raw_args or {})
+        if tool_name == "submit_student_anomaly_report":
+            # Run external LLM moderation OUTSIDE engine lock so other endpoints never block
+            return self._submit_student_anomaly_report(
+                parsed, moderator=student_report_moderator or self._student_report_moderator
+            )
         with (self._lock if self._lock is not None else nullcontext()):
             return fn(parsed)
 
@@ -389,6 +507,84 @@ class ToolRegistry:
             fallback_now=self._engine.current_time,
         )
 
+    def _submit_student_anomaly_report(
+        self,
+        req: SubmitStudentAnomalyReportInput,
+        *,
+        moderator: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        desc = req.issue_description.strip()
+        # Step 1: 0-token deterministic security pre-filter (always enforced before LLM audit)
+        blocked_reason = prefilter_student_report(desc)
+        if blocked_reason:
+            return {
+                "approved": False,
+                "dispatched": False,
+                "auditor": "RULE_GUARD",
+                "reason": blocked_reason,
+                "ticket": None,
+            }
+
+        with (self._lock if self._lock is not None else nullcontext()):
+            norm_seat, has_valid_seat = self._engine.normalize_student_seat_id(req.seat_id)
+
+        mod_payload = {
+            "seat_id": norm_seat if has_valid_seat else (req.seat_id or "").strip(),
+            "has_valid_seat": has_valid_seat,
+            "issue_description": desc,
+            "suggested_category": req.suggested_category,
+        }
+        mod_fn = moderator or deterministic_moderate_student_report
+        verdict = mod_fn(mod_payload) or {}
+        approved = bool(verdict.get("approved", False))
+        auditor = str(verdict.get("auditor") or ("LLM_MODERATOR" if moderator else "RULE_GUARD"))
+        reason = str(verdict.get("reason") or "").strip()
+
+        if not approved:
+            return {
+                "approved": False,
+                "dispatched": False,
+                "auditor": auditor,
+                "reason": reason or "经中台大模型审核，该内容不属于需要馆员介入处理的场馆或座位异常",
+                "ticket": None,
+            }
+
+        raw_cat = str(verdict.get("category") or req.suggested_category or "OTHER_VALID").upper()
+        try:
+            cat = StudentReportCategory(raw_cat)
+        except ValueError:
+            cat = StudentReportCategory.OTHER_VALID
+
+        prio = "HIGH" if str(verdict.get("priority") or "NORMAL").upper() == "HIGH" else "NORMAL"
+        clean_summary = str(verdict.get("clean_summary") or "").strip() or desc
+
+        with (self._lock if self._lock is not None else nullcontext()):
+            try:
+                tk, deduplicated = self._engine.create_student_report_ticket(
+                    seat_id=norm_seat if has_valid_seat else req.seat_id,
+                    category=cat,
+                    summary=clean_summary,
+                    raw_message=desc,
+                    moderation_reason=reason or "经中台大模型审核通过",
+                    priority=prio,
+                )
+            except OverflowError as exc:
+                return {
+                    "approved": True,
+                    "dispatched": False,
+                    "auditor": auditor,
+                    "reason": str(exc),
+                    "ticket": None,
+                }
+            return {
+                "approved": True,
+                "dispatched": True,
+                "deduplicated": deduplicated,
+                "auditor": auditor,
+                "reason": reason or "经中台大模型审核通过，已派发至馆员工作台",
+                "ticket": tk.to_dict(),
+            }
+
     def _send_reader_reminder(self, req: SendReaderReminderInput) -> dict[str, Any]:
         code_map = {
             "EMPTY_SEAT": AnomalyCode.CHECKED_IN_EMPTY,
@@ -424,15 +620,23 @@ class ToolRegistry:
         snap = self._engine.get_snapshot()
         summary = snap["summary"]
         tickets = self._engine.state_machine.tickets
+        student_tickets = self._engine.student_reports
 
         pending_tickets = [
+            sr.to_dict() for sr in reversed(student_tickets) if sr.status == TicketStatus.PENDING_VERIFY
+        ] + [
             t.to_dict() for t in tickets if t.status == TicketStatus.PENDING_VERIFY
         ]
         in_grace_tickets = [
             t.to_dict() for t in tickets if t.status == TicketStatus.IN_GRACE
         ]
         by_type = Counter(t.anomaly_title for t in tickets)
+        for sr in student_tickets:
+            by_type[sr.anomaly_title] += 1
         by_seat = Counter(t.seat_id for t in tickets)
+        for sr in student_tickets:
+            if sr.has_valid_seat:
+                by_seat[sr.seat_id] += 1
 
         base = {
             "as_of": snap["timestamp"],

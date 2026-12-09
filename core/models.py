@@ -46,6 +46,21 @@ class TicketStatus(str, Enum):
     FALSE_POSITIVE = "FALSE_POSITIVE"
 
 
+class StudentReportCategory(str, Enum):
+    FACILITY_FAULT = "FACILITY_FAULT"
+    ENVIRONMENT_ISSUE = "ENVIRONMENT_ISSUE"
+    ORDER_DISTURBANCE = "ORDER_DISTURBANCE"
+    OTHER_VALID = "OTHER_VALID"
+
+
+STUDENT_REPORT_CATEGORY_LABELS: dict[StudentReportCategory, str] = {
+    StudentReportCategory.FACILITY_FAULT: "设施报修",
+    StudentReportCategory.ENVIRONMENT_ISSUE: "环境异常",
+    StudentReportCategory.ORDER_DISTURBANCE: "现场秩序",
+    StudentReportCategory.OTHER_VALID: "其他异常",
+}
+
+
 @dataclass(frozen=True)
 class BookedSlot:
     start: datetime
@@ -178,6 +193,7 @@ class VerifyTicket:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "source": "VISION_RULE",
             "ticket_id": self.ticket_id,
             "episode_id": self.episode_id,
             "seat_id": self.seat_id,
@@ -203,6 +219,72 @@ class VerifyTicket:
             "reminder_sent_at": self.reminder_sent_at.isoformat() if self.reminder_sent_at else None,
             "grace_deadline": self.grace_deadline.isoformat() if self.grace_deadline else None,
             "evidence_img_ref": self.evidence_img_ref,
+            "reviewer_decision": self.reviewer_decision,
+            "reviewer_note": self.reviewer_note,
+            "closed_at": self.closed_at.isoformat() if self.closed_at else None,
+            "has_valid_seat": True,
+        }
+
+
+@dataclass
+class StudentReportTicket:
+    """Scenario-agnostic librarian ticket created from an LLM-moderated student chat report."""
+
+    ticket_id: str
+    episode_id: str
+    seat_id: str
+    has_valid_seat: bool
+    category: StudentReportCategory
+    summary: str
+    raw_message: str
+    moderation_reason: str
+    created_at: datetime
+    updated_at: datetime
+    status: TicketStatus = TicketStatus.PENDING_VERIFY
+    priority: str = "NORMAL"  # NORMAL | HIGH
+    zone: str = "主馆二楼 C200-东区（E）"
+    reviewer_decision: Optional[str] = None
+    reviewer_note: str = ""
+    closed_at: Optional[datetime] = None
+
+    @property
+    def category_label(self) -> str:
+        return STUDENT_REPORT_CATEGORY_LABELS.get(self.category, "其他异常")
+
+    @property
+    def anomaly_title(self) -> str:
+        return f"学生反馈 · {self.category_label}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source": "STUDENT_REPORT",
+            "ticket_id": self.ticket_id,
+            "episode_id": self.episode_id,
+            "seat_id": self.seat_id,
+            "has_valid_seat": self.has_valid_seat,
+            "zone": self.zone,
+            "category": self.category.value,
+            "category_label": self.category_label,
+            "anomaly_code": 0,
+            "anomaly_title": self.anomaly_title,
+            "status": self.status.value,
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+            "anomaly_started_at": self.created_at.isoformat(),
+            "frame_index": 0,
+            "reservation_token": None,
+            "user_hash": None,
+            "duration_min": 0.0,
+            "confidence": 1.0,
+            "priority": self.priority,
+            "is_partial_degraded": False,
+            "summary": self.summary,
+            "raw_message": self.raw_message,
+            "moderation_reason": self.moderation_reason,
+            "rule_basis": "学生自然语言反馈 · 经中台大模型审核通过",
+            "reminder_sent_at": None,
+            "grace_deadline": None,
+            "evidence_img_ref": None,
             "reviewer_decision": self.reviewer_decision,
             "reviewer_note": self.reviewer_note,
             "closed_at": self.closed_at.isoformat() if self.closed_at else None,

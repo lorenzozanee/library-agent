@@ -3349,3 +3349,120 @@ html[data-theme="dark"] .fp-form-error {
   border-color: rgba(248, 113, 113, 0.45);
   color: #fca5a5;
 }
+
+/* ==================== Student Anomaly Report & Audit Card ==================== */
+.prompt-chip-report {
+  border-color: rgba(217, 119, 6, 0.45);
+  background: rgba(254, 243, 199, 0.55);
+  color: #92400e;
+}
+
+.prompt-chip-report:hover {
+  border-color: #d97706;
+  background: rgba(254, 243, 199, 0.9);
+}
+
+.report-audit-wrap {
+  margin: 8px 0;
+}
+
+.report-audit-card {
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  border: 1px solid var(--border);
+}
+
+.report-audit-card.is-approved {
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.report-audit-card.is-rejected {
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.report-audit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  flex-wrap: wrap;
+}
+
+.report-audit-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.report-audit-reason {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.ticket-card.is-student-report {
+  border-left: 4px solid #2563eb;
+}
+
+.student-report-tag {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+  vertical-align: middle;
+}
+
+.student-report-thumb {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.12), rgba(14, 165, 233, 0.14));
+  border: 1px solid rgba(37, 99, 235, 0.25);
+  color: #1d4ed8;
+  text-align: center;
+  padding: 6px;
+}
+
+.sr-thumb-ico {
+  font-size: 20px;
+  line-height: 1;
+}
+
+.sr-thumb-lbl {
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.student-report-audit {
+  font-size: 11.5px;
+  color: #1d4ed8;
+  margin-top: 3px;
+  line-height: 1.4;
+}
+
+html[data-theme="dark"] .prompt-chip-report {
+  background: rgba(217, 119, 6, 0.22);
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.45);
+}
+
+html[data-theme="dark"] .student-report-tag {
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+}
+
+html[data-theme="dark"] .student-report-audit,
+html[data-theme="dark"] .student-report-thumb {
+  color: #93c5fd;
+  border-color: rgba(96, 165, 250, 0.35);
+}
