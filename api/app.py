@@ -6,8 +6,11 @@ import json
 import os
 import threading
 import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from http.cookies import SimpleCookie
 from pathlib import Path
+import re
 from typing import Any, Literal
 
 from dotenv import load_dotenv
@@ -614,35 +617,121 @@ app.add_middleware(
     allow_origins=sorted(_ALLOWED_CORS_ORIGINS),
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Owner-Token", "X-Internal-Token"],
+    allow_headers=["Content-Type", "X-Owner-Token", "X-Internal-Token", "X-Device-Id"],
 )
 app.add_middleware(_SecurityHeadersMiddleware)
 
 _lock = threading.RLock()
 _engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
 
-_playback_epoch: int = 0
-_playback_active: bool = False
+_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+MAX_DEVICE_SESSIONS = 64
+DEVICE_SESSION_TTL_SEC = 1800.0
 
 
-def _playback_status_locked() -> dict[str, Any]:
-    return {"active": _playback_active, "epoch": _playback_epoch}
+@dataclass
+class _DeviceSession:
+    device_id: str
+    engine: LibraryReplayEngine
+    lock: threading.RLock
+    registry: ToolRegistry
+    last_access: float
 
 
-def _stop_shared_playback_locked() -> None:
-    global _playback_epoch, _playback_active
-    _playback_epoch += 1
-    _playback_active = False
+class _DeviceSessionManager:
+    """Bounded LRU per-device replay session registry sharing immutable vision/booking/ROI data."""
+
+    def __init__(
+        self,
+        *,
+        max_sessions: int = MAX_DEVICE_SESSIONS,
+        ttl_sec: float = DEVICE_SESSION_TTL_SEC,
+    ) -> None:
+        self._max_sessions = max(1, int(max_sessions))
+        self._ttl_sec = max(10.0, float(ttl_sec))
+        self._mgr_lock = threading.Lock()
+        self._sessions: OrderedDict[str, _DeviceSession] = OrderedDict()
+
+    def _prune_expired_locked(self, now: float) -> None:
+        cutoff = now - self._ttl_sec
+        expired = [k for k, sess in self._sessions.items() if sess.last_access < cutoff]
+        for k in expired:
+            self._sessions.pop(k, None)
+
+    def resolve(
+        self, device_id: str | None
+    ) -> tuple[LibraryReplayEngine, threading.RLock, ToolRegistry]:
+        did = (device_id or "").strip()
+        if not did or not _DEVICE_ID_RE.match(did):
+            return _engine, _lock, _registry
+
+        now = time.monotonic()
+        with self._mgr_lock:
+            self._prune_expired_locked(now)
+            existing = self._sessions.get(did)
+            if existing is not None:
+                existing.last_access = now
+                self._sessions.move_to_end(did)
+                return existing.engine, existing.lock, existing.registry
+
+        # Clone outside manager lock so other devices are not blocked during initial frame replay
+        new_engine = _engine.clone_for_session(initial_pos=_DEFAULT_BOOT_POS)
+        new_lock = threading.RLock()
+        new_registry = ToolRegistry(new_engine, _weather, lock=new_lock)
+
+        now = time.monotonic()
+        with self._mgr_lock:
+            self._prune_expired_locked(now)
+            existing = self._sessions.get(did)
+            if existing is not None:
+                existing.last_access = now
+                self._sessions.move_to_end(did)
+                return existing.engine, existing.lock, existing.registry
+            while len(self._sessions) >= self._max_sessions:
+                self._sessions.popitem(last=False)
+            sess = _DeviceSession(
+                device_id=did,
+                engine=new_engine,
+                lock=new_lock,
+                registry=new_registry,
+                last_access=now,
+            )
+            self._sessions[did] = sess
+            return sess.engine, sess.lock, sess.registry
+
+    def active_count(self) -> int:
+        with self._mgr_lock:
+            self._prune_expired_locked(time.monotonic())
+            return len(self._sessions)
+
+    def reset(self) -> None:
+        with self._mgr_lock:
+            self._sessions.clear()
 
 
-def _attach_playback_locked(snap: dict[str, Any], *, step_ignored: bool = False) -> dict[str, Any]:
+_device_sessions = _DeviceSessionManager()
+
+
+def _extract_device_id(request: Request | None) -> str | None:
+    if request is None:
+        return None
+    raw = (request.headers.get("x-device-id") or "").strip()
+    if raw and _DEVICE_ID_RE.match(raw):
+        return raw
+    return None
+
+
+def _get_session_context(
+    request: Request | None,
+) -> tuple[LibraryReplayEngine, threading.RLock, ToolRegistry]:
+    return _device_sessions.resolve(_extract_device_id(request))
+
+
+def _attach_replay_meta_locked(snap: dict[str, Any]) -> dict[str, Any]:
     out = dict(snap)
-    out["playback"] = _playback_status_locked()
     pub_settings = _site_settings.get_public_payload()
     out["site_settings"] = pub_settings["settings"]
     out["settings_version"] = pub_settings["version"]
-    if step_ignored:
-        out["step_ignored"] = True
     return out
 _user_feedback_store = UserFeedbackStore(REPO_ROOT / "data/evolution/user_feedback")
 _site_settings = SiteSettingsStore(REPO_ROOT / "data/evolution/site_settings.json")
@@ -697,9 +786,9 @@ HIGHLIGHTS = [
     {"id": "eve_peak", "label": "20:00 晚间满座", "desc": "90.7%预约率与馆员空间问答", "pos": _find_pos_near("20:00:00")},
 ]
 
-# Boot directly to afternoon busy peak (14:45) so clients read live server state
-# without ever hijacking each other's clock when opening /staff or /reader.
-_engine.jump_to(HIGHLIGHTS[3]["pos"])
+# Boot directly to afternoon busy peak (14:45); each device session starts here independently.
+_DEFAULT_BOOT_POS = HIGHLIGHTS[3]["pos"]
+_engine.jump_to(_DEFAULT_BOOT_POS)
 
 
 class JumpRequest(BaseModel):
@@ -846,98 +935,95 @@ def health() -> dict[str, Any]:
 
 
 @app.get("/api/meta")
-def get_meta() -> dict[str, Any]:
-    with _lock:
+def get_meta(request: Request) -> dict[str, Any]:
+    eng, lock, _ = _get_session_context(request)
+    with lock:
         return {
             "zone": "主馆二楼 C200-东区（E）",
             "date": "2026-10-29",
-            "total_frames": _engine.total_frames,
-            "active_image_source": _engine.active_image_source,
-            "available_image_sources": _engine.available_image_sources,
-            "available_models": _engine.available_models,
-            "roi_config": _engine.roi_config,
-            "rule_thresholds": _engine.serialize_rule_thresholds(_engine.rule_config),
-            "default_rule_thresholds": _engine.serialize_rule_thresholds(_engine.default_rule_config),
+            "total_frames": eng.total_frames,
+            "active_image_source": eng.active_image_source,
+            "available_image_sources": eng.available_image_sources,
+            "available_models": eng.available_models,
+            "roi_config": eng.roi_config,
+            "rule_thresholds": eng.serialize_rule_thresholds(eng.rule_config),
+            "default_rule_thresholds": eng.serialize_rule_thresholds(eng.default_rule_config),
             "site_settings": _site_settings.get_public_values(),
             "settings_version": _site_settings.get_version(),
             "highlights": HIGHLIGHTS,
             "frames_index": [
                 {"pos": idx, "frame_index": f["frame_index"], "timestamp": f["timestamp"]}
-                for idx, f in enumerate(_engine.frames)
+                for idx, f in enumerate(eng.frames)
             ],
         }
 
 
 @app.get("/api/replay/state")
-def get_replay_state() -> dict[str, Any]:
-    with _lock:
-        return _attach_playback_locked(_engine.get_snapshot())
+def get_replay_state(request: Request) -> dict[str, Any]:
+    eng, lock, _ = _get_session_context(request)
+    with lock:
+        return _attach_replay_meta_locked(eng.get_snapshot())
 
 
 @app.post("/api/replay/play")
-def start_shared_playback(req: PlayRequest | None = None) -> dict[str, Any]:
-    global _playback_epoch, _playback_active
+def start_device_playback(request: Request, req: PlayRequest | None = None) -> dict[str, Any]:
     restart = True if req is None else req.restart_if_at_end
-    with _lock:
-        snap = _engine.get_snapshot()
+    eng, lock, _ = _get_session_context(request)
+    with lock:
+        snap = eng.get_snapshot()
         if restart and snap["pos"] >= snap["total_frames"] - 1:
-            snap = _engine.jump_to(0)
-        _playback_epoch += 1
-        _playback_active = True
-        return _attach_playback_locked(snap)
+            snap = eng.jump_to(0)
+        return _attach_replay_meta_locked(snap)
 
 
 @app.post("/api/replay/pause")
-def pause_shared_playback() -> dict[str, Any]:
-    with _lock:
-        _stop_shared_playback_locked()
-        return _attach_playback_locked(_engine.get_snapshot())
+def pause_device_playback(request: Request) -> dict[str, Any]:
+    eng, lock, _ = _get_session_context(request)
+    with lock:
+        return _attach_replay_meta_locked(eng.get_snapshot())
 
 
 @app.post("/api/replay/jump")
-def jump_replay(req: JumpRequest) -> dict[str, Any]:
-    with _lock:
-        return _attach_playback_locked(_engine.jump_to(req.pos))
+def jump_replay(req: JumpRequest, request: Request) -> dict[str, Any]:
+    eng, lock, _ = _get_session_context(request)
+    with lock:
+        return _attach_replay_meta_locked(eng.jump_to(req.pos))
 
 
 @app.post("/api/replay/step")
-def step_replay(req: StepRequest) -> dict[str, Any]:
-    with _lock:
-        if req.playback_epoch is not None:
-            status = _playback_status_locked()
-            if (not status["active"]) or req.playback_epoch != status["epoch"]:
-                return _attach_playback_locked(_engine.get_snapshot(), step_ignored=True)
-            snap = _engine.step(req.delta)
-            if snap["pos"] >= snap["total_frames"] - 1:
-                _stop_shared_playback_locked()
-            return _attach_playback_locked(snap)
-        return _attach_playback_locked(_engine.step(req.delta))
+def step_replay(req: StepRequest, request: Request) -> dict[str, Any]:
+    eng, lock, _ = _get_session_context(request)
+    with lock:
+        return _attach_replay_meta_locked(eng.step(req.delta))
 
 
 @app.post("/api/replay/model")
-def switch_vision_model(req: ModelSwitchRequest) -> dict[str, Any]:
-    with _lock:
+def switch_vision_model(req: ModelSwitchRequest, request: Request) -> dict[str, Any]:
+    eng, lock, _ = _get_session_context(request)
+    with lock:
         try:
-            return _attach_playback_locked(_engine.switch_model(req.model))
+            return _attach_replay_meta_locked(eng.switch_model(req.model))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/replay/image-source")
-def switch_vision_image_source(req: ImageSourceSwitchRequest) -> dict[str, Any]:
-    with _lock:
+def switch_vision_image_source(req: ImageSourceSwitchRequest, request: Request) -> dict[str, Any]:
+    eng, lock, _ = _get_session_context(request)
+    with lock:
         try:
-            return _attach_playback_locked(_engine.switch_image_source(req.image_source))
+            return _attach_replay_meta_locked(eng.switch_image_source(req.image_source))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/replay/rules")
-def update_replay_rules(req: RuleThresholdsRequest) -> dict[str, Any]:
-    with _lock:
+def update_replay_rules(req: RuleThresholdsRequest, request: Request) -> dict[str, Any]:
+    eng, lock, _ = _get_session_context(request)
+    with lock:
         try:
-            return _attach_playback_locked(
-                _engine.update_rule_thresholds(
+            return _attach_replay_meta_locked(
+                eng.update_rule_thresholds(
                     t1_min=req.t1_min,
                     t2_min=req.t2_min,
                     absence_min=req.absence_min,
@@ -950,11 +1036,13 @@ def update_replay_rules(req: RuleThresholdsRequest) -> dict[str, Any]:
 @app.get("/api/frames/{frame_index}.jpg")
 def get_clean_frame(
     frame_index: int,
+    request: Request,
     source: Literal["clean", "ai_restore"] | None = Query(default=None),
 ) -> FileResponse:
-    with _lock:
+    eng, lock, _ = _get_session_context(request)
+    with lock:
         try:
-            img_path = _engine.get_frame_image_path(frame_index, image_source=source)
+            img_path = eng.get_frame_image_path(frame_index, image_source=source)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
     if not img_path.exists():
@@ -967,11 +1055,13 @@ def get_clean_frame(
 def get_evidence_crop(
     frame_index: int,
     seat_id: str,
+    request: Request,
     source: Literal["clean", "ai_restore"] | None = Query(default=None),
 ) -> Response:
-    with _lock:
+    eng, lock, _ = _get_session_context(request)
+    with lock:
         try:
-            jpg_bytes = _engine.crop_seat_evidence_jpg(frame_index, seat_id, image_source=source)
+            jpg_bytes = eng.crop_seat_evidence_jpg(frame_index, seat_id, image_source=source)
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail="Evidence image not found") from exc
     headers = {"Cache-Control": "no-store"} if source is None else {"Cache-Control": "private, max-age=3600"}
@@ -979,10 +1069,15 @@ def get_evidence_crop(
 
 
 @app.get("/api/seats/{seat_id}")
-def get_seat_detail(seat_id: str, window_min: int = Query(default=180, ge=10, le=840)) -> dict[str, Any]:
-    with _lock:
+def get_seat_detail(
+    seat_id: str,
+    request: Request,
+    window_min: int = Query(default=180, ge=10, le=840),
+) -> dict[str, Any]:
+    _, lock, reg = _get_session_context(request)
+    with lock:
         try:
-            return _registry.execute(
+            return reg.execute(
                 "librarian",
                 "get_seat_detail_and_history",
                 {"seat_id": seat_id, "window_min": window_min},
@@ -993,6 +1088,7 @@ def get_seat_detail(seat_id: str, window_min: int = Query(default=180, ge=10, le
 
 @app.post("/api/tickets/{ticket_id}/review")
 def review_ticket(ticket_id: str, req: TicketReviewRequest, request: Request) -> dict[str, Any]:
+    eng, lock, _ = _get_session_context(request)
     trust_level: TrustLevel = (
         _resolve_trust_level(req.internal_token, request=request)
         if req.decision == "FALSE_POSITIVE"
@@ -1002,8 +1098,8 @@ def review_ticket(ticket_id: str, req: TicketReviewRequest, request: Request) ->
     fp_hit_ts: float | None = None
     if req.decision == "FALSE_POSITIVE" and trust_level == "EXTERNAL":
         fp_hit_ts = _fp_report_rate_limiter.check_and_record(client_ip)
-        with _lock:
-            fp_store = _engine.feedback_store
+        with lock:
+            fp_store = eng.feedback_store
         if fp_store is not None and fp_store.count_summary()["pending"] >= FEEDBACK_MAX_PENDING_QUEUE:
             _fp_report_rate_limiter.unrecord(client_ip, fp_hit_ts)
             raise HTTPException(
@@ -1020,9 +1116,9 @@ def review_ticket(ticket_id: str, req: TicketReviewRequest, request: Request) ->
         if fp_hit_ts is not None:
             _fp_report_rate_limiter.unrecord(client_ip, fp_hit_ts)
         raise
-    with _lock:
+    with lock:
         try:
-            tk = _engine.review_ticket(
+            tk = eng.review_ticket(
                 ticket_id,
                 req.decision,
                 req.note,
@@ -1042,7 +1138,7 @@ def review_ticket(ticket_id: str, req: TicketReviewRequest, request: Request) ->
             raise HTTPException(status_code=status_code, detail=msg) from exc
         resp: dict[str, Any] = {
             "ticket": tk.to_dict(),
-            "snapshot": _attach_playback_locked(_engine.get_snapshot()),
+            "snapshot": _attach_replay_meta_locked(eng.get_snapshot()),
         }
         if req.decision == "FALSE_POSITIVE":
             resp["trust_level"] = trust_level
@@ -1051,11 +1147,14 @@ def review_ticket(ticket_id: str, req: TicketReviewRequest, request: Request) ->
 
 @app.post("/api/tickets/{ticket_id}/revoke")
 def revoke_ticket_review(
-    ticket_id: str, req: TicketRevokeRequest | None = None
+    ticket_id: str,
+    request: Request,
+    req: TicketRevokeRequest | None = None,
 ) -> dict[str, Any]:
-    with _lock:
+    eng, lock, _ = _get_session_context(request)
+    with lock:
         try:
-            tk, deleted_reports = _engine.revoke_ticket_review(
+            tk, deleted_reports = eng.revoke_ticket_review(
                 ticket_id,
                 expected_episode_id=req.episode_id if req else None,
             )
@@ -1068,7 +1167,7 @@ def revoke_ticket_review(
         return {
             "ticket": tk.to_dict(),
             "deleted_false_positive_reports": deleted_reports,
-            "snapshot": _attach_playback_locked(_engine.get_snapshot()),
+            "snapshot": _attach_replay_meta_locked(eng.get_snapshot()),
         }
 
 
@@ -1337,17 +1436,18 @@ def create_user_feedback(req: UserFeedbackCreateRequest, request: Request) -> di
         if hit_ts is not None:
             _feedback_rate_limiter.unrecord(client_ip, hit_ts)
         raise
-    with _lock:
+    eng, lock, _ = _get_session_context(request)
+    with lock:
         context = {
             "zone": "主馆二楼 C200-东区（E）",
             "page_route": req.page_route.strip()[:120],
             "active_view": req.active_view.strip()[:60],
             "viewport": req.viewport.strip()[:40],
-            "active_image_source": _engine.active_image_source,
-            "active_model": _engine.active_model,
-            "rule_thresholds": _engine.serialize_rule_thresholds(_engine.rule_config),
-            "replay_timestamp": _engine.current_frame["timestamp"],
-            "frame_index": int(_engine.current_frame["frame_index"]),
+            "active_image_source": eng.active_image_source,
+            "active_model": eng.active_model,
+            "rule_thresholds": eng.serialize_rule_thresholds(eng.rule_config),
+            "replay_timestamp": eng.current_frame["timestamp"],
+            "frame_index": int(eng.current_frame["frame_index"]),
         }
         fb_store = _user_feedback_store
     try:
@@ -1548,8 +1648,9 @@ def stream_agent_chat(
                 pass
 
     try:
-        with _lock:
-            current_time_iso = _engine.current_time.isoformat()
+        eng, lock, sess_registry = _get_session_context(request)
+        with lock:
+            current_time_iso = eng.current_time.isoformat()
 
         history_dicts = [{"role": m.role, "content": m.content} for m in req.history]
 
@@ -1561,6 +1662,7 @@ def stream_agent_chat(
                     current_time_iso=current_time_iso,
                     history=history_dicts,
                     cancel_event=cancel_event,
+                    registry=sess_registry,
                 ):
                     if cancel_event.is_set():
                         break

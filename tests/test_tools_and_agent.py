@@ -1490,82 +1490,77 @@ class TestToolsAndAgent(unittest.TestCase):
         (REPO_ROOT / "data/cleaned/c200_vision_yolo11x.json").exists(),
         "Real C200 cleaned vision files not present",
     )
-    def test_api_shared_playback_epoch_pause_and_preemption(self) -> None:
-        """Shared playback epoch ensures any client pause/jump halts other clients' step loops."""
+    def test_api_per_device_isolated_replay_timelines_and_clean_playback(self) -> None:
+        """Each device (X-Device-Id) owns an independent replay timeline; no shared sync-pause or auto-pause."""
         from fastapi.testclient import TestClient
         import api.app as api_app
 
         orig_pos = api_app._engine.current_pos
+        api_app._device_sessions.reset()
         client = TestClient(api_app.app)
+        dev_a = {"X-Device-Id": "dev_alpha_11111111"}
+        dev_b = {"X-Device-Id": "dev_beta_22222222"}
         try:
-            # 1) Start from pos=10 and acquire shared playback epoch
-            r_j = client.post("/api/replay/jump", json={"pos": 10})
-            self.assertEqual(r_j.status_code, 200)
-            self.assertFalse(r_j.json()["playback"]["active"])
+            # 1) Both devices boot independently at default afternoon peak without cross-interference
+            st_a0 = client.get("/api/replay/state", headers=dev_a)
+            st_b0 = client.get("/api/replay/state", headers=dev_b)
+            self.assertEqual(st_a0.status_code, 200)
+            self.assertEqual(st_b0.status_code, 200)
+            self.assertEqual(st_a0.json()["pos"], api_app._DEFAULT_BOOT_POS)
+            self.assertEqual(st_b0.json()["pos"], api_app._DEFAULT_BOOT_POS)
+            self.assertNotIn("playback", st_a0.json())
 
-            r_play = client.post("/api/replay/play", json={"restart_if_at_end": True})
+            # 2) Device A jumps, steps, switches model & rules -> Device B stays completely untouched!
+            r_ja = client.post("/api/replay/jump", json={"pos": 10}, headers=dev_a)
+            self.assertEqual(r_ja.status_code, 200)
+            self.assertEqual(r_ja.json()["pos"], 10)
+            r_sa = client.post("/api/replay/step", json={"delta": 2}, headers=dev_a)
+            self.assertEqual(r_sa.status_code, 200)
+            self.assertEqual(r_sa.json()["pos"], 12)
+            r_ma = client.post("/api/replay/model", json={"model": "yolo11s"}, headers=dev_a)
+            self.assertEqual(r_ma.status_code, 200)
+            self.assertEqual(r_ma.json()["active_model"], "yolo11s")
+
+            st_b1 = client.get("/api/replay/state", headers=dev_b)
+            self.assertEqual(st_b1.status_code, 200)
+            self.assertEqual(st_b1.json()["pos"], api_app._DEFAULT_BOOT_POS)
+            self.assertNotEqual(st_b1.json()["pos"], 12)
+            self.assertEqual(st_b1.json()["active_model"], api_app._engine._default_model)
+
+            # 3) Device B jumps independently -> Device A remains at pos=12
+            r_jb = client.post("/api/replay/jump", json={"pos": 42}, headers=dev_b)
+            self.assertEqual(r_jb.status_code, 200)
+            self.assertEqual(r_jb.json()["pos"], 42)
+            self.assertEqual(client.get("/api/replay/state", headers=dev_a).json()["pos"], 12)
+
+            # 4) Play/pause endpoints stay functional per device without global sync lock
+            last_pos = r_jb.json()["total_frames"] - 1
+            client.post("/api/replay/jump", json={"pos": last_pos}, headers=dev_a)
+            r_play = client.post("/api/replay/play", json={"restart_if_at_end": True}, headers=dev_a)
             self.assertEqual(r_play.status_code, 200)
-            pb = r_play.json()["playback"]
-            self.assertTrue(pb["active"])
-            ep1 = pb["epoch"]
-
-            # 2) Valid epoch advances frame
-            r_step1 = client.post("/api/replay/step", json={"delta": 1, "playback_epoch": ep1})
-            self.assertEqual(r_step1.status_code, 200)
-            self.assertEqual(r_step1.json()["pos"], 11)
-            self.assertFalse(r_step1.json().get("step_ignored", False))
-            self.assertTrue(r_step1.json()["playback"]["active"])
-
-            # 3) Another client clicks Pause -> stale epoch step MUST be ignored and not advance clock
-            r_pause = client.post("/api/replay/pause")
+            self.assertEqual(r_play.json()["pos"], 0)
+            self.assertEqual(client.get("/api/replay/state", headers=dev_b).json()["pos"], 42)
+            r_pause = client.post("/api/replay/pause", headers=dev_a)
             self.assertEqual(r_pause.status_code, 200)
-            self.assertFalse(r_pause.json()["playback"]["active"])
-            self.assertGreater(r_pause.json()["playback"]["epoch"], ep1)
+            self.assertEqual(r_pause.json()["pos"], 0)
 
-            r_stale = client.post("/api/replay/step", json={"delta": 1, "playback_epoch": ep1})
-            self.assertEqual(r_stale.status_code, 200)
-            self.assertTrue(r_stale.json().get("step_ignored"))
-            self.assertEqual(r_stale.json()["pos"], 11)
+            # 5) Invalid/malformed X-Device-Id falls back safely without creating rogue sessions
+            cnt_before = api_app._device_sessions.active_count()
+            r_bad_dev = client.get("/api/replay/state", headers={"X-Device-Id": "../evil!!"})
+            self.assertEqual(r_bad_dev.status_code, 200)
+            self.assertEqual(api_app._device_sessions.active_count(), cnt_before)
 
-            # 4) Jumping timeline during active playback does NOT auto-pause; playback continues from new frame
-            r_play2 = client.post("/api/replay/play", json={"restart_if_at_end": True})
-            ep2 = r_play2.json()["playback"]["epoch"]
-            r_jump_keep = client.post("/api/replay/jump", json={"pos": 25})
-            self.assertTrue(r_jump_keep.json()["playback"]["active"])
-            self.assertEqual(r_jump_keep.json()["playback"]["epoch"], ep2)
-            r_step_after_jump = client.post("/api/replay/step", json={"delta": 1, "playback_epoch": ep2})
-            self.assertFalse(r_step_after_jump.json().get("step_ignored", False))
-            self.assertEqual(r_step_after_jump.json()["pos"], 26)
-            # Only explicit Pause halts playback
-            r_pause2 = client.post("/api/replay/pause")
-            self.assertFalse(r_pause2.json()["playback"]["active"])
-            r_stale2 = client.post("/api/replay/step", json={"delta": 1, "playback_epoch": ep2})
-            self.assertTrue(r_stale2.json().get("step_ignored"))
-            self.assertEqual(r_stale2.json()["pos"], 26)
-
-            # 5) Restart from final frame atomically jumps to pos=0 and activates playback without TTL auto-pause
-            last_pos = r_jump_keep.json()["total_frames"] - 1
-            client.post("/api/replay/jump", json={"pos": last_pos})
-            r_restart = client.post("/api/replay/play", json={"restart_if_at_end": True})
-            self.assertEqual(r_restart.json()["pos"], 0)
-            self.assertTrue(r_restart.json()["playback"]["active"])
-            ep3 = r_restart.json()["playback"]["epoch"]
-            r_state = client.get("/api/replay/state")
-            self.assertTrue(r_state.json()["playback"]["active"])
-            self.assertEqual(r_state.json()["playback"]["epoch"], ep3)
-
-            # 6) Frontend playback wiring: explicit pause only (no visibilitychange / pagehide auto-pause)
+            # 6) Frontend sends X-Device-Id and removes "暂停（同步中）" / auto-pause
             html_txt = (REPO_ROOT / "web/index.html").read_text(encoding="utf-8")
             js_txt = (REPO_ROOT / "web/app.js").read_text(encoding="utf-8")
             self.assertRegex(html_txt, r"/app\.js\?v=\d+")
-            self.assertIn("/api/replay/play", js_txt)
-            self.assertIn("/api/replay/pause", js_txt)
-            self.assertIn("playback_epoch", js_txt)
-            self.assertNotIn("pauseIfLocallyPlaying", js_txt)
+            self.assertIn("X-Device-Id", js_txt)
+            self.assertNotIn("暂停（同步中）", js_txt)
+            self.assertNotIn("isRemotePlaying", js_txt)
+            self.assertNotIn("playback_epoch", js_txt)
             self.assertNotIn("visibilitychange", js_txt)
         finally:
-            with api_app._lock:
-                api_app._stop_shared_playback_locked()
+            api_app._device_sessions.reset()
             api_app._engine.jump_to(orig_pos)
 
     def test_global_site_settings_auth_persistence_and_gt_fields(self) -> None:

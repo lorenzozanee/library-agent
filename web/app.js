@@ -12,7 +12,7 @@
     snap: null,
     playing: false,
     playTimer: null,
-    playEpoch: null,
+    playLoopId: 0,
     reqSeq: 0,
     modalReqSeq: 0,
     modalOpen: false,
@@ -46,6 +46,40 @@
   const INTERNAL_TOKEN_STORAGE_KEY = "zagent_evo_internal_token";
   const FEEDBACK_DRAFT_STORAGE_KEY = "zagent_feedback_draft_v1";
   const THEME_STORAGE_KEY = "zagent_theme_v1";
+  const DEVICE_ID_STORAGE_KEY = "zagent_device_id_v1";
+  const DEVICE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+
+  function getOrCreateDeviceId() {
+    try {
+      const existing = (window.localStorage?.getItem(DEVICE_ID_STORAGE_KEY) || "").trim();
+      if (existing && DEVICE_ID_RE.test(existing)) return existing;
+    } catch {
+      // Ignore storage read errors
+    }
+    let generated = "";
+    try {
+      if (typeof window.crypto?.randomUUID === "function") {
+        generated = "dev_" + window.crypto.randomUUID().replace(/-/g, "");
+      } else if (typeof window.crypto?.getRandomValues === "function") {
+        const bytes = new Uint8Array(12);
+        window.crypto.getRandomValues(bytes);
+        generated = "dev_" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+      }
+    } catch {
+      // Fallback below
+    }
+    if (!generated) {
+      generated = `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+    }
+    try {
+      window.localStorage?.setItem(DEVICE_ID_STORAGE_KEY, generated);
+    } catch {
+      // Ignore storage write errors (private mode)
+    }
+    return generated;
+  }
+
+  const DEVICE_ID = getOrCreateDeviceId();
   const VALID_FB_CATEGORIES = new Set(["BUG", "FEATURE", "UX"]);
   const VALID_FB_ROLES = new Set(["librarian", "reader", "visitor"]);
 
@@ -174,10 +208,9 @@
     const mSig = (snap.messages || [])
       .map((m) => `${m.message_id}:${m.auto_resolved_at || ""}`)
       .join("|");
-    const pb = snap.playback || {};
     const ss = snap.site_settings || {};
     const sSig = `${snap.settings_version ?? ""}:${Object.keys(ss).sort().map((k) => `${k}=${ss[k] ? 1 : 0}`).join(",")}`;
-    return `${snap.pos}|${snap.active_image_source || "clean"}|${snap.active_model}|${th.t1_min}-${th.t2_min}-${th.absence_min}|pb:${pb.active ? 1 : 0}:${pb.epoch ?? ""}|ss:${sSig}|${tSig}|${mSig}`;
+    return `${snap.pos}|${snap.active_image_source || "clean"}|${snap.active_model}|${th.t1_min}-${th.t2_min}-${th.absence_min}|ss:${sSig}|${tSig}|${mSig}`;
   }
 
   function getSiteSetting(key, fallback = true) {
@@ -212,8 +245,12 @@
 
   async function apiJson(url, opts = {}) {
     const res = await fetch(url, {
-      headers: { "Content-Type": "application/json" },
       ...opts,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Device-Id": DEVICE_ID,
+        ...(opts.headers || {}),
+      },
     });
     if (!res.ok) {
       let detail = "";
@@ -2698,7 +2735,10 @@
     try {
       const res = await fetch(`/api/agent/${role}/chat/stream`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Device-Id": DEVICE_ID,
+        },
         body: JSON.stringify({
           message: text,
           history: state.chatHistory[role].slice(-6).map((m) => ({
@@ -2827,10 +2867,6 @@
   }
 
   // ==================== Playback Controls ====================
-  function isRemotePlaying() {
-    return Boolean(!state.playing && state.snap && state.snap.playback && state.snap.playback.active);
-  }
-
   function updatePlayButtonLabel() {
     const btn = $("btnPlay");
     if (!btn) return;
@@ -2839,138 +2875,110 @@
       btn.title = "暂停播放（再次点击从当前帧继续播放）";
       return;
     }
-    if (isRemotePlaying()) {
-      btn.textContent = "⏸ 暂停（同步中）";
-      btn.title = "其他终端或标签页正在播放共享回放，点击可立即全局暂停";
-      return;
-    }
     btn.textContent = "▶ 播放全天";
     const atEnd = Boolean(state.snap && state.snap.pos >= state.snap.total_frames - 1);
     btn.title = atEnd
       ? "当前已到最后一帧，点击从开头重新播放全天"
       : state.snap && state.snap.pos > 0
-      ? "从当前中断位置继续播放全天"
+      ? "从当前位置继续播放全天"
       : "从开头播放全天实景因果回放";
   }
 
-  function stopPlay({ broadcast = false } = {}) {
+  function stopPlay() {
     state.playing = false;
-    state.playEpoch = null;
     state.playLoopId = (state.playLoopId || 0) + 1;
-    if (state.playTimer) clearTimeout(state.playTimer);
-    state.playTimer = null;
-    const seq = ++state.reqSeq;
-    const loopId = state.playLoopId;
-    if (broadcast && state.snap && state.snap.playback) {
-      state.snap = { ...state.snap, playback: { ...state.snap.playback, active: false } };
+    if (state.playTimer) {
+      clearTimeout(state.playTimer);
+      state.playTimer = null;
     }
     updatePlayButtonLabel();
-    if (broadcast) {
-      enqueueReplayMutation(async () => {
-        if (loopId !== state.playLoopId) return;
-        try {
-          const snap = await apiJson("/api/replay/pause", {
-            method: "POST",
-            body: JSON.stringify({}),
-          });
-          if (seq !== state.reqSeq) return;
-          state.snap = snap;
-          renderAll();
-        } catch (err) {
-          console.error("Playback pause broadcast failed:", err);
-        }
-      });
-    }
   }
 
   function startPlay() {
     if (!state.snap || state.playing) return;
     const wasAtEnd = state.snap.pos >= state.snap.total_frames - 1;
-    if (state.playTimer) clearTimeout(state.playTimer);
-    state.playTimer = null;
+    if (state.playTimer) {
+      clearTimeout(state.playTimer);
+      state.playTimer = null;
+    }
     state.playing = true;
-    state.playEpoch = null;
     state.playLoopId = (state.playLoopId || 0) + 1;
     const loopId = state.playLoopId;
     updatePlayButtonLabel();
 
+    if (wasAtEnd) {
+      const seq = ++state.reqSeq;
+      enqueueReplayMutation(async () => {
+        if (!state.playing || loopId !== state.playLoopId) return;
+        try {
+          const snap = await apiJson("/api/replay/jump", {
+            method: "POST",
+            body: JSON.stringify({ pos: 0 }),
+          });
+          if (!state.playing || loopId !== state.playLoopId) return;
+          if (seq === state.reqSeq) {
+            state.snap = snap;
+            renderAll();
+            if (state.modalOpen && state.highlightedSeat) {
+              openSeatModal(state.highlightedSeat);
+            }
+          }
+          if (state.snap && state.snap.pos >= state.snap.total_frames - 1) {
+            stopPlay();
+            return;
+          }
+          const ms = Number($("speedSelect").value) || 600;
+          state.playTimer = setTimeout(() => scheduleNextTick(loopId), ms);
+        } catch (err) {
+          console.error("Playback restart failed:", err);
+          if (loopId === state.playLoopId) stopPlay();
+        }
+      });
+      return;
+    }
+
+    scheduleNextTick(loopId);
+  }
+
+  function scheduleNextTick(loopId) {
+    if (!state.playing || !state.snap || loopId !== state.playLoopId) return;
+    if (state.playTimer) {
+      clearTimeout(state.playTimer);
+      state.playTimer = null;
+    }
+    if (state.snap.pos >= state.snap.total_frames - 1) {
+      stopPlay();
+      return;
+    }
+    const seq = ++state.reqSeq;
     enqueueReplayMutation(async () => {
       if (!state.playing || loopId !== state.playLoopId) return;
       try {
-        const snap = await apiJson("/api/replay/play", {
-          method: "POST",
-          body: JSON.stringify({ restart_if_at_end: true }),
-        });
-        if (!state.playing || loopId !== state.playLoopId) return;
-        const epoch = snap.playback && typeof snap.playback.epoch === "number" ? snap.playback.epoch : null;
-        if (epoch === null || !snap.playback?.active) {
-          state.snap = snap;
-          stopPlay({ broadcast: false });
-          renderAll();
-          return;
-        }
-        state.playEpoch = epoch;
-        state.snap = snap;
-        renderAll();
-        if (state.modalOpen && state.highlightedSeat) {
-          openSeatModal(state.highlightedSeat);
-        }
-        if (snap.pos >= snap.total_frames - 1) {
-          stopPlay({ broadcast: false });
-          return;
-        }
-        if (state.playTimer) clearTimeout(state.playTimer);
-        if (wasAtEnd) {
-          const ms = Number($("speedSelect").value) || 600;
-          state.playTimer = setTimeout(scheduleNextTick, ms);
-        } else {
-          scheduleNextTick();
-        }
-      } catch (err) {
-        console.error("Playback start failed:", err);
-        if (loopId === state.playLoopId) stopPlay({ broadcast: false });
-      }
-    });
-  }
-
-  function scheduleNextTick() {
-    if (!state.playing || !state.snap) return;
-    if (state.playTimer) clearTimeout(state.playTimer);
-    state.playTimer = null;
-    if (state.snap.pos >= state.snap.total_frames - 1) {
-      stopPlay({ broadcast: false });
-      return;
-    }
-    const epoch = state.playEpoch;
-    const loopId = state.playLoopId;
-    enqueueReplayMutation(async () => {
-      if (!state.playing || loopId !== state.playLoopId || epoch !== state.playEpoch) return;
-      try {
         const snap = await apiJson("/api/replay/step", {
           method: "POST",
-          body: JSON.stringify({ delta: 1, playback_epoch: epoch }),
+          body: JSON.stringify({ delta: 1 }),
         });
-        if (!state.playing || loopId !== state.playLoopId || epoch !== state.playEpoch) return;
-        state.snap = snap;
-        if (
-          snap.step_ignored ||
-          !snap.playback?.active ||
-          snap.playback.epoch !== epoch ||
-          snap.pos >= snap.total_frames - 1
-        ) {
-          stopPlay({ broadcast: false });
+        if (!state.playing || loopId !== state.playLoopId) return;
+        if (seq === state.reqSeq) {
+          state.snap = snap;
+          if (snap.pos >= snap.total_frames - 1) {
+            stopPlay();
+            renderAll();
+            return;
+          }
           renderAll();
+        } else if (state.snap && state.snap.pos >= state.snap.total_frames - 1) {
+          stopPlay();
           return;
         }
-        renderAll();
         if (state.playTimer) clearTimeout(state.playTimer);
         const ms = Number($("speedSelect").value) || 600;
-        state.playTimer = setTimeout(scheduleNextTick, ms);
+        state.playTimer = setTimeout(() => scheduleNextTick(loopId), ms);
       } catch (err) {
         console.error("Playback step failed:", err);
-        if (state.playing && loopId === state.playLoopId && epoch === state.playEpoch) {
+        if (state.playing && loopId === state.playLoopId) {
           const ms = Number($("speedSelect").value) || 600;
-          state.playTimer = setTimeout(scheduleNextTick, Math.max(ms, 1500));
+          state.playTimer = setTimeout(() => scheduleNextTick(loopId), Math.max(ms, 1500));
         }
       }
     });
@@ -3146,8 +3154,8 @@
 
     // Wire controls
     $("btnPlay").addEventListener("click", () => {
-      if (state.playing || isRemotePlaying()) {
-        stopPlay({ broadcast: true });
+      if (state.playing) {
+        stopPlay();
       } else {
         startPlay();
       }

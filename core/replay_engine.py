@@ -89,6 +89,7 @@ class LibraryReplayEngine:
         default_image_source: str = "clean",
         feedback_store: Optional[FalsePositiveFeedbackStore] = None,
         seat_gt_frames: Optional[dict[str, dict[str, int]]] = None,
+        initial_pos: int = 0,
     ) -> None:
         self._repo_root = repo_root
         self._booking_adapter = booking_adapter
@@ -102,11 +103,12 @@ class LibraryReplayEngine:
             }
         else:
             self._vision_sources = {"clean": dict(vision_models)}
-        self._active_image_source = (
+        self._default_image_source = (
             default_image_source
             if default_image_source in self._vision_sources
             else next(iter(self._vision_sources))
         )
+        self._active_image_source = self._default_image_source
         self._vision_models = self._vision_sources[self._active_image_source]
         self._default_rule_config = rule_config
         self._rule_config = rule_config
@@ -118,11 +120,12 @@ class LibraryReplayEngine:
         self._feedback_store = feedback_store
         self._seat_gt_frames: dict[str, dict[str, int]] = seat_gt_frames or {}
 
-        self._active_model = (
+        self._default_model = (
             default_model
             if default_model in self._vision_models
             else next(iter(self._vision_models))
         )
+        self._active_model = self._default_model
         self._debouncer = SeatVisionDebouncer(rule_config)
         self._sm = AnomalyStateMachine(rule_config)
 
@@ -135,8 +138,29 @@ class LibraryReplayEngine:
             tuple[str, str, tuple[int, int, int, int], str], tuple[str, str, int, datetime]
         ] = {}
 
-        # Bootstrap at frame 0 (first frame of the day)
-        self.jump_to(0)
+        # Bootstrap directly to initial_pos (default frame 0)
+        self.jump_to(initial_pos)
+
+    def clone_for_session(self, *, initial_pos: int | None = None) -> LibraryReplayEngine:
+        """Create a lightweight per-device engine sharing immutable vision/booking/ROI data."""
+        pos = self._current_pos if initial_pos is None else initial_pos
+        default_models = self._vision_sources[self._default_image_source]
+        return LibraryReplayEngine(
+            repo_root=self._repo_root,
+            booking_adapter=self._booking_adapter,
+            seat_profiles=list(self._seat_profiles.values()),
+            roi_config=self._roi_config,
+            vision_models=default_models,
+            vision_sources=self._vision_sources,
+            accuracy_reports=self._accuracy_reports,
+            default_image_source=self._default_image_source,
+            rule_config=self._default_rule_config,
+            default_model=self._default_model,
+            accuracy_report=self._accuracy_reports.get(self._default_image_source),
+            feedback_store=self._feedback_store,
+            seat_gt_frames=self._seat_gt_frames,
+            initial_pos=max(0, pos),
+        )
 
     @classmethod
     def for_c200_demo(cls, repo_root: Path) -> LibraryReplayEngine:

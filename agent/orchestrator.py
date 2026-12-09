@@ -86,9 +86,14 @@ class SeatAgentOrchestrator:
         return "工具执行完成"
 
     def _deterministic_fallback(
-        self, role: AgentRole, user_message: str
+        self,
+        role: AgentRole,
+        user_message: str,
+        *,
+        registry: ToolRegistry | None = None,
     ) -> Generator[dict[str, Any], None, None]:
         """Graceful fallback if campus LLM endpoint is unavailable or times out."""
+        active_registry = registry or self._registry
         if role == "reader":
             args: dict[str, Any] = {"limit": 3}
             if "隔板" in user_message or "单人" in user_message or "安静" in user_message or "静音" in user_message:
@@ -104,7 +109,7 @@ class SeatAgentOrchestrator:
                 args["has_power"] = True
 
             yield {"type": "tool_call", "data": {"step": 1, "name": "query_available_seats", "arguments": args}}
-            res = self._registry.execute("reader", "query_available_seats", args)
+            res = active_registry.execute("reader", "query_available_seats", args)
             yield {
                 "type": "tool_result",
                 "data": {
@@ -118,7 +123,7 @@ class SeatAgentOrchestrator:
                 relaxed = {"limit": 3, "quiet_preference": True}
                 yield {"type": "fallback", "data": {"reason": "无完全匹配座位，自动放宽硬约束条件二次检索"}}
                 yield {"type": "tool_call", "data": {"step": 2, "name": "query_available_seats", "arguments": relaxed}}
-                res = self._registry.execute("reader", "query_available_seats", relaxed)
+                res = active_registry.execute("reader", "query_available_seats", relaxed)
                 yield {
                     "type": "tool_result",
                     "data": {
@@ -144,7 +149,7 @@ class SeatAgentOrchestrator:
         else:
             metric = "pending_tickets" if "工单" in user_message or "核验" in user_message else "overview"
             yield {"type": "tool_call", "data": {"step": 1, "name": "query_zone_analytics", "arguments": {"metric": metric}}}
-            res = self._registry.execute("librarian", "query_zone_analytics", {"metric": metric})
+            res = active_registry.execute("librarian", "query_zone_analytics", {"metric": metric})
             yield {
                 "type": "tool_result",
                 "data": {
@@ -178,13 +183,15 @@ class SeatAgentOrchestrator:
         history: list[dict[str, str]] | None = None,
         max_steps: int = 3,
         cancel_event: threading.Event | None = None,
+        registry: ToolRegistry | None = None,
     ) -> Generator[dict[str, Any], None, None]:
         t0 = time.perf_counter()
+        active_registry = registry or self._registry
         yield {
             "type": "intent",
             "data": {
                 "role": role,
-                "allowed_tools": self._registry.allowed_tools(role),
+                "allowed_tools": active_registry.allowed_tools(role),
                 "as_of": current_time_iso,
                 "model": PUBLIC_MODEL_DISPLAY_NAME,
             },
@@ -217,7 +224,7 @@ class SeatAgentOrchestrator:
             return
 
         if self._client is None:
-            yield from self._deterministic_fallback(role, user_message)
+            yield from self._deterministic_fallback(role, user_message, registry=active_registry)
             yield {
                 "type": "done",
                 "data": {
@@ -236,7 +243,7 @@ class SeatAgentOrchestrator:
                 messages.append({"role": h["role"], "content": str(h["content"])[:800]})
         messages.append({"role": "user", "content": user_message})
 
-        tool_schemas = self._registry.get_openai_tool_schemas(role)
+        tool_schemas = active_registry.get_openai_tool_schemas(role)
         latest_cards: list[dict[str, Any]] = []
         step_idx = 0
 
@@ -333,7 +340,7 @@ class SeatAgentOrchestrator:
                         "data": {"step": step_idx, "name": tname, "arguments": targs},
                     }
                     try:
-                        result = self._registry.execute(role, tname, targs)
+                        result = active_registry.execute(role, tname, targs)
                     except PermissionError:
                         result = {"error": "当前角色无权调用该工具"}
                     except (ValidationError, ValueError) as exc:
@@ -405,7 +412,7 @@ class SeatAgentOrchestrator:
         except Exception:
             logger.exception("LLM stream_chat failed; switching to deterministic fallback")
             yield {"type": "fallback", "data": {"reason": "校内模型服务响应波动，已自动切换确定性兜底引擎"}}
-            yield from self._deterministic_fallback(role, user_message)
+            yield from self._deterministic_fallback(role, user_message, registry=active_registry)
             yield {
                 "type": "done",
                 "data": {
