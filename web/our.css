@@ -1201,11 +1201,17 @@ body {
   .toolbar-right {
     width: 100%;
     min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .toolbar-right .select-input {
+    flex: 1 1 calc(50% - 4px);
+    min-width: 0;
   }
 
   .search-input {
     max-width: none;
-    flex: 1;
+    flex: 1 1 100%;
   }
 
   .record-card {
@@ -1526,4 +1532,113 @@ html[data-theme="dark"] .toggle-eye-btn:hover {
 html[data-theme="dark"] .form-error {
   color: #fca5a5;
   border-color: rgba(248, 113, 113, 0.4);
+}
+
+/* ==================== Read-Only Preview Mode & Visibility Controls ==================== */
+.auth-status-pill.preview-readonly {
+  background: var(--blue-soft);
+  border: 1px solid #93c5fd;
+  color: var(--blue);
+  cursor: pointer;
+}
+
+.auth-status-pill.preview-readonly:hover {
+  background: #dbeafe;
+  border-color: #60a5fa;
+}
+
+.ghost-btn.mode-edit-cta {
+  background: var(--sjtu);
+  border-color: var(--sjtu);
+  color: #fff;
+}
+
+.ghost-btn.mode-edit-cta:hover:not(:disabled) {
+  background: var(--sjtu-dark);
+  border-color: var(--sjtu-dark);
+  color: #fff;
+}
+
+.vis-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #475569;
+  border: 1px dashed #94a3b8;
+}
+
+.record-card.is-hidden-readonly {
+  border-style: dashed;
+  border-color: #94a3b8;
+  background: linear-gradient(180deg, rgba(148, 163, 184, 0.06) 0%, var(--surface) 100%);
+}
+
+.ghost-btn.vis-hide-btn {
+  color: #475569;
+  border-color: #cbd5e1;
+  background: #f8fafc;
+}
+
+.ghost-btn.vis-hide-btn:hover:not(:disabled) {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+
+.ghost-btn.vis-show-btn {
+  color: #1d4ed8;
+  border-color: #93c5fd;
+  background: #eff6ff;
+}
+
+.ghost-btn.vis-show-btn:hover:not(:disabled) {
+  background: #dbeafe;
+  border-color: #60a5fa;
+}
+
+html[data-theme="dark"] .auth-status-pill.preview-readonly {
+  background: rgba(59, 130, 246, 0.2);
+  border-color: rgba(96, 165, 250, 0.5);
+  color: #93c5fd;
+}
+
+html[data-theme="dark"] .auth-status-pill.preview-readonly:hover {
+  background: rgba(59, 130, 246, 0.3);
+}
+
+html[data-theme="dark"] .vis-badge {
+  background: rgba(100, 116, 139, 0.22);
+  color: #cbd5e1;
+  border-color: #64748b;
+}
+
+html[data-theme="dark"] .record-card.is-hidden-readonly {
+  border-color: #64748b;
+  background: linear-gradient(180deg, rgba(148, 163, 184, 0.1) 0%, var(--surface) 100%);
+}
+
+html[data-theme="dark"] .ghost-btn.vis-hide-btn {
+  color: #cbd5e1;
+  border-color: #475569;
+  background: #1e293b;
+}
+
+html[data-theme="dark"] .ghost-btn.vis-hide-btn:hover:not(:disabled) {
+  background: #334155;
+  color: #f8fafc;
+}
+
+html[data-theme="dark"] .ghost-btn.vis-show-btn {
+  color: #93c5fd;
+  border-color: rgba(96, 165, 250, 0.45);
+  background: rgba(59, 130, 246, 0.16);
+}
+
+html[data-theme="dark"] .ghost-btn.vis-show-btn:hover:not(:disabled) {
+  background: rgba(59, 130, 246, 0.26);
+  border-color: rgba(96, 165, 250, 0.7);
 }

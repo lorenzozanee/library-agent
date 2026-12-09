@@ -25,7 +25,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator
 
 from adapters.weather_cache import WeatherSunlightCache
 from agent.orchestrator import SeatAgentOrchestrator
@@ -909,6 +909,10 @@ class EvolutionGuidanceRequest(BaseModel):
     guidance: str = Field(default="", max_length=MAX_GUIDANCE_LEN)
 
 
+class EvolutionVisibilityRequest(BaseModel):
+    hidden_from_readonly: StrictBool
+
+
 class OurLoginRequest(BaseModel):
     token: str = Field(default="")
 
@@ -1319,8 +1323,10 @@ def reset_admin_site_settings(request: Request) -> JSONResponse:
 def list_false_positive_reports(
     request: Request,
     status: Literal["PENDING", "RESOLVED", "NEEDS_HUMAN", "REJECTED", "ALL"] = Query(default="PENDING"),
+    view: Literal["default", "readonly"] = Query(default="default"),
 ) -> JSONResponse:
     is_owner = _is_owner_request_authenticated(request, enforce_header_rate_limit=True)
+    effective_owner = is_owner and view != "readonly"
     with _lock:
         store = _engine.feedback_store
     if store is None:
@@ -1328,17 +1334,16 @@ def list_false_positive_reports(
             {"status_filter": status, "count": 0, "reports": []},
             headers={"Cache-Control": "no-store"},
         )
-    reports = store.list_reports(status=status)
-    if not is_owner:
+    reports = store.list_reports(status=status, include_hidden=effective_owner)
+    if not effective_owner:
         sanitized_reports: list[dict[str, Any]] = []
         for rep in reports:
-            if rep.get("internal_guidance") or rep.get("internal_guidance_updated_at") is not None:
-                copy_rep = dict(rep)
-                copy_rep["internal_guidance"] = ""
-                copy_rep["internal_guidance_updated_at"] = None
-                sanitized_reports.append(copy_rep)
-            else:
-                sanitized_reports.append(rep)
+            copy_rep = dict(rep)
+            copy_rep["internal_guidance"] = ""
+            copy_rep["internal_guidance_updated_at"] = None
+            copy_rep["hidden_from_readonly"] = False
+            copy_rep["hidden_from_readonly_updated_at"] = None
+            sanitized_reports.append(copy_rep)
         reports = sanitized_reports
     return JSONResponse(
         {"status_filter": status, "count": len(reports), "reports": reports},
@@ -1347,15 +1352,26 @@ def list_false_positive_reports(
 
 
 @app.get("/api/evolution/false-positives/{report_id}/evidence.jpg")
-def get_false_positive_evidence_image(report_id: str) -> Response:
+def get_false_positive_evidence_image(
+    report_id: str,
+    request: Request,
+    view: Literal["default", "readonly"] = Query(default="default"),
+) -> Response:
+    effective_owner = (
+        _is_owner_request_authenticated(request, enforce_header_rate_limit=True)
+        and view != "readonly"
+    )
     with _lock:
         store = _engine.feedback_store
     if store is None:
         raise HTTPException(status_code=503, detail="Feedback store not configured")
+    report = store.get_report(report_id)
+    if report is None or (report.get("hidden_from_readonly") and not effective_owner):
+        raise HTTPException(status_code=404, detail="Evidence image not found")
     try:
         report, jpg_bytes = store.read_report_and_evidence(report_id)
     except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail="Evidence image not found") from exc
 
     media_type = "image/jpeg"
     if jpg_bytes is not None:
@@ -1402,13 +1418,25 @@ def get_false_positive_evidence_image(report_id: str) -> Response:
 
 
 @app.get("/api/evolution/false-positives/{report_id}/attachments/{attachment_index}")
-def get_false_positive_attachment(report_id: str, attachment_index: int) -> Response:
+def get_false_positive_attachment(
+    report_id: str,
+    attachment_index: int,
+    request: Request,
+    view: Literal["default", "readonly"] = Query(default="default"),
+) -> Response:
+    effective_owner = (
+        _is_owner_request_authenticated(request, enforce_header_rate_limit=True)
+        and view != "readonly"
+    )
     if attachment_index < 1 or attachment_index > MAX_IMAGE_ATTACHMENTS:
         raise HTTPException(status_code=404, detail="Attachment not found")
     with _lock:
         store = _engine.feedback_store
     if store is None:
         raise HTTPException(status_code=503, detail="Feedback store not configured")
+    report = store.get_report(report_id)
+    if report is None or (report.get("hidden_from_readonly") and not effective_owner):
+        raise HTTPException(status_code=404, detail="Attachment not found")
     try:
         _, raw, mime = store.read_attachment(report_id, attachment_index)
     except (KeyError, FileNotFoundError, ValueError) as exc:
@@ -1465,6 +1493,24 @@ def update_false_positive_guidance(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except EvolutionStateConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse({"report": updated}, headers={"Cache-Control": "no-store"})
+
+
+@app.put("/api/evolution/false-positives/{report_id}/visibility")
+def update_false_positive_visibility(
+    report_id: str, req: EvolutionVisibilityRequest, request: Request
+) -> JSONResponse:
+    _require_owner_auth(request)
+    with _lock:
+        store = _engine.feedback_store
+    if store is None:
+        raise HTTPException(status_code=503, detail="Feedback store not configured")
+    try:
+        updated = store.update_readonly_visibility(report_id, req.hidden_from_readonly)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return JSONResponse({"report": updated}, headers={"Cache-Control": "no-store"})
@@ -1529,25 +1575,25 @@ def list_user_feedback(
     request: Request,
     status: Literal["PENDING", "RESOLVED", "NEEDS_HUMAN", "REJECTED", "ALL"] = Query(default="PENDING"),
     category: Literal["BUG", "FEATURE", "UX", "ALL"] = Query(default="ALL"),
+    view: Literal["default", "readonly"] = Query(default="default"),
 ) -> JSONResponse:
     is_owner = _is_owner_request_authenticated(request, enforce_header_rate_limit=True)
-    items = _user_feedback_store.list_feedback(status=status, category=category)
-    if not is_owner:
+    effective_owner = is_owner and view != "readonly"
+    items = _user_feedback_store.list_feedback(
+        status=status, category=category, include_hidden=effective_owner
+    )
+    if not effective_owner:
         sanitized: list[dict[str, Any]] = []
         for it in items:
-            needs_contact = bool(it.get("contact"))
-            needs_guidance = bool(it.get("internal_guidance")) or it.get("internal_guidance_updated_at") is not None
-            if needs_contact or needs_guidance:
-                copy_it = dict(it)
-                if needs_contact:
-                    copy_it["contact"] = ""
-                    copy_it["contact_redacted"] = True
-                if needs_guidance:
-                    copy_it["internal_guidance"] = ""
-                    copy_it["internal_guidance_updated_at"] = None
-                sanitized.append(copy_it)
-            else:
-                sanitized.append(it)
+            copy_it = dict(it)
+            if copy_it.get("contact"):
+                copy_it["contact"] = ""
+                copy_it["contact_redacted"] = True
+            copy_it["internal_guidance"] = ""
+            copy_it["internal_guidance_updated_at"] = None
+            copy_it["hidden_from_readonly"] = False
+            copy_it["hidden_from_readonly_updated_at"] = None
+            sanitized.append(copy_it)
         items = sanitized
     return JSONResponse(
         {
@@ -1561,8 +1607,20 @@ def list_user_feedback(
 
 
 @app.get("/api/evolution/feedback/{feedback_id}/attachments/{attachment_index}")
-def get_user_feedback_attachment(feedback_id: str, attachment_index: int) -> Response:
+def get_user_feedback_attachment(
+    feedback_id: str,
+    attachment_index: int,
+    request: Request,
+    view: Literal["default", "readonly"] = Query(default="default"),
+) -> Response:
+    effective_owner = (
+        _is_owner_request_authenticated(request, enforce_header_rate_limit=True)
+        and view != "readonly"
+    )
     if attachment_index < 1 or attachment_index > MAX_IMAGE_ATTACHMENTS:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    rec = _user_feedback_store.get_feedback(feedback_id)
+    if rec is None or (rec.get("hidden_from_readonly") and not effective_owner):
         raise HTTPException(status_code=404, detail="Attachment not found")
     try:
         _, raw, mime = _user_feedback_store.read_attachment(feedback_id, attachment_index)
@@ -1617,35 +1675,61 @@ def update_user_feedback_guidance(
     return JSONResponse({"feedback": updated}, headers={"Cache-Control": "no-store"})
 
 
+@app.put("/api/evolution/feedback/{feedback_id}/visibility")
+def update_user_feedback_visibility(
+    feedback_id: str, req: EvolutionVisibilityRequest, request: Request
+) -> JSONResponse:
+    _require_owner_auth(request)
+    try:
+        updated = _user_feedback_store.update_readonly_visibility(
+            feedback_id, req.hidden_from_readonly
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse({"feedback": updated}, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/evolution/summary")
-def get_evolution_summary(request: Request) -> JSONResponse:
+def get_evolution_summary(
+    request: Request,
+    view: Literal["default", "readonly"] = Query(default="default"),
+) -> JSONResponse:
     is_owner = _is_owner_request_authenticated(request, enforce_header_rate_limit=True)
+    effective_owner = is_owner and view != "readonly"
     with _lock:
         fp_store = _engine.feedback_store
         fb_store = _user_feedback_store
     fp_counts = (
-        dict(fp_store.count_summary())
+        dict(fp_store.count_summary(include_hidden=effective_owner))
         if fp_store
         else {
             "pending": 0,
             "total": 0,
+            "hidden": 0,
             "by_status": {s: 0 for s in VALID_EVOLUTION_STATUSES},
             "with_guidance": 0,
         }
     )
-    fb_counts_raw = fb_store.count_summary()
+    fb_counts_raw = fb_store.count_summary(include_hidden=effective_owner)
     fb_counts = dict(fb_counts_raw)
-    if not is_owner:
+    if not effective_owner:
         fp_counts["with_guidance"] = 0
+        fp_counts["hidden"] = 0
         fb_counts["with_guidance"] = 0
+        fb_counts["hidden"] = 0
         raw_cats = fb_counts.get("by_category")
         if isinstance(raw_cats, dict):
             fb_counts["by_category"] = {
-                cat: {**cobj, "with_guidance": 0} if isinstance(cobj, dict) else cobj
+                cat: {**cobj, "with_guidance": 0, "hidden": 0} if isinstance(cobj, dict) else cobj
                 for cat, cobj in raw_cats.items()
             }
     total_with_guidance = (
-        fp_counts["with_guidance"] + fb_counts["with_guidance"] if is_owner else 0
+        fp_counts["with_guidance"] + fb_counts["with_guidance"] if effective_owner else 0
+    )
+    total_hidden = (
+        fp_counts.get("hidden", 0) + fb_counts.get("hidden", 0) if effective_owner else 0
     )
     return JSONResponse(
         {
@@ -1659,6 +1743,7 @@ def get_evolution_summary(request: Request) -> JSONResponse:
                 fp_counts["by_status"]["RESOLVED"] + fb_counts["by_status"]["RESOLVED"]
             ),
             "total_with_guidance": total_with_guidance,
+            "total_hidden": total_hidden,
         },
         headers={"Cache-Control": "no-store"},
     )

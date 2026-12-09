@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>自进化内部工作台 (/our) · SJTU ZAGENT</title>
   <script src="/theme-init.js?v=1"></script>
-  <link rel="stylesheet" href="/our.css?v=5" />
+  <link rel="stylesheet" href="/our.css?v=6" />
 </head>
 <body>
   <!-- Workbench (Directly accessible in read-only mode; inline token input unlocks operations) -->
@@ -41,10 +41,16 @@
             <span class="theme-toggle-ico" aria-hidden="true">🌙</span>
             <span class="theme-toggle-label">夜间</span>
           </button>
+          <button
+            type="button"
+            class="ghost-btn hidden"
+            id="btnToggleViewMode"
+            title="在内部编辑模式与只读预览模式间自由切换（无需重新输入口令）"
+          >👁 切换只读</button>
           <a href="/staff" class="ghost-btn">← 馆员工作台</a>
           <a href="/setting" class="ghost-btn hidden" id="linkGlobalSetting">全局设置 (/setting)</a>
           <button type="button" class="ghost-btn" id="btnRefreshAll">↻ 刷新</button>
-          <button type="button" class="ghost-btn danger-ghost hidden" id="btnLogout">锁定只读</button>
+          <button type="button" class="ghost-btn danger-ghost hidden" id="btnLogout">退出登录</button>
         </div>
       </div>
     </header>
@@ -157,6 +163,11 @@
             <option value="INTERNAL">仅内部通道</option>
             <option value="EXTERNAL">仅外部访客</option>
           </select>
+          <select id="visibilityFilter" class="select-input hidden" aria-label="只读可见性筛选">
+            <option value="ALL">全部可见性</option>
+            <option value="VISIBLE">仅只读可见</option>
+            <option value="HIDDEN">仅只读已隐藏</option>
+          </select>
           <input
             type="search"
             id="searchInput"
@@ -213,6 +224,6 @@
   <!-- Toast Notification -->
   <div class="toast-banner hidden" id="ourToast" role="status" aria-live="polite"></div>
 
-  <script src="/our.js?v=8"></script>
+  <script src="/our.js?v=9"></script>
 </body>
 </html>

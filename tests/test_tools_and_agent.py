@@ -1982,6 +1982,265 @@ class TestToolsAndAgent(unittest.TestCase):
                 api_app._site_settings = orig_store
                 api_app.reset_all_rate_limiters()
 
+    def test_our_readonly_visibility_and_preview_counts(self) -> None:
+        """Verify per-record hidden_from_readonly across all 4 channels (FP + BUG/FEATURE/UX),
+        owner-only visibility API auth, ?view=readonly preview without logout, strict non-hidden
+        counts in read-only mode, and 404 defense-in-depth on hidden attachments/evidence.
+        """
+        import base64
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        from fastapi.testclient import TestClient
+
+        import api.app as api_app
+        from core.feedback_store import (
+            FalsePositiveFeedbackStore,
+            ImageAttachmentInput,
+            UserFeedbackStore,
+        )
+
+        # Minimal valid 1x1 PNG
+        tiny_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRX0AAAAASUVORK5CYII="
+        )
+        tiny_png_url = "data:image/png;base64," + base64.b64encode(tiny_png).decode("ascii")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_fp = FalsePositiveFeedbackStore(Path(tmpdir) / "fp")
+            tmp_fb = UserFeedbackStore(Path(tmpdir) / "fb")
+            orig_fp = api_app._engine._feedback_store
+            orig_fb = api_app._user_feedback_store
+            try:
+                api_app._engine._feedback_store = tmp_fp
+                api_app._user_feedback_store = tmp_fb
+                api_app.reset_all_rate_limiters()
+                owner_client = TestClient(api_app.app)
+                anon_client = TestClient(api_app.app)
+                # Seed 2 FP records (with evidence image) and 3 feedback records (BUG/FEATURE/UX with attachment)
+                fp1 = tmp_fp.record_false_positive(
+                    ticket={"ticket_id": "TK-101", "seat_id": "LC2-E-025", "episode_id": "ep-101"},
+                    reject_reason="远端遮挡误报",
+                    active_model="yolo11x",
+                    rule_thresholds={"t1_min": 10, "t2_min": 15, "t3_min": 45, "t4_min": 45},
+                    replay_timestamp="2026-10-29T10:00:00",
+                    frame_index=20,
+                    evidence_image_bytes=tiny_png,
+                    trust_level="INTERNAL",
+                )
+                fp2 = tmp_fp.record_false_positive(
+                    ticket={"ticket_id": "TK-102", "seat_id": "LC2-E-032", "episode_id": "ep-102"},
+                    reject_reason="已解决历史误报",
+                    active_model="yolo11x",
+                    rule_thresholds={"t1_min": 10, "t2_min": 15, "t3_min": 45, "t4_min": 45},
+                    replay_timestamp="2026-10-29T10:05:00",
+                    frame_index=21,
+                    evidence_image_bytes=tiny_png,
+                    attachments=[ImageAttachmentInput(data=tiny_png, original_name="fp_extra.png")],
+                    trust_level="EXTERNAL",
+                )
+                tmp_fp.update_evolution_status(fp2["report_id"], "RESOLVED", resolution="已修复")
+
+                with patch.dict(
+                    os.environ,
+                    {"EVOLUTION_OWNER_TOKEN": "owner-vis-secret", "EVOLUTION_INTERNAL_TOKEN": "team-vis-secret"},
+                    clear=False,
+                ):
+                    r_bug = anon_client.post(
+                        "/api/evolution/feedback",
+                        json={
+                            "category": "BUG",
+                            "title": "测试 Bug",
+                            "description": "复现路径说明",
+                            "internal_token": "team-vis-secret",
+                            "attachments": [{"filename": "shot.png", "data_url": tiny_png_url}],
+                        },
+                    )
+                    self.assertEqual(r_bug.status_code, 200)
+                    bug_id = r_bug.json()["feedback"]["feedback_id"]
+                    self.assertFalse(r_bug.json()["feedback"]["hidden_from_readonly"])
+
+                    r_feat = anon_client.post(
+                        "/api/evolution/feedback",
+                        json={"category": "FEATURE", "title": "测试功能", "description": "新功能建议"},
+                    )
+                    self.assertEqual(r_feat.status_code, 200)
+                    feat_id = r_feat.json()["feedback"]["feedback_id"]
+
+                    r_ux = anon_client.post(
+                        "/api/evolution/feedback",
+                        json={"category": "UX", "title": "测试体验", "description": "界面微调建议"},
+                    )
+                    self.assertEqual(r_ux.status_code, 200)
+                    ux_id = r_ux.json()["feedback"]["feedback_id"]
+
+                    # Unauthenticated & team-only token MUST be blocked (401) from changing visibility
+                    self.assertEqual(
+                        anon_client.put(
+                            f"/api/evolution/feedback/{bug_id}/visibility",
+                            json={"hidden_from_readonly": True},
+                        ).status_code,
+                        401,
+                    )
+                    self.assertEqual(
+                        anon_client.put(
+                            f"/api/evolution/false-positives/{fp1['report_id']}/visibility",
+                            headers={"X-Owner-Token": "team-vis-secret"},
+                            json={"hidden_from_readonly": True},
+                        ).status_code,
+                        401,
+                    )
+
+                    # Owner logs in once (persistent HttpOnly cookie)
+                    self.assertEqual(
+                        owner_client.post("/api/our/auth/login", json={"token": "owner-vis-secret"}).status_code,
+                        200,
+                    )
+
+                    # StrictBool rejects string "true" with 422; unknown ID returns 404
+                    self.assertEqual(
+                        owner_client.put(
+                            f"/api/evolution/feedback/{bug_id}/visibility",
+                            json={"hidden_from_readonly": "true"},
+                        ).status_code,
+                        422,
+                    )
+                    self.assertEqual(
+                        owner_client.put(
+                            "/api/evolution/feedback/FB-NOT-FOUND/visibility",
+                            json={"hidden_from_readonly": True},
+                        ).status_code,
+                        404,
+                    )
+
+                    # Hide 1 RESOLVED FP record, 1 PENDING BUG record (with attachment), and 1 PENDING UX record
+                    r_hide_fp = owner_client.put(
+                        f"/api/evolution/false-positives/{fp2['report_id']}/visibility",
+                        json={"hidden_from_readonly": True},
+                    )
+                    self.assertEqual(r_hide_fp.status_code, 200)
+                    self.assertTrue(r_hide_fp.json()["report"]["hidden_from_readonly"])
+
+                    r_hide_bug = owner_client.put(
+                        f"/api/evolution/feedback/{bug_id}/visibility",
+                        json={"hidden_from_readonly": True},
+                    )
+                    self.assertEqual(r_hide_bug.status_code, 200)
+                    self.assertTrue(r_hide_bug.json()["feedback"]["hidden_from_readonly"])
+
+                    r_hide_ux = owner_client.put(
+                        f"/api/evolution/feedback/{ux_id}/visibility",
+                        json={"hidden_from_readonly": True},
+                    )
+                    self.assertEqual(r_hide_ux.status_code, 200)
+
+                    # 1) Owner Edit view sees ALL records (2 FP, 3 FB) and total_hidden=3
+                    edit_sum = owner_client.get("/api/evolution/summary").json()
+                    self.assertEqual(edit_sum["false_positives"]["total"], 2)
+                    self.assertEqual(edit_sum["false_positives"]["hidden"], 1)
+                    self.assertEqual(edit_sum["user_feedback"]["total"], 3)
+                    self.assertEqual(edit_sum["user_feedback"]["hidden"], 2)
+                    self.assertEqual(edit_sum["total_pending"], 4)
+                    self.assertEqual(edit_sum["total_resolved"], 1)
+                    self.assertEqual(edit_sum["total_hidden"], 3)
+
+                    edit_fp = owner_client.get("/api/evolution/false-positives?status=ALL").json()
+                    self.assertEqual(edit_fp["count"], 2)
+                    edit_fb = owner_client.get("/api/evolution/feedback?status=ALL&category=ALL").json()
+                    self.assertEqual(edit_fb["count"], 3)
+
+                    # 2) Owner Read-Only Preview (?view=readonly, WITHOUT logout!) sees ONLY non-hidden items & counts
+                    prev_sum = owner_client.get("/api/evolution/summary?view=readonly").json()
+                    self.assertEqual(prev_sum["false_positives"]["total"], 1)
+                    self.assertEqual(prev_sum["false_positives"]["pending"], 1)
+                    self.assertEqual(prev_sum["false_positives"]["hidden"], 0)
+                    self.assertEqual(prev_sum["user_feedback"]["total"], 1)
+                    self.assertEqual(prev_sum["user_feedback"]["pending"], 1)
+                    self.assertEqual(prev_sum["user_feedback"]["by_category"]["BUG"]["total"], 0)
+                    self.assertEqual(prev_sum["user_feedback"]["by_category"]["FEATURE"]["total"], 1)
+                    self.assertEqual(prev_sum["user_feedback"]["by_category"]["UX"]["total"], 0)
+                    self.assertEqual(prev_sum["total_pending"], 2)
+                    self.assertEqual(prev_sum["total_resolved"], 0)
+                    self.assertEqual(prev_sum["total_hidden"], 0)
+
+                    prev_fp = owner_client.get("/api/evolution/false-positives?status=ALL&view=readonly").json()
+                    self.assertEqual([r["report_id"] for r in prev_fp["reports"]], [fp1["report_id"]])
+                    prev_fb = owner_client.get("/api/evolution/feedback?status=ALL&category=ALL&view=readonly").json()
+                    self.assertEqual([i["feedback_id"] for i in prev_fb["items"]], [feat_id])
+
+                    # Cookie still authenticated after preview! Switching back requires zero login!
+                    self.assertTrue(owner_client.get("/api/our/auth/status").json()["authenticated"])
+
+                    # 3) Unauthenticated visitor matches ?view=readonly identically
+                    anon_sum = anon_client.get("/api/evolution/summary").json()
+                    self.assertEqual(anon_sum, prev_sum)
+                    anon_fp = anon_client.get("/api/evolution/false-positives?status=ALL").json()
+                    self.assertEqual([r["report_id"] for r in anon_fp["reports"]], [fp1["report_id"]])
+                    anon_fb = anon_client.get("/api/evolution/feedback?status=ALL&category=ALL").json()
+                    self.assertEqual([i["feedback_id"] for i in anon_fb["items"]], [feat_id])
+
+                    # 4) Defense-in-depth: hidden evidence & attachments return 404 to unauthenticated visitors
+                    #    and to ?view=readonly, with identical 404 detail as unknown IDs (no existence oracle),
+                    #    while authenticated owner in edit view still receives 200.
+                    r_anon_ev = anon_client.get(f"/api/evolution/false-positives/{fp2['report_id']}/evidence.jpg")
+                    r_miss_ev = anon_client.get("/api/evolution/false-positives/FP-NONEXISTENT/evidence.jpg")
+                    self.assertEqual(r_anon_ev.status_code, 404)
+                    self.assertEqual(r_miss_ev.status_code, 404)
+                    self.assertEqual(r_anon_ev.json()["detail"], r_miss_ev.json()["detail"])
+                    self.assertEqual(
+                        owner_client.get(f"/api/evolution/false-positives/{fp2['report_id']}/evidence.jpg?view=readonly").status_code,
+                        404,
+                    )
+                    self.assertEqual(
+                        owner_client.get(f"/api/evolution/false-positives/{fp2['report_id']}/evidence.jpg").status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        anon_client.get(f"/api/evolution/false-positives/{fp2['report_id']}/attachments/1").status_code,
+                        404,
+                    )
+                    self.assertEqual(
+                        owner_client.get(f"/api/evolution/false-positives/{fp2['report_id']}/attachments/1?view=readonly").status_code,
+                        404,
+                    )
+                    self.assertEqual(
+                        owner_client.get(f"/api/evolution/false-positives/{fp2['report_id']}/attachments/1").status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        anon_client.get(f"/api/evolution/feedback/{bug_id}/attachments/1").status_code,
+                        404,
+                    )
+                    self.assertEqual(
+                        owner_client.get(f"/api/evolution/feedback/{bug_id}/attachments/1?view=readonly").status_code,
+                        404,
+                    )
+                    self.assertEqual(
+                        owner_client.get(f"/api/evolution/feedback/{bug_id}/attachments/1").status_code,
+                        200,
+                    )
+
+                    # 5) Restore visibility -> immediately reappears in read-only lists, counts, and attachments
+                    r_show_bug = owner_client.put(
+                        f"/api/evolution/feedback/{bug_id}/visibility",
+                        json={"hidden_from_readonly": False},
+                    )
+                    self.assertEqual(r_show_bug.status_code, 200)
+                    self.assertFalse(r_show_bug.json()["feedback"]["hidden_from_readonly"])
+                    self.assertEqual(
+                        anon_client.get("/api/evolution/summary").json()["user_feedback"]["by_category"]["BUG"]["total"],
+                        1,
+                    )
+                    self.assertEqual(
+                        anon_client.get(f"/api/evolution/feedback/{bug_id}/attachments/1").status_code,
+                        200,
+                    )
+            finally:
+                api_app._engine._feedback_store = orig_fp
+                api_app._user_feedback_store = orig_fb
+                api_app.reset_all_rate_limiters()
+
 
 if __name__ == "__main__":
     unittest.main()

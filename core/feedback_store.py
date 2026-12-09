@@ -233,6 +233,10 @@ class _BaseEvolutionStore:
                     data["internal_guidance"] = ""
                 if not isinstance(data.get("internal_guidance_updated_at"), str):
                     data["internal_guidance_updated_at"] = None
+                if not isinstance(data.get("hidden_from_readonly"), bool):
+                    data["hidden_from_readonly"] = False
+                if not isinstance(data.get("hidden_from_readonly_updated_at"), str):
+                    data["hidden_from_readonly_updated_at"] = None
                 return data
         except (OSError, json.JSONDecodeError):
             return None
@@ -359,17 +363,37 @@ class _BaseEvolutionStore:
             _atomic_write_json(path, data)
             return data
 
-    def count_summary(self) -> dict[str, Any]:
-        """Count total, status breakdown, and active guidance counts in a single directory pass."""
+    def update_readonly_visibility(self, record_id: str, hidden: bool) -> dict[str, Any]:
+        """Toggle whether an evolution record is hidden from read-only /our views."""
+        if not isinstance(hidden, bool):
+            raise ValueError("hidden_from_readonly 必须为布尔值")
+        with self._lock:
+            found = self._find_by_id_locked(record_id)
+            if found is None:
+                raise KeyError(f"Unknown {self._entity_label}: {record_id}")
+            path, data = found
+            data["hidden_from_readonly"] = hidden
+            data["hidden_from_readonly_updated_at"] = datetime.now().astimezone().isoformat()
+            _atomic_write_json(path, data)
+            return data
+
+    def count_summary(self, *, include_hidden: bool = True) -> dict[str, Any]:
+        """Count total, status breakdown, hidden count, and active guidance counts in a single pass."""
         with self._lock:
             total = 0
+            hidden_count = 0
             by_status = {s: 0 for s in VALID_EVOLUTION_STATUSES}
             with_guidance = 0
             for path in self._iter_files():
                 data = self._read_file(path)
                 if data is None:
                     continue
+                is_hidden = bool(data.get("hidden_from_readonly"))
+                if is_hidden and not include_hidden:
+                    continue
                 total += 1
+                if is_hidden:
+                    hidden_count += 1
                 st = data.get("evolution_status")
                 if st in by_status:
                     by_status[st] += 1
@@ -378,6 +402,7 @@ class _BaseEvolutionStore:
         return {
             "pending": by_status["PENDING"],
             "total": total,
+            "hidden": hidden_count if include_hidden else 0,
             "by_status": by_status,
             "with_guidance": with_guidance,
         }
@@ -448,6 +473,8 @@ class FalsePositiveFeedbackStore(_BaseEvolutionStore):
             "evolution_report_file": None,
             "internal_guidance": "",
             "internal_guidance_updated_at": None,
+            "hidden_from_readonly": False,
+            "hidden_from_readonly_updated_at": None,
             "evidence_image_file": img_filename,
             "attachments": att_metas,
             "reject_reason": reason,
@@ -550,7 +577,13 @@ class FalsePositiveFeedbackStore(_BaseEvolutionStore):
                 rule_thresholds=rule_thresholds,
             )
 
-    def list_reports(self, status: Optional[str] = None, newest_first: bool = True) -> list[dict[str, Any]]:
+    def list_reports(
+        self,
+        status: Optional[str] = None,
+        newest_first: bool = True,
+        *,
+        include_hidden: bool = True,
+    ) -> list[dict[str, Any]]:
         if status is not None and status != "ALL" and status not in VALID_EVOLUTION_STATUSES:
             raise ValueError(f"Invalid status '{status}'; expected one of {VALID_EVOLUTION_STATUSES}")
         with self._lock:
@@ -558,6 +591,8 @@ class FalsePositiveFeedbackStore(_BaseEvolutionStore):
             for path in self._iter_files():
                 data = self._read_file(path)
                 if data is None:
+                    continue
+                if not include_hidden and data.get("hidden_from_readonly"):
                     continue
                 if status and status != "ALL" and data.get("evolution_status") != status:
                     continue
@@ -661,6 +696,8 @@ class UserFeedbackStore(_BaseEvolutionStore):
             "evolution_report_file": None,
             "internal_guidance": "",
             "internal_guidance_updated_at": None,
+            "hidden_from_readonly": False,
+            "hidden_from_readonly_updated_at": None,
             "category": category,
             "title": clean_title,
             "description": clean_desc,
@@ -690,6 +727,7 @@ class UserFeedbackStore(_BaseEvolutionStore):
         status: Optional[str] = None,
         category: Optional[str] = None,
         newest_first: bool = True,
+        include_hidden: bool = True,
     ) -> list[dict[str, Any]]:
         if status is not None and status != "ALL" and status not in VALID_EVOLUTION_STATUSES:
             raise ValueError(f"Invalid status '{status}'; expected one of {VALID_EVOLUTION_STATUSES}")
@@ -701,6 +739,8 @@ class UserFeedbackStore(_BaseEvolutionStore):
             for path in self._iter_files():
                 data = self._read_file(path)
                 if data is None:
+                    continue
+                if not include_hidden and data.get("hidden_from_readonly"):
                     continue
                 if status and status != "ALL" and data.get("evolution_status") != status:
                     continue
@@ -729,16 +769,18 @@ class UserFeedbackStore(_BaseEvolutionStore):
                     _unlink_safe(self._dir, att.get("file"))
             return True
 
-    def count_summary(self) -> dict[str, Any]:
-        """Count total, status breakdown, guidance counts, and per-category stats in one pass."""
+    def count_summary(self, *, include_hidden: bool = True) -> dict[str, Any]:
+        """Count total, status breakdown, hidden count, guidance counts, and per-category stats in one pass."""
         with self._lock:
             total = 0
+            hidden_count = 0
             by_status = {s: 0 for s in VALID_EVOLUTION_STATUSES}
             with_guidance = 0
             by_category: dict[str, dict[str, Any]] = {
                 cat: {
                     "pending": 0,
                     "total": 0,
+                    "hidden": 0,
                     "with_guidance": 0,
                     "by_status": {s: 0 for s in VALID_EVOLUTION_STATUSES},
                 }
@@ -748,7 +790,12 @@ class UserFeedbackStore(_BaseEvolutionStore):
                 data = self._read_file(path)
                 if data is None:
                     continue
+                is_hidden = bool(data.get("hidden_from_readonly"))
+                if is_hidden and not include_hidden:
+                    continue
                 total += 1
+                if is_hidden:
+                    hidden_count += 1
                 st = data.get("evolution_status")
                 cat = data.get("category")
                 has_guid = self._has_active_guidance(data)
@@ -759,6 +806,8 @@ class UserFeedbackStore(_BaseEvolutionStore):
                 if cat in by_category:
                     bucket = by_category[cat]
                     bucket["total"] += 1
+                    if is_hidden:
+                        bucket["hidden"] += 1
                     if st in bucket["by_status"]:
                         bucket["by_status"][st] += 1
                         if st == "PENDING":
@@ -768,6 +817,7 @@ class UserFeedbackStore(_BaseEvolutionStore):
         return {
             "pending": by_status["PENDING"],
             "total": total,
+            "hidden": hidden_count if include_hidden else 0,
             "by_status": by_status,
             "with_guidance": with_guidance,
             "by_category": by_category,

@@ -1,5 +1,6 @@
 (() => {
   const THEME_STORAGE_KEY = "zagent_theme_v1";
+  const PREVIEW_READONLY_STORAGE_KEY = "zagent_our_preview_readonly_v1";
   const VALID_TABS = new Set(["fp", "BUG", "FEATURE", "UX"]);
   const VALID_STATUSES = new Set(["ALL", "PENDING", "NEEDS_HUMAN", "RESOLVED", "REJECTED"]);
 
@@ -62,12 +63,34 @@
     return `${channel}:${id}`;
   }
 
+  function loadSavedPreviewReadonly() {
+    try {
+      return window.localStorage?.getItem(PREVIEW_READONLY_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function persistPreviewReadonly(enabled) {
+    try {
+      if (enabled) {
+        window.localStorage?.setItem(PREVIEW_READONLY_STORAGE_KEY, "1");
+      } else {
+        window.localStorage?.removeItem(PREVIEW_READONLY_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
   const state = {
     authenticated: false,
+    previewReadonly: loadSavedPreviewReadonly(),
     configured: true,
     activeTab: readInitialTab(),
     statusFilter: "ALL",
     trustFilter: "ALL",
+    visibilityFilter: "ALL",
     searchQuery: "",
     summary: null,
     fpRecords: [],
@@ -82,6 +105,18 @@
     toastTimer: null,
     pulseTimer: null,
   };
+
+  function isEditMode() {
+    return Boolean(state.authenticated && !state.previewReadonly);
+  }
+
+  function isReadonlyPreviewMode() {
+    return Boolean(state.authenticated && state.previewReadonly);
+  }
+
+  function getViewQueryParam() {
+    return isReadonlyPreviewMode() ? "view=readonly" : "";
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -173,6 +208,8 @@
       closeStatusModal(true);
       state.loadSeq += 1;
       state.authenticated = false;
+      state.previewReadonly = false;
+      persistPreviewReadonly(false);
       if (status === 503) {
         state.configured = false;
         state.draftGuidance.clear();
@@ -191,6 +228,8 @@
   }
 
   function syncAuthUi({ errorMsg = "" } = {}) {
+    const editMode = isEditMode();
+    const previewMode = isReadonlyPreviewMode();
     const authBar = $("ownerAuthBar");
     const authForm = $("authForm");
     const authUnconf = $("authUnconfigured");
@@ -198,28 +237,46 @@
     const pill = $("btnAuthStatusPill");
     const pillIcon = $("authStatusIcon");
     const pillLabel = $("authStatusLabel");
+    const toggleBtn = $("btnToggleViewMode");
     const logoutBtn = $("btnLogout");
     const settingLink = $("linkGlobalSetting");
     const trustFilterEl = $("trustFilter");
+    const visFilterEl = $("visibilityFilter");
     const kpiGrid = $("kpiGrid");
     const kpiGuidanceCard = $("kpiGuidanceCard");
     const searchInput = $("searchInput");
 
+    // Authenticated users (even in read-only preview) never need the inline token form
     if (authBar) authBar.classList.toggle("hidden", state.authenticated);
-    if (logoutBtn) logoutBtn.classList.toggle("hidden", !state.authenticated);
-    if (settingLink) settingLink.classList.toggle("hidden", !state.authenticated);
-    if (kpiGuidanceCard) kpiGuidanceCard.classList.toggle("hidden", !state.authenticated);
-    if (kpiGrid) kpiGrid.classList.toggle("readonly-mode", !state.authenticated);
+    if (toggleBtn) {
+      toggleBtn.classList.toggle("hidden", !state.authenticated);
+      toggleBtn.classList.toggle("mode-edit-cta", previewMode);
+      toggleBtn.textContent = previewMode ? "✏️ 切回编辑" : "👁 切换只读";
+      toggleBtn.title = previewMode
+        ? "免重新输入口令，一键切回内部编辑模式"
+        : "保持已登录状态，自由切换至只读预览模式（隐藏条目不可见）";
+    }
+    if (logoutBtn) logoutBtn.classList.toggle("hidden", !editMode);
+    if (settingLink) settingLink.classList.toggle("hidden", !editMode);
+    if (kpiGuidanceCard) kpiGuidanceCard.classList.toggle("hidden", !editMode);
+    if (kpiGrid) kpiGrid.classList.toggle("readonly-mode", !editMode);
     if (searchInput) {
-      searchInput.placeholder = state.authenticated
+      searchInput.placeholder = editMode
         ? "搜索 ID、座位、标题、描述、处理建议..."
         : "搜索 ID、座位、标题、描述...";
     }
     if (trustFilterEl) {
-      trustFilterEl.classList.toggle("hidden", !state.authenticated);
-      if (!state.authenticated && state.trustFilter !== "ALL") {
+      trustFilterEl.classList.toggle("hidden", !editMode);
+      if (!editMode && state.trustFilter !== "ALL") {
         state.trustFilter = "ALL";
         trustFilterEl.value = "ALL";
+      }
+    }
+    if (visFilterEl) {
+      visFilterEl.classList.toggle("hidden", !editMode);
+      if (!editMode && state.visibilityFilter !== "ALL") {
+        state.visibilityFilter = "ALL";
+        visFilterEl.value = "ALL";
       }
     }
 
@@ -231,16 +288,19 @@
     }
 
     if (pill) {
-      pill.classList.toggle("unlocked", state.authenticated);
+      pill.classList.toggle("unlocked", editMode);
+      pill.classList.toggle("preview-readonly", previewMode);
       pill.classList.toggle("readonly", !state.authenticated);
-      pill.title = state.authenticated
-        ? "当前已解锁写操作权限"
-        : state.configured
-          ? "点击定位至操作口令输入框"
-          : "服务端尚未配置操作口令，当前仅支持只读浏览";
+      pill.title = editMode
+        ? "当前为内部编辑模式（已授权，可随时免密切换只读）"
+        : previewMode
+          ? "当前为只读预览模式，点击可立即免密切回编辑模式"
+          : state.configured
+            ? "点击定位至操作口令输入框"
+            : "服务端尚未配置操作口令，当前仅支持只读浏览";
     }
-    if (pillIcon) pillIcon.textContent = state.authenticated ? "🔓" : "🔒";
-    if (pillLabel) pillLabel.textContent = state.authenticated ? "已解锁操作" : "只读模式";
+    if (pillIcon) pillIcon.textContent = editMode ? "🔓" : previewMode ? "👁" : "🔒";
+    if (pillLabel) pillLabel.textContent = editMode ? "内部编辑" : previewMode ? "只读预览" : "只读模式";
   }
 
   function focusTokenInput() {
@@ -272,10 +332,11 @@
   }
 
   function getActiveTabAllRecords() {
-    if (state.activeTab === "fp") {
-      return state.fpRecords;
-    }
-    return state.fbRecords.filter((item) => item.category === state.activeTab);
+    const raw =
+      state.activeTab === "fp"
+        ? state.fpRecords
+        : state.fbRecords.filter((item) => item.category === state.activeTab);
+    return isEditMode() ? raw : raw.filter((item) => !item.hidden_from_readonly);
   }
 
   function findRecord(channel, id) {
@@ -286,10 +347,17 @@
   }
 
   function recordMatchesCurrentFilters(rec, tab = state.activeTab) {
+    const editMode = isEditMode();
     if (tab !== "fp" && rec.category !== tab) return false;
+    if (!editMode && rec.hidden_from_readonly) return false;
     if (state.statusFilter !== "ALL" && rec.evolution_status !== state.statusFilter) return false;
     const tr = rec.trust_level === "INTERNAL" ? "INTERNAL" : "EXTERNAL";
-    if (state.authenticated && state.trustFilter !== "ALL" && tr !== state.trustFilter) return false;
+    if (editMode && state.trustFilter !== "ALL" && tr !== state.trustFilter) return false;
+    if (editMode && state.visibilityFilter !== "ALL") {
+      const isHidden = Boolean(rec.hidden_from_readonly);
+      if (state.visibilityFilter === "HIDDEN" && !isHidden) return false;
+      if (state.visibilityFilter === "VISIBLE" && isHidden) return false;
+    }
     if (!state.searchQuery) return true;
     const needle = state.searchQuery.toLowerCase();
     const id = tab === "fp" ? rec.report_id : rec.feedback_id;
@@ -297,7 +365,7 @@
       id,
       rec.evolution_resolution,
       rec.evolution_status,
-      ...(state.authenticated ? [rec.internal_guidance, rec.trust_level] : []),
+      ...(editMode ? [rec.internal_guidance, rec.trust_level] : []),
     ];
     if (tab === "fp") {
       const tk = rec.ticket || {};
@@ -312,16 +380,22 @@
   function renderKpisAndBadges() {
     const sum = state.summary;
     if (!sum) return;
-    const fp = sum.false_positives || { pending: 0, total: 0, by_status: {}, with_guidance: 0 };
-    const fb = sum.user_feedback || { pending: 0, total: 0, by_status: {}, with_guidance: 0, by_category: {} };
+    const editMode = isEditMode();
+    const fp = sum.false_positives || { pending: 0, total: 0, hidden: 0, by_status: {}, with_guidance: 0 };
+    const fb = sum.user_feedback || { pending: 0, total: 0, hidden: 0, by_status: {}, with_guidance: 0, by_category: {} };
     const cats = fb.by_category || {};
 
     $("kpiPending").textContent = String(sum.total_pending ?? 0);
     $("kpiPendingSub").textContent = `误报 ${fp.pending ?? 0} · 用户反馈 ${fb.pending ?? 0}`;
     $("kpiNeedsHuman").textContent = String(sum.total_needs_human ?? 0);
-    $("kpiGuidance").textContent = state.authenticated ? String(sum.total_with_guidance ?? 0) : "0";
+    $("kpiGuidance").textContent = editMode ? String(sum.total_with_guidance ?? 0) : "0";
     $("kpiResolved").textContent = String(sum.total_resolved ?? 0);
-    $("kpiTotalSub").textContent = `历史总记录 ${(fp.total ?? 0) + (fb.total ?? 0)} 条`;
+    const totalAll = (fp.total ?? 0) + (fb.total ?? 0);
+    const totalHidden = editMode ? Number(sum.total_hidden ?? 0) : 0;
+    $("kpiTotalSub").textContent =
+      totalHidden > 0
+        ? `历史总记录 ${totalAll} 条（含 ${totalHidden} 条对只读隐藏）`
+        : `历史总记录 ${totalAll} 条`;
 
     const badgeFmt = (obj) => `${obj?.pending ?? 0} / ${obj?.total ?? 0}`;
     $("tabBadgeFp").textContent = badgeFmt(fp);
@@ -472,8 +546,11 @@
         `</div>`;
     }
 
+    const editMode = isEditMode();
+    const previewMode = isReadonlyPreviewMode();
+    const isHiddenReadonly = Boolean(rec.hidden_from_readonly);
     let guidanceHtml = "";
-    if (state.authenticated && editable) {
+    if (editMode && editable) {
       const chips = (isFp ? QUICK_GUIDANCE_CHIPS.fp : QUICK_GUIDANCE_CHIPS.feedback)
         .map(
           (text) =>
@@ -505,7 +582,7 @@
             `</div>` +
           `</div>` +
         `</div>`;
-    } else if (state.authenticated && hasSavedGuidance) {
+    } else if (editMode && hasSavedGuidance) {
       const roTitle = editable ? "内部处理建议（只读预览）" : "历史内部处理建议（已锁定）";
       guidanceHtml =
         `<div class="guidance-readonly">` +
@@ -518,25 +595,37 @@
     }
 
     let footerActionsHtml = "";
-    if (state.authenticated) {
+    if (editMode) {
+      const visBtn = isHiddenReadonly
+        ? `<button type="button" class="ghost-btn vis-show-btn" data-action="toggle-visibility" data-channel="${channel}" data-id="${escapeHtml(id)}" data-next-hidden="0" ${busy ? "disabled" : ""} title="恢复后，只读模式可见并计入统计">👁 恢复只读显示</button>`
+        : `<button type="button" class="ghost-btn vis-hide-btn" data-action="toggle-visibility" data-channel="${channel}" data-id="${escapeHtml(id)}" data-next-hidden="1" ${busy ? "disabled" : ""} title="隐藏后，只读模式不可见且不计入只读统计，仅内部编辑可见">🙈 对只读隐藏</button>`;
       let triageButtons = "";
       if (status === "PENDING") {
         triageButtons =
+          visBtn +
           `<button type="button" class="ghost-btn warn-ghost" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="NEEDS_HUMAN" ${busy ? "disabled" : ""}>转待人工决策</button>` +
           `<button type="button" class="ghost-btn ok-ghost" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="RESOLVED" ${busy ? "disabled" : ""}>标记已解决</button>` +
           `<button type="button" class="ghost-btn danger-ghost" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="REJECTED" ${busy ? "disabled" : ""}>直接驳回</button>`;
       } else if (status === "NEEDS_HUMAN") {
         triageButtons =
+          visBtn +
           `<button type="button" class="ghost-btn ok-ghost" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="RESOLVED" ${busy ? "disabled" : ""}>标记已解决</button>` +
           `<button type="button" class="ghost-btn danger-ghost" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="REJECTED" ${busy ? "disabled" : ""}>直接驳回</button>`;
       } else {
         triageButtons =
+          visBtn +
           `<button type="button" class="ghost-btn" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="PENDING" ${busy ? "disabled" : ""}>重新打开为待处理 (PENDING)</button>`;
       }
       footerActionsHtml =
         `<div class="card-footer-actions">` +
-          `<span class="footer-hint">${editable ? "人工快捷流转状态：" : "已完结条目如需继续交给 Agent，请先重新打开："}</span>` +
+          `<span class="footer-hint">${editable ? "只读可见性与人工快捷流转：" : "只读可见性控制与重新打开："}</span>` +
           `<div class="triage-btn-group">${triageButtons}</div>` +
+        `</div>`;
+    } else if (previewMode) {
+      footerActionsHtml =
+        `<div class="card-footer-actions readonly-footer">` +
+          `<span class="footer-hint">👁 当前处于只读预览模式（已对只读隐藏的条目不展示也不计入数量）</span>` +
+          `<button type="button" class="ghost-btn mode-edit-cta" data-action="switch-edit-mode">✏️ 切回编辑</button>` +
         `</div>`;
     } else {
       const unlockBtn = state.configured
@@ -549,14 +638,15 @@
         `</div>`;
     }
 
-    const showGuidanceAccent = state.authenticated && hasSavedGuidance;
+    const showGuidanceAccent = editMode && hasSavedGuidance;
 
     return (
-      `<article class="record-card ${showGuidanceAccent ? "has-guidance" : ""}" data-record-key="${escapeHtml(key)}">` +
+      `<article class="record-card ${showGuidanceAccent ? "has-guidance" : ""} ${editMode && isHiddenReadonly ? "is-hidden-readonly" : ""}" data-record-key="${escapeHtml(key)}">` +
         `<div class="record-head">` +
           `<div class="record-badges">` +
             `<span class="status-badge ${stMeta.cls}">${escapeHtml(stMeta.label)}</span>` +
-            (state.authenticated ? `<span class="trust-badge trust-${trust}">${trustLabel}</span>` : "") +
+            (editMode ? `<span class="trust-badge trust-${trust}">${trustLabel}</span>` : "") +
+            (editMode && isHiddenReadonly ? `<span class="vis-badge">🙈 只读已隐藏</span>` : "") +
             (showGuidanceAccent ? `<span class="guid-badge">已附处理建议</span>` : "") +
           `</div>` +
           `<div class="record-id-time mono">` +
@@ -600,7 +690,7 @@
     feed.innerHTML = filtered.map((rec) => renderRecordCard(rec, isFp)).join("");
   }
 
-  function setCardBusyState(channel, id, busy) {
+  function setCardBusyState(channel, id, busy, { mode = "guidance" } = {}) {
     const key = recordKey(channel, id);
     const card = document.querySelector(`.record-card[data-record-key="${CSS.escape(key)}"]`);
     if (!card) return;
@@ -608,9 +698,11 @@
       if (btn.dataset.action === "fill-chip") return;
       btn.disabled = busy;
     });
-    const saveBtn = card.querySelector(`button[data-save-for="${CSS.escape(key)}"]`);
-    if (saveBtn) {
-      saveBtn.textContent = busy ? "保存中..." : "保存处理建议";
+    if (mode === "guidance") {
+      const saveBtn = card.querySelector(`button[data-save-for="${CSS.escape(key)}"]`);
+      if (saveBtn) {
+        saveBtn.textContent = busy ? "保存中..." : "保存处理建议";
+      }
     }
   }
 
@@ -662,7 +754,8 @@
 
   async function refreshSummaryOnly() {
     try {
-      state.summary = await apiJson("/api/evolution/summary");
+      const vq = getViewQueryParam();
+      state.summary = await apiJson(`/api/evolution/summary${vq ? `?${vq}` : ""}`);
     } catch {
       // Keep previous summary if transient refresh fails
     }
@@ -672,11 +765,13 @@
     const seq = ++state.loadSeq;
     state.loadingData = true;
     if (!silent && !state.summary) renderRecords();
+    const vq = getViewQueryParam();
+    const vqAmp = vq ? `&${vq}` : "";
     try {
       const [summary, fpResp, fbResp] = await Promise.all([
-        apiJson("/api/evolution/summary"),
-        apiJson("/api/evolution/false-positives?status=ALL"),
-        apiJson("/api/evolution/feedback?status=ALL&category=ALL"),
+        apiJson(`/api/evolution/summary${vq ? `?${vq}` : ""}`),
+        apiJson(`/api/evolution/false-positives?status=ALL${vqAmp}`),
+        apiJson(`/api/evolution/feedback?status=ALL&category=ALL${vqAmp}`),
       ]);
       if (seq !== state.loadSeq) return false;
       state.summary = summary;
@@ -699,8 +794,73 @@
     }
   }
 
+  async function toggleRecordVisibility(channel, id, nextHidden) {
+    if (!isEditMode()) {
+      focusTokenInput();
+      return;
+    }
+    const key = recordKey(channel, id);
+    if (state.savingKeys.has(key)) return;
+    state.loadSeq += 1;
+    state.savingKeys.add(key);
+    setCardBusyState(channel, id, true, { mode: "visibility" });
+    const base = channel === "fp" ? "/api/evolution/false-positives" : "/api/evolution/feedback";
+    try {
+      const data = await apiJson(`${base}/${encodeURIComponent(id)}/visibility`, {
+        method: "PUT",
+        body: JSON.stringify({ hidden_from_readonly: Boolean(nextHidden) }),
+      });
+      const updated = channel === "fp" ? data.report : data.feedback;
+      updateLocalRecord(channel, updated, { clearDraft: false });
+      await refreshSummaryOnly();
+      renderKpisAndBadges();
+      patchSingleCard(channel, id);
+      showToast(
+        nextHidden
+          ? "已设为对只读隐藏（只读视图不可见且不计入统计，内部编辑仍可见）"
+          : "已恢复对只读显示（只读视图将正常展示并计入统计）"
+      );
+    } catch (err) {
+      if (handleAuthFailure(err.status)) return;
+      showToast(err.message || "更新只读可见性失败");
+      setCardBusyState(channel, id, false, { mode: "visibility" });
+    } finally {
+      state.savingKeys.delete(key);
+      setCardBusyState(channel, id, false, { mode: "visibility" });
+    }
+  }
+
+  async function setReadonlyPreviewMode(enablePreview) {
+    if (!state.authenticated) return;
+    const prev = state.previewReadonly;
+    const next = Boolean(enablePreview);
+    if (prev === next) return;
+    closeStatusModal(true);
+    state.previewReadonly = next;
+    persistPreviewReadonly(next);
+    syncAuthUi();
+    // Immediately strip hidden cards & edit controls when entering read-only preview (no flash on slow network)
+    if (next && state.summary) {
+      renderAll();
+    }
+    const ok = await loadAllData({ silent: true });
+    if (!ok) {
+      state.previewReadonly = prev;
+      persistPreviewReadonly(prev);
+      syncAuthUi();
+      renderAll();
+      showToast("切换视图失败，已恢复先前模式，请稍后重试");
+      return;
+    }
+    showToast(
+      next
+        ? "已切换至只读预览模式（已保持登录，点击「切回编辑」无需重新输入口令）"
+        : "已免密切回内部编辑模式"
+    );
+  }
+
   async function saveGuidance(channel, id, guidanceText) {
-    if (!state.authenticated) {
+    if (!isEditMode()) {
       focusTokenInput();
       return;
     }
@@ -741,7 +901,7 @@
   }
 
   async function reopenWithGuidance(channel, id, guidanceText) {
-    if (!state.authenticated) {
+    if (!isEditMode()) {
       focusTokenInput();
       return;
     }
@@ -784,7 +944,7 @@
   }
 
   function openStatusModal(channel, id, targetStatus, triggerEl = null) {
-    if (!state.authenticated) {
+    if (!isEditMode()) {
       focusTokenInput();
       return;
     }
@@ -927,11 +1087,13 @@
       if ($("tokenInput")) $("tokenInput").value = "";
       resetTokenInputVisibility();
       state.authenticated = true;
+      state.previewReadonly = false;
+      persistPreviewReadonly(false);
       state.configured = true;
       syncAuthUi();
       if (state.summary) renderRecords();
       await loadAllData({ silent: true });
-      showToast("口令验证成功，已解锁操作权限");
+      showToast("口令验证成功，已进入内部编辑模式（可随时免密切换只读）");
     } catch (err) {
       if (err.status === 503) {
         state.configured = false;
@@ -959,12 +1121,14 @@
     if ($("tokenInput")) $("tokenInput").value = "";
     resetTokenInputVisibility();
     state.authenticated = false;
+    state.previewReadonly = false;
+    persistPreviewReadonly(false);
     state.draftGuidance.clear();
     state.savingKeys.clear();
     syncAuthUi();
     if (state.summary) renderRecords();
     await loadAllData({ silent: true });
-    showToast("已切换回只读浏览模式");
+    showToast("已退出登录，恢复为访客只读模式");
   }
 
   function bindEvents() {
@@ -982,7 +1146,14 @@
     $("btnAuthStatusPill")?.addEventListener("click", () => {
       if (!state.authenticated) {
         focusTokenInput();
+      } else if (state.previewReadonly) {
+        void setReadonlyPreviewMode(false);
       }
+    });
+
+    $("btnToggleViewMode")?.addEventListener("click", () => {
+      if (!state.authenticated) return;
+      void setReadonlyPreviewMode(!state.previewReadonly);
     });
 
     $("btnRefreshAll")?.addEventListener("click", async () => {
@@ -991,6 +1162,8 @@
         state.configured = Boolean(st?.configured);
         state.authenticated = Boolean(st?.authenticated);
         if (!state.authenticated) {
+          state.previewReadonly = false;
+          persistPreviewReadonly(false);
           state.draftGuidance.clear();
         }
         syncAuthUi();
@@ -1025,6 +1198,11 @@
 
     $("trustFilter")?.addEventListener("change", (evt) => {
       state.trustFilter = evt.target.value || "ALL";
+      renderRecords();
+    });
+
+    $("visibilityFilter")?.addEventListener("change", (evt) => {
+      state.visibilityFilter = evt.target.value || "ALL";
       renderRecords();
     });
 
@@ -1094,6 +1272,17 @@
 
       if (action === "focus-token") {
         focusTokenInput();
+        return;
+      }
+
+      if (action === "switch-edit-mode") {
+        void setReadonlyPreviewMode(false);
+        return;
+      }
+
+      if (action === "toggle-visibility") {
+        const nextHidden = btn.dataset.nextHidden === "1";
+        void toggleRecordVisibility(channel, id, nextHidden);
         return;
       }
 
@@ -1230,9 +1419,13 @@
       const st = await apiJson("/api/our/auth/status");
       state.configured = Boolean(st?.configured);
       state.authenticated = Boolean(st?.authenticated);
+      if (!state.authenticated) {
+        state.previewReadonly = false;
+      }
       syncAuthUi();
     } catch {
       state.authenticated = false;
+      state.previewReadonly = false;
       syncAuthUi();
     }
     await loadAllData();
