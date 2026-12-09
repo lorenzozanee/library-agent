@@ -1841,6 +1841,7 @@
 
   function renderAll() {
     renderHeaderAndKpi();
+    updatePlayButtonLabel();
     renderCamera();
     renderFloorplan();
     renderTickets();
@@ -2627,11 +2628,63 @@
   }
 
   // ==================== Playback Controls ====================
+  function updatePlayButtonLabel() {
+    const btn = $("btnPlay");
+    if (!btn) return;
+    if (state.playing) {
+      btn.textContent = "⏸ 暂停";
+      btn.title = "暂停播放（再次点击从当前帧继续播放）";
+      return;
+    }
+    btn.textContent = "▶ 播放全天";
+    const atEnd = Boolean(state.snap && state.snap.pos >= state.snap.total_frames - 1);
+    btn.title = atEnd
+      ? "当前已到最后一帧，点击从开头重新播放全天"
+      : state.snap && state.snap.pos > 0
+      ? "从当前中断位置继续播放全天"
+      : "从开头播放全天实景因果回放";
+  }
+
   function stopPlay() {
     state.playing = false;
     if (state.playTimer) clearTimeout(state.playTimer);
     state.playTimer = null;
-    $("btnPlay").textContent = "▶ 播放全天";
+    updatePlayButtonLabel();
+  }
+
+  function startPlay() {
+    if (!state.snap || state.playing) return;
+    state.playing = true;
+    updatePlayButtonLabel();
+
+    // If playback has reached the final frame, restart cleanly from frame #001
+    if (state.snap.pos >= state.snap.total_frames - 1) {
+      const seq = ++state.reqSeq;
+      enqueueReplayMutation(async () => {
+        if (!state.playing || seq !== state.reqSeq) return;
+        try {
+          const snap = await apiJson("/api/replay/jump", {
+            method: "POST",
+            body: JSON.stringify({ pos: 0 }),
+          });
+          if (!state.playing || seq !== state.reqSeq) return;
+          state.snap = snap;
+          renderAll();
+          if (state.modalOpen && state.highlightedSeat) {
+            openSeatModal(state.highlightedSeat);
+          }
+          const ms = Number($("speedSelect").value) || 600;
+          state.playTimer = setTimeout(scheduleNextTick, ms);
+        } catch (err) {
+          console.error("Playback restart from start failed:", err);
+          stopPlay();
+        }
+      });
+      return;
+    }
+
+    // Otherwise resume seamlessly from the current interrupted frame
+    scheduleNextTick();
   }
 
   function scheduleNextTick() {
@@ -2836,9 +2889,7 @@
       if (state.playing) {
         stopPlay();
       } else {
-        state.playing = true;
-        $("btnPlay").textContent = "⏸ 暂停";
-        scheduleNextTick();
+        startPlay();
       }
     });
     $("btnPrev").addEventListener("click", () => jumpTo(Math.max(0, state.snap.pos - 1)));
