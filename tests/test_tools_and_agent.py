@@ -1559,6 +1559,14 @@ class TestToolsAndAgent(unittest.TestCase):
             self.assertNotIn("isRemotePlaying", js_txt)
             self.assertNotIn("playback_epoch", js_txt)
             self.assertNotIn("visibilitychange", js_txt)
+            # Camera local zoom & seat locate auto-zoom wiring
+            self.assertIn('id="cameraZoomLayer"', html_txt)
+            self.assertIn('id="cameraZoomHint"', html_txt)
+            self.assertIn('id="cameraZoomBadge"', html_txt)
+            self.assertIn("initCameraZoomControls", js_txt)
+            self.assertIn("computeSeatCameraFocus", js_txt)
+            self.assertIn("zoomCameraAtNormalizedPoint", js_txt)
+            self.assertIn("resetCameraZoom", js_txt)
         finally:
             api_app._device_sessions.reset()
             api_app._engine.jump_to(orig_pos)

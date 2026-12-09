@@ -22,6 +22,16 @@
     highlightedSeat: null,
     locatedSeat: null,
     locateTimer: null,
+    cameraZoom: {
+      active: false,
+      scale: 1,
+      txPct: 0,
+      tyPct: 0,
+      source: null,
+      seatId: null,
+      pointerType: "mouse",
+    },
+    cameraHoverTimer: null,
     updatingRules: false,
     thresholdDirty: false,
     submittingReview: false,
@@ -667,6 +677,226 @@
     });
   }
 
+  // ==================== Camera Local Zoom & Seat Focus ====================
+  function clearCameraHoverHint() {
+    if (state.cameraHoverTimer) {
+      clearTimeout(state.cameraHoverTimer);
+      state.cameraHoverTimer = null;
+    }
+    const hint = $("cameraZoomHint");
+    if (hint) {
+      hint.classList.add("hidden");
+      hint.textContent = "";
+    }
+  }
+
+  function applyCameraZoom({
+    active = false,
+    scale = 1,
+    txPct = 0,
+    tyPct = 0,
+    source = null,
+    seatId = null,
+    pointerType = "mouse",
+  } = {}) {
+    state.cameraZoom = { active, scale, txPct, tyPct, source, seatId, pointerType };
+    const stage = $("cameraStage");
+    const layer = $("cameraZoomLayer");
+    const badge = $("cameraZoomBadge");
+    if (stage) {
+      stage.classList.toggle("is-zoomed", active);
+    }
+    if (layer) {
+      layer.style.transform = active
+        ? `translate(${txPct.toFixed(3)}%, ${tyPct.toFixed(3)}%) scale(${scale.toFixed(3)})`
+        : "translate(0%, 0%) scale(1)";
+    }
+    if (active) {
+      clearCameraHoverHint();
+    }
+    if (badge) {
+      if (active) {
+        const opHint = pointerType === "touch" || pointerType === "pen" ? "双击恢复" : "单击恢复";
+        const label =
+          source === "locate" && seatId
+            ? `📍 定位放大 ${seatId}（${scale.toFixed(1)}× · ${opHint}）`
+            : `🔍 局部放大 ${scale.toFixed(1)}× · ${opHint}`;
+        badge.textContent = label;
+        badge.classList.remove("hidden");
+      } else {
+        badge.textContent = "";
+        badge.classList.add("hidden");
+      }
+    }
+  }
+
+  function resetCameraZoom() {
+    applyCameraZoom({ active: false });
+  }
+
+  function zoomCameraAtNormalizedPoint(
+    nx,
+    ny,
+    { scale = 2.4, mode = "anchor", source = "manual", seatId = null, pointerType = "mouse" } = {}
+  ) {
+    const cx = Math.max(0, Math.min(1, Number(nx) || 0.5));
+    const cy = Math.max(0, Math.min(1, Number(ny) || 0.5));
+    const z = Math.max(1.2, Math.min(3.2, Number(scale) || 2.4));
+    const minT = -(z - 1) * 100;
+    let txPct;
+    let tyPct;
+    if (mode === "center") {
+      txPct = Math.max(minT, Math.min(0, 50 - z * cx * 100));
+      tyPct = Math.max(minT, Math.min(0, 50 - z * cy * 100));
+    } else {
+      // Expand directly from clicked/tapped point while keeping viewport 100% filled
+      txPct = Math.max(minT, Math.min(0, -(z - 1) * cx * 100));
+      tyPct = Math.max(minT, Math.min(0, -(z - 1) * cy * 100));
+    }
+    applyCameraZoom({ active: true, scale: z, txPct, tyPct, source, seatId, pointerType });
+  }
+
+  function computeSeatCameraFocus(seatId) {
+    const spec = state.meta?.roi_config?.seats?.[seatId];
+    if (!spec) return null;
+    const polys = [];
+    if (Array.isArray(spec.desk_polys)) polys.push(...spec.desk_polys);
+    else if (Array.isArray(spec.desk_poly)) polys.push(spec.desk_poly);
+    if (Array.isArray(spec.person_polys)) polys.push(...spec.person_polys);
+    else if (Array.isArray(spec.seat_poly)) polys.push(spec.seat_poly);
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const poly of polys) {
+      if (!Array.isArray(poly)) continue;
+      for (const pt of poly) {
+        if (!Array.isArray(pt) || pt.length < 2) continue;
+        const x = Number(pt[0]);
+        const y = Number(pt[1]);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      }
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
+    const canvas = $("cameraCanvas");
+    const cw = canvas?.width || 1280;
+    const ch = canvas?.height || 720;
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    const roiW = Math.max(1, maxX - minX);
+    let scale = 2.4;
+    if (roiW < 75) scale = 2.8;
+    else if (roiW > 145) scale = 2.1;
+    return {
+      nx: cx / cw,
+      ny: cy / ch,
+      scale,
+    };
+  }
+
+  function initCameraZoomControls() {
+    const stage = $("cameraStage");
+    if (!stage || stage.dataset.zoomBound === "1") return;
+    stage.dataset.zoomBound = "1";
+
+    let downInfo = null;
+    let lastTouchTap = null;
+
+    stage.addEventListener("pointerenter", (e) => {
+      if (e.pointerType !== "mouse" || state.cameraZoom.active) return;
+      clearCameraHoverHint();
+      state.cameraHoverTimer = setTimeout(() => {
+        state.cameraHoverTimer = null;
+        if (state.cameraZoom.active) return;
+        const hint = $("cameraZoomHint");
+        if (hint) {
+          hint.textContent = "🔍 单击画面局部放大核查";
+          hint.classList.remove("hidden");
+        }
+      }, 1000);
+    });
+
+    stage.addEventListener("pointerleave", () => {
+      clearCameraHoverHint();
+      downInfo = null;
+    });
+
+    stage.addEventListener("pointerdown", (e) => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      if (!e.isPrimary) {
+        downInfo = null;
+        return;
+      }
+      downInfo = { x: e.clientX, y: e.clientY, pointerType: e.pointerType || "mouse" };
+    });
+
+    stage.addEventListener("pointercancel", () => {
+      downInfo = null;
+    });
+
+    stage.addEventListener("pointerup", (e) => {
+      if (!downInfo || !e.isPrimary) return;
+      const start = downInfo;
+      downInfo = null;
+      const dx = e.clientX - start.x;
+      const dy = e.clientY - start.y;
+      const dist = Math.hypot(dx, dy);
+      const pType = e.pointerType || start.pointerType || "mouse";
+
+      const rect = stage.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const nx = (e.clientX - rect.left) / rect.width;
+      const ny = (e.clientY - rect.top) / rect.height;
+
+      if (pType === "mouse") {
+        if (dist > 6) return;
+        clearCameraHoverHint();
+        if (state.cameraZoom.active) {
+          resetCameraZoom();
+        } else {
+          zoomCameraAtNormalizedPoint(nx, ny, {
+            scale: 2.4,
+            mode: "anchor",
+            source: "manual",
+            pointerType: "mouse",
+          });
+        }
+        return;
+      }
+
+      // Touch / pen: double-tap within 320ms & 36px toggles local zoom
+      if (dist > 14) {
+        lastTouchTap = null;
+        return;
+      }
+      const now = Date.now();
+      if (
+        lastTouchTap &&
+        now - lastTouchTap.time <= 320 &&
+        Math.hypot(e.clientX - lastTouchTap.x, e.clientY - lastTouchTap.y) <= 36
+      ) {
+        lastTouchTap = null;
+        if (state.cameraZoom.active) {
+          resetCameraZoom();
+        } else {
+          zoomCameraAtNormalizedPoint(nx, ny, {
+            scale: 2.4,
+            mode: "anchor",
+            source: "manual",
+            pointerType: pType,
+          });
+        }
+      } else {
+        lastTouchTap = { x: e.clientX, y: e.clientY, time: now };
+      }
+    });
+  }
+
   // ==================== Render Camera + Canvas Overlay ====================
   function drawCameraOverlay() {
     const snap = state.snap;
@@ -1161,22 +1391,38 @@
 
     const seatObj = (state.snap.seats || []).find((s) => s.seat_id === seatId);
     const shortId = seatId.split("-").pop();
-    const hasCameraRoi = Boolean(state.meta?.roi_config?.seats?.[seatId]);
+    const roiFocus = computeSeatCameraFocus(seatId);
+    const hasCameraRoi = Boolean(roiFocus);
+
+    if (roiFocus) {
+      const pType = window.matchMedia?.("(pointer: coarse)").matches ? "touch" : "mouse";
+      zoomCameraAtNormalizedPoint(roiFocus.nx, roiFocus.ny, {
+        scale: roiFocus.scale,
+        mode: "center",
+        source: "locate",
+        seatId,
+        pointerType: pType,
+      });
+    } else if (state.cameraZoom.active && state.cameraZoom.source === "locate") {
+      resetCameraZoom();
+    }
 
     requestAnimationFrame(() => {
       const targetCell = document.querySelector(
         `#floorplanGrid .seat-cell[data-seat-id="${CSS.escape(seatId)}"]`
       );
       if (targetCell) {
-        targetCell.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+        targetCell.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
         targetCell.focus({ preventScroll: true });
       } else {
         const panel = document.querySelector(".panel-floorplan");
-        if (panel) panel.scrollIntoView({ behavior: "smooth", block: "center" });
+        if (panel) panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }
     });
 
-    const covHint = seatObj && !hasCameraRoi ? "（该座属盲区/无监控，已在平面图高亮）" : "（平面图与实景画面已同步高亮）";
+    const covHint = seatObj && !hasCameraRoi
+      ? "（该座属盲区/无监控，已在平面图高亮）"
+      : "（平面图已高亮，实景画面同步局部放大）";
     showToast(`📍 已定位 ${seatId}（${shortId} 号座）${covHint}`, 4200);
 
     state.locateTimer = setTimeout(() => {
@@ -1185,6 +1431,13 @@
         state.locatedSeat = null;
         if (!state.modalOpen && state.highlightedSeat === seatId) {
           state.highlightedSeat = null;
+        }
+        if (
+          state.cameraZoom.active &&
+          state.cameraZoom.source === "locate" &&
+          state.cameraZoom.seatId === seatId
+        ) {
+          resetCameraZoom();
         }
         renderFloorplan();
         drawCameraOverlay();
@@ -3147,8 +3400,9 @@
       btn.addEventListener("click", () => jumpTo(Number(btn.dataset.pos)));
     });
 
-    // Read current live server replay state without ever hijacking the shared clock
+    // Read current live server replay state for this device session
     state.snap = await apiJson("/api/replay/state");
+    initCameraZoomControls();
     renderAll();
     startCrossTabSync();
 
@@ -3391,6 +3645,7 @@
         else if (!$("fpRejectModal")?.classList.contains("hidden")) closeFpRejectModal();
         else if (!$("bookingMapModal")?.classList.contains("hidden")) closeBookingMapModal();
         else if (state.modalOpen) closeSeatModal();
+        else if (state.cameraZoom.active) resetCameraZoom();
       }
     });
   }
