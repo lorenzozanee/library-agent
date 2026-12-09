@@ -1651,7 +1651,7 @@ class TestToolsAndAgent(unittest.TestCase):
     def test_c200_power_outlet_distribution_and_query_filter(self) -> None:
         from adapters.c200_replay.seat_profiles import build_c200_seat_profiles
 
-        # 1) Static seat profile contract: right cubicles (001..024) have power; left 6-seat tables (025..108) do not
+        # 1) Static seat profile contract: every C200 East seat has a power outlet
         for source_profiles in (build_c200_seat_profiles(), list(self.engine.seat_profiles.values())):
             self.assertEqual(len(source_profiles), 108)
             by_id = {p["seat_id"]: p for p in source_profiles}
@@ -1661,10 +1661,10 @@ class TestToolsAndAgent(unittest.TestCase):
                 self.assertEqual(by_id[sid]["desk_type"], "单人高隔板卡座")
             for num in range(25, 109):
                 sid = f"LC2-E-{num:03d}"
-                self.assertFalse(by_id[sid]["has_power"], f"{sid} should NOT have power outlet")
+                self.assertTrue(by_id[sid]["has_power"], f"{sid} should have power outlet")
                 self.assertEqual(by_id[sid]["desk_type"], "六人双面长桌")
 
-        # 2) Querying with has_power=True returns only right cubicles tagged with power outlet
+        # 2) Querying with has_power=True only returns seats tagged with power outlet
         res_power = self.registry.execute(
             "reader",
             "query_available_seats",
@@ -1673,10 +1673,9 @@ class TestToolsAndAgent(unittest.TestCase):
         self.assertGreater(res_power["total_matched"], 0)
         for rec in res_power["recommendations"]:
             self.assertTrue(rec["has_power"])
-            self.assertEqual(rec["desk_type"], "单人高隔板卡座")
             self.assertIn("有电源插座", rec["tags"])
 
-        # 3) Long-table seats must never be tagged with power outlet and must be excluded when has_power=True
+        # 3) Long-table seats also carry power outlets and remain eligible when has_power=True
         res_long = self.registry.execute(
             "reader",
             "query_available_seats",
@@ -1684,8 +1683,8 @@ class TestToolsAndAgent(unittest.TestCase):
         )
         self.assertGreater(res_long["total_matched"], 0)
         for rec in res_long["recommendations"]:
-            self.assertFalse(rec["has_power"])
-            self.assertNotIn("有电源插座", rec["tags"])
+            self.assertTrue(rec["has_power"])
+            self.assertIn("有电源插座", rec["tags"])
 
         res_conflict = self.registry.execute(
             "reader",
@@ -1698,8 +1697,11 @@ class TestToolsAndAgent(unittest.TestCase):
                 "limit": 3,
             },
         )
-        self.assertEqual(res_conflict["total_matched"], 0)
-        self.assertEqual(res_conflict["recommendations"], [])
+        self.assertGreater(res_conflict["total_matched"], 0)
+        self.assertTrue(res_conflict["recommendations"])
+        for rec in res_conflict["recommendations"]:
+            self.assertEqual(rec["desk_type"], "六人双面长桌")
+            self.assertTrue(rec["has_power"])
 
         # 4) Deterministic fallback parses power/charging intent into has_power=True
         orch = SeatAgentOrchestrator(self.registry, repo_root=REPO_ROOT)

@@ -42,7 +42,7 @@ class QueryAvailableSeatsInput(BaseModel):
     )
     has_power: Optional[bool] = Field(
         default=None,
-        description="是否要求有电源插座（true 表示仅筛带插座座位；C200东区仅右侧单人高隔板卡座 LC2-E-001~024 配备插座，左侧六人双面长桌 LC2-E-025~108 无插座）。",
+        description="是否要求有电源插座（true 表示仅筛带插座座位；C200东区全部 108 座均配备插座）。",
     )
     quiet_preference: Optional[bool] = Field(
         default=None,
