@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>自进化内部工作台 (/our) · SJTU ZAGENT</title>
   <script src="/theme-init.js?v=1"></script>
-  <link rel="stylesheet" href="/our.css?v=4" />
+  <link rel="stylesheet" href="/our.css?v=5" />
 </head>
 <body>
   <!-- Workbench (Directly accessible in read-only mode; inline token input unlocks operations) -->
@@ -95,7 +95,7 @@
       </section>
 
       <!-- Global KPI Summary -->
-      <section class="kpi-grid" aria-label="自进化队列统计">
+      <section class="kpi-grid readonly-mode" id="kpiGrid" aria-label="自进化队列统计">
         <div class="kpi-card accent-pending">
           <span class="kpi-label">待处理队列（PENDING）</span>
           <strong class="kpi-val mono" id="kpiPending">0</strong>
@@ -106,7 +106,7 @@
           <strong class="kpi-val mono" id="kpiNeedsHuman">0</strong>
           <span class="kpi-sub">可补充建议后一键重新投入待处理</span>
         </div>
-        <div class="kpi-card accent-guidance">
+        <div class="kpi-card accent-guidance hidden" id="kpiGuidanceCard">
           <span class="kpi-label">已附内部处理建议</span>
           <strong class="kpi-val mono" id="kpiGuidance">0</strong>
           <span class="kpi-sub">下次部署前自进化检查自动带回 Agent</span>
@@ -161,7 +161,7 @@
             type="search"
             id="searchInput"
             class="search-input"
-            placeholder="搜索 ID、座位、标题、描述、处理建议..."
+            placeholder="搜索 ID、座位、标题、描述..."
             aria-label="搜索记录"
           />
         </div>
@@ -213,6 +213,6 @@
   <!-- Toast Notification -->
   <div class="toast-banner hidden" id="ourToast" role="status" aria-live="polite"></div>
 
-  <script src="/our.js?v=6"></script>
+  <script src="/our.js?v=7"></script>
 </body>
 </html>

@@ -201,10 +201,20 @@
     const logoutBtn = $("btnLogout");
     const settingLink = $("linkGlobalSetting");
     const trustFilterEl = $("trustFilter");
+    const kpiGrid = $("kpiGrid");
+    const kpiGuidanceCard = $("kpiGuidanceCard");
+    const searchInput = $("searchInput");
 
     if (authBar) authBar.classList.toggle("hidden", state.authenticated);
     if (logoutBtn) logoutBtn.classList.toggle("hidden", !state.authenticated);
     if (settingLink) settingLink.classList.toggle("hidden", !state.authenticated);
+    if (kpiGuidanceCard) kpiGuidanceCard.classList.toggle("hidden", !state.authenticated);
+    if (kpiGrid) kpiGrid.classList.toggle("readonly-mode", !state.authenticated);
+    if (searchInput) {
+      searchInput.placeholder = state.authenticated
+        ? "搜索 ID、座位、标题、描述、处理建议..."
+        : "搜索 ID、座位、标题、描述...";
+    }
     if (trustFilterEl) {
       trustFilterEl.classList.toggle("hidden", !state.authenticated);
       if (!state.authenticated && state.trustFilter !== "ALL") {
@@ -285,10 +295,9 @@
     const id = tab === "fp" ? rec.report_id : rec.feedback_id;
     const parts = [
       id,
-      rec.internal_guidance,
       rec.evolution_resolution,
       rec.evolution_status,
-      ...(state.authenticated ? [rec.trust_level] : []),
+      ...(state.authenticated ? [rec.internal_guidance, rec.trust_level] : []),
     ];
     if (tab === "fp") {
       const tk = rec.ticket || {};
@@ -496,7 +505,7 @@
             `</div>` +
           `</div>` +
         `</div>`;
-    } else if (hasSavedGuidance) {
+    } else if (state.authenticated && hasSavedGuidance) {
       const roTitle = editable ? "内部处理建议（只读预览）" : "历史内部处理建议（已锁定）";
       guidanceHtml =
         `<div class="guidance-readonly">` +
@@ -540,13 +549,15 @@
         `</div>`;
     }
 
+    const showGuidanceAccent = state.authenticated && hasSavedGuidance;
+
     return (
-      `<article class="record-card ${hasSavedGuidance ? "has-guidance" : ""}" data-record-key="${escapeHtml(key)}">` +
+      `<article class="record-card ${showGuidanceAccent ? "has-guidance" : ""}" data-record-key="${escapeHtml(key)}">` +
         `<div class="record-head">` +
           `<div class="record-badges">` +
             `<span class="status-badge ${stMeta.cls}">${escapeHtml(stMeta.label)}</span>` +
             (state.authenticated ? `<span class="trust-badge trust-${trust}">${trustLabel}</span>` : "") +
-            (hasSavedGuidance ? `<span class="guid-badge">已附处理建议</span>` : "") +
+            (showGuidanceAccent ? `<span class="guid-badge">已附处理建议</span>` : "") +
           `</div>` +
           `<div class="record-id-time mono">` +
             `<span>${escapeHtml(id)}</span>` +

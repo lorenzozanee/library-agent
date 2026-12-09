@@ -1165,8 +1165,10 @@ def reset_admin_site_settings(request: Request) -> JSONResponse:
 
 @app.get("/api/evolution/false-positives")
 def list_false_positive_reports(
+    request: Request,
     status: Literal["PENDING", "RESOLVED", "NEEDS_HUMAN", "REJECTED", "ALL"] = Query(default="PENDING"),
 ) -> JSONResponse:
+    is_owner = _is_owner_request_authenticated(request, enforce_header_rate_limit=True)
     with _lock:
         store = _engine.feedback_store
     if store is None:
@@ -1175,6 +1177,17 @@ def list_false_positive_reports(
             headers={"Cache-Control": "no-store"},
         )
     reports = store.list_reports(status=status)
+    if not is_owner:
+        sanitized_reports: list[dict[str, Any]] = []
+        for rep in reports:
+            if rep.get("internal_guidance") or rep.get("internal_guidance_updated_at") is not None:
+                copy_rep = dict(rep)
+                copy_rep["internal_guidance"] = ""
+                copy_rep["internal_guidance_updated_at"] = None
+                sanitized_reports.append(copy_rep)
+            else:
+                sanitized_reports.append(rep)
+        reports = sanitized_reports
     return JSONResponse(
         {"status_filter": status, "count": len(reports), "reports": reports},
         headers={"Cache-Control": "no-store"},
@@ -1369,10 +1382,16 @@ def list_user_feedback(
     if not is_owner:
         sanitized: list[dict[str, Any]] = []
         for it in items:
-            if it.get("contact"):
+            needs_contact = bool(it.get("contact"))
+            needs_guidance = bool(it.get("internal_guidance")) or it.get("internal_guidance_updated_at") is not None
+            if needs_contact or needs_guidance:
                 copy_it = dict(it)
-                copy_it["contact"] = ""
-                copy_it["contact_redacted"] = True
+                if needs_contact:
+                    copy_it["contact"] = ""
+                    copy_it["contact_redacted"] = True
+                if needs_guidance:
+                    copy_it["internal_guidance"] = ""
+                    copy_it["internal_guidance_updated_at"] = None
                 sanitized.append(copy_it)
             else:
                 sanitized.append(it)

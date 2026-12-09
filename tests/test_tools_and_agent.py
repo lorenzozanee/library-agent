@@ -1165,6 +1165,39 @@ class TestToolsAndAgent(unittest.TestCase):
                     self.assertEqual(r_sum["total_with_guidance"], 2)
                     self.assertEqual(r_sum["user_feedback"]["by_category"]["BUG"]["with_guidance"], 1)
 
+                    # Read-only (unauthenticated) list APIs MUST redact internal_guidance & timestamp on both channels
+                    with TestClient(api_app.app) as anon_client:
+                        anon_fp = next(
+                            r
+                            for r in anon_client.get("/api/evolution/false-positives?status=ALL").json()["reports"]
+                            if r["report_id"] == fp_id
+                        )
+                        self.assertEqual(anon_fp["internal_guidance"], "")
+                        self.assertIsNone(anon_fp["internal_guidance_updated_at"])
+                        anon_fb = next(
+                            it
+                            for it in anon_client.get("/api/evolution/feedback?status=ALL").json()["items"]
+                            if it["feedback_id"] == fb_id
+                        )
+                        self.assertEqual(anon_fb["internal_guidance"], "")
+                        self.assertIsNone(anon_fb["internal_guidance_updated_at"])
+
+                    # Authenticated owner still receives full internal_guidance on both channels
+                    auth_fp = next(
+                        r
+                        for r in client.get("/api/evolution/false-positives?status=ALL").json()["reports"]
+                        if r["report_id"] == fp_id
+                    )
+                    self.assertEqual(auth_fp["internal_guidance"], "仅收窄该座 ROI 掩膜，勿放宽全局阈值")
+                    self.assertIsNotNone(auth_fp["internal_guidance_updated_at"])
+                    auth_fb = next(
+                        it
+                        for it in client.get("/api/evolution/feedback?status=ALL").json()["items"]
+                        if it["feedback_id"] == fb_id
+                    )
+                    self.assertEqual(auth_fb["internal_guidance"], "优先修复移动端按钮 flex-wrap")
+                    self.assertIsNotNone(auth_fb["internal_guidance_updated_at"])
+
                     # Clearing guidance resets timestamp and decrements summary counter
                     r_g_clear = client.put(
                         f"/api/evolution/false-positives/{fp_id}/guidance",
