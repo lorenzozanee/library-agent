@@ -3,18 +3,24 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import math
 import os
 import threading
 import time
-from collections import OrderedDict, deque
+from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
@@ -39,6 +45,18 @@ from core.replay_engine import (
     T2_MIN_BOUNDS,
     parse_evidence_ref,
 )
+from core.security import (
+    BASE_SECURITY_HEADERS,
+    DEFAULT_RATE_LIMITER_MAX_KEYS,
+    ROBOTS_TXT_CONTENT,
+    ConcurrencyLimiter,
+    ConcurrencyLimitExceeded,
+    RateLimitExceeded,
+    SlidingWindowRateLimiter,
+    classify_api_rate_tier,
+    is_same_origin_write_allowed,
+    parse_allowed_origins,
+)
 from core.site_settings import SiteSettingsStore
 from tools.registry import AgentRole, ToolRegistry
 
@@ -52,7 +70,10 @@ FEEDBACK_MAX_PER_WINDOW = 5
 FEEDBACK_DAY_WINDOW_SEC = 86400  # 24 hours
 FEEDBACK_MAX_PER_DAY = 20
 FEEDBACK_MAX_PENDING_QUEUE = 200
-_RATE_LIMITER_MAX_KEYS = 4096
+FP_REPORT_RATE_WINDOW_SEC = 600
+FP_REPORT_MAX_PER_WINDOW = 8
+FP_REPORT_MAX_PER_DAY = 30
+_RATE_LIMITER_MAX_KEYS = DEFAULT_RATE_LIMITER_MAX_KEYS
 OUR_SESSION_COOKIE_NAME = "zagent_our_session"
 OUR_SESSION_MAX_AGE_SEC = 60 * 60 * 24 * 365  # 1 year persistent session
 _OUR_SESSION_VERSION = "v1"
@@ -60,10 +81,12 @@ _INVALID_TOKEN_SENTINEL = "\x00__INVALID_INTERNAL_TOKEN__"
 OUR_LOGIN_RATE_WINDOW_SEC = 600
 OUR_LOGIN_MAX_FAILS_PER_WINDOW = 10
 OUR_LOGIN_MAX_FAILS_PER_DAY = 50
+_ALLOWED_CORS_ORIGINS = parse_allowed_origins(os.environ.get("CORS_ALLOW_ORIGINS", ""))
+_ENABLE_API_DOCS = os.environ.get("ENABLE_API_DOCS", "").strip().lower() in ("1", "true", "yes")
 
 
 class _FeedbackRateLimiter:
-    """Thread-safe, O(1)-eviction, memory-bounded per-IP sliding-window limiter."""
+    """FastAPI HTTP-429 adapter over core.security.SlidingWindowRateLimiter."""
 
     def __init__(
         self,
@@ -76,93 +99,62 @@ class _FeedbackRateLimiter:
         window_msg_template: str = "提交过于频繁：{win_min} 分钟内最多提交 {max_per_window} 条反馈，请稍后再试",
         day_msg_template: str = "今日反馈提交已达上限（{max_per_day} 条/24小时），请明日再试",
     ) -> None:
-        self._window_sec = window_sec
-        self._max_per_window = max_per_window
-        self._day_sec = day_sec
-        self._max_per_day = max_per_day
-        self._max_keys = max(1, max_keys)
-        self._window_msg_template = window_msg_template
-        self._day_msg_template = day_msg_template
-        self._lock = threading.Lock()
-        self._hits: OrderedDict[str, deque[float]] = OrderedDict()
+        self._inner = SlidingWindowRateLimiter(
+            window_sec=window_sec,
+            max_per_window=max_per_window,
+            day_sec=day_sec,
+            max_per_day=max_per_day,
+            max_keys=max_keys,
+            window_msg_template=window_msg_template,
+            day_msg_template=day_msg_template,
+        )
 
     def reset(self) -> None:
-        with self._lock:
-            self._hits.clear()
+        self._inner.reset()
 
     def unrecord(self, client_key: str, ts: float) -> None:
-        with self._lock:
-            q = self._hits.get(client_key)
-            if not q:
-                return
-            if q[-1] == ts:
-                q.pop()
-            else:
-                try:
-                    q.remove(ts)
-                except ValueError:
-                    pass
-            if not q:
-                self._hits.pop(client_key, None)
+        self._inner.unrecord(client_key, ts)
 
-    def check_and_record(self, client_key: str, now_ts: float | None = None) -> float:
-        now = time.monotonic() if now_ts is None else now_ts
-        day_cutoff = now - self._day_sec
-        win_cutoff = now - self._window_sec
-        with self._lock:
-            q = self._hits.get(client_key)
-            if q is not None:
-                while q and q[0] <= day_cutoff:
-                    q.popleft()
-                if not q:
-                    self._hits.pop(client_key, None)
-                    q = None
-
-            if q is not None:
-                recent = [ts for ts in q if ts > win_cutoff]
-                if len(recent) >= self._max_per_window:
-                    retry_after = max(1, math.ceil((recent[0] + self._window_sec) - now))
-                    win_min = max(1, round(self._window_sec / 60))
-                    raise HTTPException(
-                        status_code=429,
-                        detail=self._window_msg_template.format(
-                            win_min=win_min, max_per_window=self._max_per_window
-                        ),
-                        headers={"Retry-After": str(retry_after)},
-                    )
-                if len(q) >= self._max_per_day:
-                    retry_after = max(1, math.ceil((q[0] + self._day_sec) - now))
-                    raise HTTPException(
-                        status_code=429,
-                        detail=self._day_msg_template.format(max_per_day=self._max_per_day),
-                        headers={"Retry-After": str(retry_after)},
-                    )
-                q.append(now)
-                self._hits.move_to_end(client_key)
-                return now
-
-            # Evict least-recently-active IP buckets in O(1)
-            while len(self._hits) >= self._max_keys:
-                self._hits.popitem(last=False)
-            self._hits[client_key] = deque([now])
-            return now
+    def check_and_record(
+        self, client_key: str, now_ts: float | None = None, *, multiplier: int = 1
+    ) -> float:
+        try:
+            return self._inner.check_and_record(client_key, now_ts=now_ts, multiplier=multiplier)
+        except RateLimitExceeded as exc:
+            raise HTTPException(
+                status_code=429,
+                detail=exc.detail,
+                headers={"Retry-After": str(exc.retry_after)},
+            ) from exc
 
 
 _TRUSTED_LOCAL_PROXIES = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
 
 
-def _extract_client_ip(request: Request) -> str:
-    host = request.client.host if request.client and request.client.host else "unknown"
+def _get_scope_header(scope: dict[str, Any], name: bytes) -> str:
+    for k, v in scope.get("headers") or ():
+        if k.lower() == name:
+            return v.decode("latin-1").strip()
+    return ""
+
+
+def _extract_client_ip_from_scope(scope: dict[str, Any]) -> str:
+    client = scope.get("client")
+    host = client[0] if isinstance(client, (tuple, list)) and client and client[0] else "unknown"
     if host in _TRUSTED_LOCAL_PROXIES:
-        real_ip = (request.headers.get("x-real-ip") or "").strip()
+        real_ip = _get_scope_header(scope, b"x-real-ip")
         if real_ip:
             return real_ip[:64]
-        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        xff = _get_scope_header(scope, b"x-forwarded-for")
         if xff:
             parts = [p.strip() for p in xff.split(",") if p.strip()]
             if parts:
                 return parts[-1][:64]
-    return host[:64]
+    return str(host)[:64]
+
+
+def _extract_client_ip(request: Request) -> str:
+    return _extract_client_ip_from_scope(request.scope)
 
 
 def _get_configured_internal_token() -> str:
@@ -378,17 +370,213 @@ class _BodySizeLimitMiddleware:
                 await resp(scope, receive, send)
 
 
+def _has_valid_owner_cookie_in_scope(scope: dict[str, Any]) -> bool:
+    expected = _get_configured_owner_token()
+    if not expected:
+        return False
+    raw_cookie = _get_scope_header(scope, b"cookie")
+    if not raw_cookie or OUR_SESSION_COOKIE_NAME not in raw_cookie:
+        return False
+    jar = SimpleCookie()
+    try:
+        jar.load(raw_cookie)
+    except Exception:
+        return False
+    morsel = jar.get(OUR_SESSION_COOKIE_NAME)
+    if morsel is None or not morsel.value:
+        return False
+    return _verify_our_session_cookie(morsel.value, expected)
+
+
+class _SecurityHeadersMiddleware:
+    """Outermost ASGI middleware attaching baseline anti-clickjacking, CSP, and anti-crawl headers."""
+
+    def __init__(self, inner_app: Any) -> None:
+        self.inner_app = inner_app
+        self._header_pairs = [
+            (k.lower().encode("latin-1"), v.encode("latin-1"))
+            for k, v in BASE_SECURITY_HEADERS.items()
+        ]
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.inner_app(scope, receive, send)
+            return
+
+        async def send_with_headers(msg: dict[str, Any]) -> None:
+            if msg.get("type") == "http.response.start":
+                headers = list(msg.get("headers") or ())
+                existing = {k.lower() for k, _ in headers}
+                for k_bytes, v_bytes in self._header_pairs:
+                    if k_bytes not in existing:
+                        headers.append((k_bytes, v_bytes))
+                msg = {**msg, "headers": headers}
+            await send(msg)
+
+        await self.inner_app(scope, receive, send_with_headers)
+
+
+class _SameOriginWriteMiddleware:
+    """Block cross-site state-changing requests (CSRF & cross-origin API leeching) globally."""
+
+    def __init__(self, inner_app: Any, allowed_origins: frozenset[str]) -> None:
+        self.inner_app = inner_app
+        self.allowed_origins = allowed_origins
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or scope.get("method") not in (
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE",
+        ):
+            await self.inner_app(scope, receive, send)
+            return
+
+        host = _get_scope_header(scope, b"host")
+        origin = _get_scope_header(scope, b"origin")
+        sec_fetch_site = _get_scope_header(scope, b"sec-fetch-site")
+        if not is_same_origin_write_allowed(
+            host=host,
+            origin=origin or None,
+            sec_fetch_site=sec_fetch_site or None,
+            allowed_origins=self.allowed_origins,
+        ):
+            resp = JSONResponse(
+                {"detail": "拒绝跨站写操作请求，请从本站页面正常操作"},
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+            await resp(scope, receive, send)
+            return
+
+        await self.inner_app(scope, receive, send)
+
+
+class _GlobalApiRateLimitMiddleware:
+    """Default tiered rate limiter covering every current and future /api/* endpoint."""
+
+    def __init__(self, inner_app: Any, limiters: dict[str, SlidingWindowRateLimiter]) -> None:
+        self.inner_app = inner_app
+        self.limiters = limiters
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.inner_app(scope, receive, send)
+            return
+
+        path = str(scope.get("path") or "")
+        method = str(scope.get("method") or "GET")
+        tier = classify_api_rate_tier(method, path)
+        if tier is None:
+            await self.inner_app(scope, receive, send)
+            return
+
+        client_ip = _extract_client_ip_from_scope(scope)
+        # Never rate-limit loopback health probes used by systemd/deploy verification
+        if path == "/api/health" and client_ip in _TRUSTED_LOCAL_PROXIES:
+            await self.inner_app(scope, receive, send)
+            return
+
+        limiter = self.limiters.get(tier)
+        if limiter is not None:
+            mult = 4 if _has_valid_owner_cookie_in_scope(scope) else 1
+            try:
+                limiter.check_and_record(client_ip, multiplier=mult)
+            except RateLimitExceeded as exc:
+                resp = JSONResponse(
+                    {"detail": exc.detail},
+                    status_code=429,
+                    headers={
+                        "Retry-After": str(exc.retry_after),
+                        "Cache-Control": "no-store",
+                    },
+                )
+                await resp(scope, receive, send)
+                return
+
+        await self.inner_app(scope, receive, send)
+
+
+_api_rate_limiters: dict[str, SlidingWindowRateLimiter] = {
+    "agent": SlidingWindowRateLimiter(
+        window_sec=600,
+        max_per_window=20,
+        day_sec=86400,
+        max_per_day=80,
+        window_msg_template="智能体提问过于频繁：{win_min} 分钟内最多提问 {max_per_window} 次，请稍后再试",
+        day_msg_template="今日智能体对话次数已达上限（{max_per_day} 次/24小时），请明日再试",
+    ),
+    "frames": SlidingWindowRateLimiter(
+        window_sec=60,
+        max_per_window=260,
+        day_sec=600,
+        max_per_day=900,
+        window_msg_template="画面请求频率过高，请稍后再试",
+        day_msg_template="短时间内画面抓取次数过多，已触发防爬取保护，请稍后再试",
+    ),
+    "evidence": SlidingWindowRateLimiter(
+        window_sec=60,
+        max_per_window=80,
+        day_sec=600,
+        max_per_day=300,
+        window_msg_template="证据图请求频率过高，请稍后再试",
+        day_msg_template="短时间内证据图访问过多，已触发防爬取保护，请稍后再试",
+    ),
+    "recompute": SlidingWindowRateLimiter(
+        window_sec=60,
+        max_per_window=20,
+        day_sec=600,
+        max_per_day=120,
+        window_msg_template="切换模型/画源/阈值过于频繁，请稍后再试",
+        day_msg_template="短时间内重算操作次数过多，请稍后再试",
+    ),
+    "replay_ctrl": SlidingWindowRateLimiter(
+        window_sec=60,
+        max_per_window=300,
+        day_sec=600,
+        max_per_day=1500,
+        window_msg_template="回放控制请求过于频繁，请稍后再试",
+        day_msg_template="短时间内回放控制请求过多，请稍后再试",
+    ),
+    "api_write": SlidingWindowRateLimiter(
+        window_sec=60,
+        max_per_window=60,
+        day_sec=600,
+        max_per_day=300,
+        window_msg_template="写入请求过于频繁，请稍后再试",
+        day_msg_template="短时间内写入请求过多，请稍后再试",
+    ),
+    "api_read": SlidingWindowRateLimiter(
+        window_sec=60,
+        max_per_window=180,
+        day_sec=600,
+        max_per_day=1200,
+        window_msg_template="接口查询过于频繁，请稍后再试",
+        day_msg_template="短时间内接口访问过多，已触发防爬取保护，请稍后再试",
+    ),
+}
+_agent_concurrency_limiter = ConcurrencyLimiter(max_per_key=2, max_global=8)
+
 app = FastAPI(
     title="SJTU Library Seat Smart Perception & Agent Demo",
     version="1.0.0",
+    docs_url="/docs" if _ENABLE_API_DOCS else None,
+    redoc_url="/redoc" if _ENABLE_API_DOCS else None,
+    openapi_url="/openapi.json" if _ENABLE_API_DOCS else None,
 )
+# Middleware order (added inner-to-outer; last added executes first):
 app.add_middleware(_BodySizeLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
+app.add_middleware(_GlobalApiRateLimitMiddleware, limiters=_api_rate_limiters)
+app.add_middleware(_SameOriginWriteMiddleware, allowed_origins=_ALLOWED_CORS_ORIGINS)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=sorted(_ALLOWED_CORS_ORIGINS),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Owner-Token", "X-Internal-Token"],
 )
+app.add_middleware(_SecurityHeadersMiddleware)
 
 _lock = threading.RLock()
 _engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
@@ -424,6 +612,14 @@ def _attach_playback_locked(snap: dict[str, Any], *, step_ignored: bool = False)
 _user_feedback_store = UserFeedbackStore(REPO_ROOT / "data/evolution/user_feedback")
 _site_settings = SiteSettingsStore(REPO_ROOT / "data/evolution/site_settings.json")
 _feedback_rate_limiter = _FeedbackRateLimiter()
+_fp_report_rate_limiter = _FeedbackRateLimiter(
+    window_sec=FP_REPORT_RATE_WINDOW_SEC,
+    max_per_window=FP_REPORT_MAX_PER_WINDOW,
+    day_sec=FEEDBACK_DAY_WINDOW_SEC,
+    max_per_day=FP_REPORT_MAX_PER_DAY,
+    window_msg_template="误报驳回过于频繁：{win_min} 分钟内最多提交 {max_per_window} 次，请稍后再试",
+    day_msg_template="今日误报驳回提交已达上限（{max_per_day} 次/24小时），请明日再试",
+)
 _our_login_rate_limiter = _FeedbackRateLimiter(
     window_sec=OUR_LOGIN_RATE_WINDOW_SEC,
     max_per_window=OUR_LOGIN_MAX_FAILS_PER_WINDOW,
@@ -432,6 +628,16 @@ _our_login_rate_limiter = _FeedbackRateLimiter(
     window_msg_template="口令验证失败次数过多：{win_min} 分钟内最多尝试 {max_per_window} 次，请稍后再试",
     day_msg_template="今日口令验证失败已达上限（{max_per_day} 次/24小时），请明日再试",
 )
+
+
+def reset_all_rate_limiters() -> None:
+    """Reset all in-memory rate and concurrency limiters (for test isolation)."""
+    _feedback_rate_limiter.reset()
+    _fp_report_rate_limiter.reset()
+    _our_login_rate_limiter.reset()
+    _agent_concurrency_limiter.reset()
+    for lim in _api_rate_limiters.values():
+        lim.reset()
 _weather = WeatherSunlightCache()
 _registry = ToolRegistry(_engine, _weather, lock=_lock)
 _orchestrator = SeatAgentOrchestrator(_registry, repo_root=REPO_ROOT)
@@ -766,11 +972,28 @@ def review_ticket(ticket_id: str, req: TicketReviewRequest, request: Request) ->
         if req.decision == "FALSE_POSITIVE"
         else "EXTERNAL"
     )
-    decoded_attachments = (
-        _decode_attachment_payloads(req.attachments)
-        if req.decision == "FALSE_POSITIVE" and req.attachments
-        else None
-    )
+    client_ip = _extract_client_ip(request)
+    fp_hit_ts: float | None = None
+    if req.decision == "FALSE_POSITIVE" and trust_level == "EXTERNAL":
+        fp_hit_ts = _fp_report_rate_limiter.check_and_record(client_ip)
+        with _lock:
+            fp_store = _engine.feedback_store
+        if fp_store is not None and fp_store.count_summary()["pending"] >= FEEDBACK_MAX_PENDING_QUEUE:
+            _fp_report_rate_limiter.unrecord(client_ip, fp_hit_ts)
+            raise HTTPException(
+                status_code=429,
+                detail="当前待排查误报工单队列已满，请等待管理员完成本轮处理后再提交",
+            )
+    try:
+        decoded_attachments = (
+            _decode_attachment_payloads(req.attachments)
+            if req.decision == "FALSE_POSITIVE" and req.attachments
+            else None
+        )
+    except HTTPException:
+        if fp_hit_ts is not None:
+            _fp_report_rate_limiter.unrecord(client_ip, fp_hit_ts)
+        raise
     with _lock:
         try:
             tk = _engine.review_ticket(
@@ -782,8 +1005,12 @@ def review_ticket(ticket_id: str, req: TicketReviewRequest, request: Request) ->
                 trust_level=trust_level,
             )
         except KeyError as exc:
+            if fp_hit_ts is not None:
+                _fp_report_rate_limiter.unrecord(client_ip, fp_hit_ts)
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
+            if fp_hit_ts is not None:
+                _fp_report_rate_limiter.unrecord(client_ip, fp_hit_ts)
             msg = str(exc)
             status_code = 409 if ("already closed" in msg or "episode mismatch" in msg) else 400
             raise HTTPException(status_code=status_code, detail=msg) from exc
@@ -1221,32 +1448,60 @@ def get_evolution_summary() -> JSONResponse:
 
 
 @app.post("/api/agent/{role}/chat/stream")
-def stream_agent_chat(role: Literal["reader", "librarian"], req: AgentChatRequest) -> StreamingResponse:
+def stream_agent_chat(
+    role: Literal["reader", "librarian"], req: AgentChatRequest, request: Request
+) -> StreamingResponse:
     agent_role: AgentRole = role
-    with _lock:
-        current_time_iso = _engine.current_time.isoformat()
+    client_ip = _extract_client_ip(request)
+    per_key_cap = 4 if _has_valid_owner_cookie_in_scope(request.scope) else None
+    try:
+        _agent_concurrency_limiter.acquire(client_ip, per_key_override=per_key_cap)
+    except ConcurrencyLimitExceeded as exc:
+        raise HTTPException(
+            status_code=429,
+            detail=exc.detail,
+            headers={"Retry-After": str(exc.retry_after), "Cache-Control": "no-store"},
+        ) from exc
 
-    history_dicts = [{"role": m.role, "content": m.content} for m in req.history]
+    try:
+        with _lock:
+            current_time_iso = _engine.current_time.isoformat()
 
-    def event_gen():
-        for evt in _orchestrator.stream_chat(
-            role=agent_role,
-            user_message=req.message,
-            current_time_iso=current_time_iso,
-            history=history_dicts,
-        ):
-            payload = json.dumps(evt, ensure_ascii=False)
-            yield f"data: {payload}\n\n"
+        history_dicts = [{"role": m.role, "content": m.content} for m in req.history]
 
-    return StreamingResponse(
-        event_gen(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+        def event_gen():
+            released = False
+            try:
+                for evt in _orchestrator.stream_chat(
+                    role=agent_role,
+                    user_message=req.message,
+                    current_time_iso=current_time_iso,
+                    history=history_dicts,
+                ):
+                    payload = json.dumps(evt, ensure_ascii=False)
+                    yield f"data: {payload}\n\n"
+            finally:
+                if not released:
+                    released = True
+                    _agent_concurrency_limiter.release(client_ip)
+
+        return StreamingResponse(
+            event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+    except Exception:
+        _agent_concurrency_limiter.release(client_ip)
+        raise
+
+
+@app.get("/robots.txt", include_in_schema=False)
+def robots_txt() -> PlainTextResponse:
+    return PlainTextResponse(ROBOTS_TXT_CONTENT, media_type="text/plain; charset=utf-8")
 
 
 @app.get("/", include_in_schema=False)
