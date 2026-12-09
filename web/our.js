@@ -1,5 +1,4 @@
 (() => {
-  const INTERNAL_TOKEN_STORAGE_KEY = "zagent_evo_internal_token";
   const THEME_STORAGE_KEY = "zagent_theme_v1";
   const VALID_TABS = new Set(["fp", "BUG", "FEATURE", "UX"]);
   const VALID_STATUSES = new Set(["ALL", "PENDING", "NEEDS_HUMAN", "RESOLVED", "REJECTED"]);
@@ -81,6 +80,7 @@
     statusModalSubmitting: false,
     lightboxTriggerEl: null,
     toastTimer: null,
+    pulseTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -124,22 +124,6 @@
     }, durationMs);
   }
 
-  function readSavedLocalToken() {
-    try {
-      return (window.localStorage?.getItem(INTERNAL_TOKEN_STORAGE_KEY) || "").trim();
-    } catch {
-      return "";
-    }
-  }
-
-  function clearSavedLocalToken() {
-    try {
-      window.localStorage?.removeItem(INTERNAL_TOKEN_STORAGE_KEY);
-    } catch {
-      // Ignore storage access errors
-    }
-  }
-
   function extractErrorDetail(data, status) {
     const d = data?.detail;
     if (typeof d === "string" && d.trim()) return d;
@@ -174,43 +158,87 @@
     return data;
   }
 
+  function resetTokenInputVisibility() {
+    const inp = $("tokenInput");
+    const btn = $("btnToggleTokenVis");
+    if (inp) inp.type = "password";
+    if (btn) {
+      btn.textContent = "显示";
+      btn.setAttribute("aria-pressed", "false");
+    }
+  }
+
   function handleAuthFailure(status) {
     if (status === 401 || status === 503) {
       closeStatusModal(true);
-      closeLightbox();
       state.loadSeq += 1;
-      const feed = $("recordsFeed");
-      if (feed) feed.innerHTML = "";
-      showAuthScreen({
-        configured: status !== 503,
-        errorMsg: status === 401 ? "内部会话已失效或口令已更新，请重新验证口令" : "",
+      state.authenticated = false;
+      if (status === 503) {
+        state.configured = false;
+        state.draftGuidance.clear();
+      }
+      syncAuthUi({
+        errorMsg: status === 401 ? "操作会话已失效或口令已更新，请重新验证口令" : "",
       });
+      renderRecords();
+      void loadAllData({ silent: true });
+      if (status === 401 && state.configured) {
+        focusTokenInput();
+      }
       return true;
     }
     return false;
   }
 
-  function showAuthScreen({ loading = false, configured = true, errorMsg = "" } = {}) {
-    state.authenticated = false;
-    $("workbench")?.classList.add("hidden");
-    $("authScreen")?.classList.remove("hidden");
-    $("authLoading")?.classList.toggle("hidden", !loading);
-    $("authUnconfigured")?.classList.toggle("hidden", loading || configured);
-    $("authForm")?.classList.toggle("hidden", loading || !configured);
-    const errEl = $("authError");
-    if (errEl) {
-      errEl.textContent = errorMsg;
-      errEl.classList.toggle("hidden", !errorMsg);
+  function syncAuthUi({ errorMsg = "" } = {}) {
+    const authBar = $("ownerAuthBar");
+    const authForm = $("authForm");
+    const authUnconf = $("authUnconfigured");
+    const authErr = $("authError");
+    const pill = $("btnAuthStatusPill");
+    const pillIcon = $("authStatusIcon");
+    const pillLabel = $("authStatusLabel");
+    const logoutBtn = $("btnLogout");
+
+    if (authBar) authBar.classList.toggle("hidden", state.authenticated);
+    if (logoutBtn) logoutBtn.classList.toggle("hidden", !state.authenticated);
+
+    if (authUnconf) authUnconf.classList.toggle("hidden", state.authenticated || state.configured);
+    if (authForm) authForm.classList.toggle("hidden", state.authenticated || !state.configured);
+    if (authErr) {
+      authErr.textContent = errorMsg;
+      authErr.classList.toggle("hidden", !errorMsg);
     }
-    if (!loading && configured) {
-      setTimeout(() => $("tokenInput")?.focus(), 40);
+
+    if (pill) {
+      pill.classList.toggle("unlocked", state.authenticated);
+      pill.classList.toggle("readonly", !state.authenticated);
+      pill.title = state.authenticated
+        ? "当前已解锁写操作权限"
+        : state.configured
+          ? "点击定位至操作口令输入框"
+          : "服务端尚未配置操作口令，当前仅支持只读浏览";
     }
+    if (pillIcon) pillIcon.textContent = state.authenticated ? "🔓" : "🔒";
+    if (pillLabel) pillLabel.textContent = state.authenticated ? "已解锁操作" : "只读模式";
   }
 
-  function showWorkbench() {
-    state.authenticated = true;
-    $("authScreen")?.classList.add("hidden");
-    $("workbench")?.classList.remove("hidden");
+  function focusTokenInput() {
+    if (state.authenticated) return;
+    if (!state.configured) {
+      showToast("服务端尚未配置操作口令，当前仅支持只读浏览");
+      return;
+    }
+    const bar = $("ownerAuthBar");
+    if (bar) {
+      bar.scrollIntoView({ behavior: "smooth", block: "center" });
+      bar.classList.remove("pulse-focus");
+      void bar.offsetWidth;
+      bar.classList.add("pulse-focus");
+      if (state.pulseTimer) clearTimeout(state.pulseTimer);
+      state.pulseTimer = setTimeout(() => bar.classList.remove("pulse-focus"), 950);
+    }
+    setTimeout(() => $("tokenInput")?.focus(), 140);
   }
 
   function syncUrlTab(tab) {
@@ -426,7 +454,7 @@
     }
 
     let guidanceHtml = "";
-    if (editable) {
+    if (state.authenticated && editable) {
       const chips = (isFp ? QUICK_GUIDANCE_CHIPS.fp : QUICK_GUIDANCE_CHIPS.feedback)
         .map(
           (text) =>
@@ -459,29 +487,47 @@
           `</div>` +
         `</div>`;
     } else if (hasSavedGuidance) {
+      const roTitle = editable ? "内部处理建议（只读预览）" : "历史内部处理建议（已锁定）";
       guidanceHtml =
         `<div class="guidance-readonly">` +
           `<div class="guidance-head">` +
-            `<span class="guidance-ro-title">历史内部处理建议（已锁定）</span>` +
+            `<span class="guidance-ro-title">${roTitle}</span>` +
             `<span class="guidance-meta mono">${escapeHtml(formatTime(rec.internal_guidance_updated_at))}</span>` +
           `</div>` +
           `<div class="resolution-text guidance-ro-body">${escapeHtml(savedGuidance)}</div>` +
         `</div>`;
     }
 
-    let triageButtons = "";
-    if (status === "PENDING") {
-      triageButtons =
-        `<button type="button" class="ghost-btn warn-ghost" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="NEEDS_HUMAN" ${busy ? "disabled" : ""}>转待人工决策</button>` +
-        `<button type="button" class="ghost-btn ok-ghost" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="RESOLVED" ${busy ? "disabled" : ""}>标记已解决</button>` +
-        `<button type="button" class="ghost-btn danger-ghost" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="REJECTED" ${busy ? "disabled" : ""}>直接驳回</button>`;
-    } else if (status === "NEEDS_HUMAN") {
-      triageButtons =
-        `<button type="button" class="ghost-btn ok-ghost" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="RESOLVED" ${busy ? "disabled" : ""}>标记已解决</button>` +
-        `<button type="button" class="ghost-btn danger-ghost" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="REJECTED" ${busy ? "disabled" : ""}>直接驳回</button>`;
+    let footerActionsHtml = "";
+    if (state.authenticated) {
+      let triageButtons = "";
+      if (status === "PENDING") {
+        triageButtons =
+          `<button type="button" class="ghost-btn warn-ghost" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="NEEDS_HUMAN" ${busy ? "disabled" : ""}>转待人工决策</button>` +
+          `<button type="button" class="ghost-btn ok-ghost" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="RESOLVED" ${busy ? "disabled" : ""}>标记已解决</button>` +
+          `<button type="button" class="ghost-btn danger-ghost" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="REJECTED" ${busy ? "disabled" : ""}>直接驳回</button>`;
+      } else if (status === "NEEDS_HUMAN") {
+        triageButtons =
+          `<button type="button" class="ghost-btn ok-ghost" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="RESOLVED" ${busy ? "disabled" : ""}>标记已解决</button>` +
+          `<button type="button" class="ghost-btn danger-ghost" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="REJECTED" ${busy ? "disabled" : ""}>直接驳回</button>`;
+      } else {
+        triageButtons =
+          `<button type="button" class="ghost-btn" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="PENDING" ${busy ? "disabled" : ""}>重新打开为待处理 (PENDING)</button>`;
+      }
+      footerActionsHtml =
+        `<div class="card-footer-actions">` +
+          `<span class="footer-hint">${editable ? "人工快捷流转状态：" : "已完结条目如需继续交给 Agent，请先重新打开："}</span>` +
+          `<div class="triage-btn-group">${triageButtons}</div>` +
+        `</div>`;
     } else {
-      triageButtons =
-        `<button type="button" class="ghost-btn" data-action="open-status" data-channel="${channel}" data-id="${escapeHtml(id)}" data-target="PENDING" ${busy ? "disabled" : ""}>重新打开为待处理 (PENDING)</button>`;
+      const unlockBtn = state.configured
+        ? `<button type="button" class="ghost-btn unlock-prompt-btn" data-action="focus-token">输入口令解锁</button>`
+        : "";
+      footerActionsHtml =
+        `<div class="card-footer-actions readonly-footer">` +
+          `<span class="footer-hint">🔒 验证内部操作口令后可撰写处理建议与流转状态</span>` +
+          unlockBtn +
+        `</div>`;
     }
 
     return (
@@ -505,10 +551,7 @@
         mediaHtml +
         resolutionHtml +
         guidanceHtml +
-        `<div class="card-footer-actions">` +
-          `<span class="footer-hint">${editable ? "人工快捷流转状态：" : "已完结条目如需继续交给 Agent，请先重新打开："}</span>` +
-          `<div class="triage-btn-group">${triageButtons}</div>` +
-        `</div>` +
+        footerActionsHtml +
       `</article>`
     );
   }
@@ -599,8 +642,8 @@
   async function refreshSummaryOnly() {
     try {
       state.summary = await apiJson("/api/evolution/summary");
-    } catch (err) {
-      handleAuthFailure(err.status);
+    } catch {
+      // Keep previous summary if transient refresh fails
     }
   }
 
@@ -624,13 +667,22 @@
     } catch (err) {
       if (seq !== state.loadSeq) return false;
       state.loadingData = false;
-      if (handleAuthFailure(err.status)) return false;
       showToast(err.message || "加载自进化数据失败");
+      if (!state.summary) {
+        const feed = $("recordsFeed");
+        if (feed) {
+          feed.innerHTML = `<div class="empty-state"><strong>加载失败</strong>${escapeHtml(err.message || "请点击右上角刷新重试")}</div>`;
+        }
+      }
       return false;
     }
   }
 
   async function saveGuidance(channel, id, guidanceText) {
+    if (!state.authenticated) {
+      focusTokenInput();
+      return;
+    }
     const key = recordKey(channel, id);
     if (state.savingKeys.has(key)) return;
     const existing = findRecord(channel, id);
@@ -668,6 +720,10 @@
   }
 
   async function reopenWithGuidance(channel, id, guidanceText) {
+    if (!state.authenticated) {
+      focusTokenInput();
+      return;
+    }
     const key = recordKey(channel, id);
     if (state.savingKeys.has(key)) return;
     const clean = (guidanceText || "").trim();
@@ -707,6 +763,10 @@
   }
 
   function openStatusModal(channel, id, targetStatus, triggerEl = null) {
+    if (!state.authenticated) {
+      focusTokenInput();
+      return;
+    }
     if (state.statusModalSubmitting) return;
     const labelMap = {
       PENDING: "重新打开为待处理（PENDING）",
@@ -826,7 +886,7 @@
     const errEl = $("authError");
     if (!token) {
       if (errEl) {
-        errEl.textContent = "请输入内部访问口令";
+        errEl.textContent = "请输入内部操作口令";
         errEl.classList.remove("hidden");
       }
       $("tokenInput")?.focus();
@@ -844,20 +904,25 @@
         body: JSON.stringify({ token }),
       });
       if ($("tokenInput")) $("tokenInput").value = "";
-      showWorkbench();
-      const loaded = await loadAllData();
-      if (loaded) {
-        showToast("内部身份验证成功，本设备已开启长期免密访问");
-      }
+      resetTokenInputVisibility();
+      state.authenticated = true;
+      state.configured = true;
+      syncAuthUi();
+      if (state.summary) renderRecords();
+      await loadAllData({ silent: true });
+      showToast("口令验证成功，已解锁操作权限");
     } catch (err) {
-      if (errEl) {
+      if (err.status === 503) {
+        state.configured = false;
+        syncAuthUi();
+      } else if (errEl) {
         errEl.textContent = err.message || "口令校验失败";
         errEl.classList.remove("hidden");
       }
     } finally {
       if (btn) {
         btn.disabled = false;
-        btn.textContent = "验证并持久登录";
+        btn.textContent = "验证解锁";
       }
     }
   }
@@ -867,20 +932,18 @@
     try {
       await apiJson("/api/our/auth/logout", { method: "POST" });
     } catch {
-      // Proceed with local cleanup regardless
+      // Proceed with local state lock regardless
     }
-    clearSavedLocalToken();
     closeStatusModal(true);
-    closeLightbox();
-    state.summary = null;
-    state.fpRecords = [];
-    state.fbRecords = [];
+    if ($("tokenInput")) $("tokenInput").value = "";
+    resetTokenInputVisibility();
+    state.authenticated = false;
     state.draftGuidance.clear();
     state.savingKeys.clear();
-    const feed = $("recordsFeed");
-    if (feed) feed.innerHTML = "";
-    showAuthScreen({ configured: state.configured, errorMsg: "" });
-    showToast("已安全退出内部工作台");
+    syncAuthUi();
+    if (state.summary) renderRecords();
+    await loadAllData({ silent: true });
+    showToast("已切换回只读浏览模式");
   }
 
   function bindEvents() {
@@ -895,7 +958,24 @@
       btn.setAttribute("aria-pressed", show ? "true" : "false");
     });
 
+    $("btnAuthStatusPill")?.addEventListener("click", () => {
+      if (!state.authenticated) {
+        focusTokenInput();
+      }
+    });
+
     $("btnRefreshAll")?.addEventListener("click", async () => {
+      try {
+        const st = await apiJson("/api/our/auth/status");
+        state.configured = Boolean(st?.configured);
+        state.authenticated = Boolean(st?.authenticated);
+        if (!state.authenticated) {
+          state.draftGuidance.clear();
+        }
+        syncAuthUi();
+      } catch {
+        // Keep current auth UI if status check fails transiently
+      }
       const ok = await loadAllData({ silent: true });
       if (ok) {
         showToast("已刷新最新自进化队列数据");
@@ -990,6 +1070,11 @@
       const id = btn.dataset.id || "";
       const channel = btn.dataset.channel || (state.activeTab === "fp" ? "fp" : "feedback");
       const key = recordKey(channel, id);
+
+      if (action === "focus-token") {
+        focusTokenInput();
+        return;
+      }
 
       if (action === "fill-chip") {
         const chip = btn.dataset.chip || "";
@@ -1119,46 +1204,17 @@
   async function bootstrap() {
     initThemeToggle();
     bindEvents();
-    showAuthScreen({ loading: true, configured: true });
+    syncAuthUi();
     try {
       const st = await apiJson("/api/our/auth/status");
       state.configured = Boolean(st?.configured);
-      if (!state.configured) {
-        showAuthScreen({ loading: false, configured: false });
-        return;
-      }
-      if (st.authenticated) {
-        showWorkbench();
-        await loadAllData();
-        return;
-      }
-      // Seamless single-entry bridge: if user previously saved token in feedback modal,
-      // exchange it once for a persistent HttpOnly session cookie (then drop plaintext copy).
-      const savedLocal = readSavedLocalToken();
-      if (savedLocal) {
-        try {
-          await apiJson("/api/our/auth/login", {
-            method: "POST",
-            body: JSON.stringify({ token: savedLocal }),
-          });
-          clearSavedLocalToken();
-          showWorkbench();
-          await loadAllData();
-          return;
-        } catch (exchangeErr) {
-          if (exchangeErr.status === 401) {
-            clearSavedLocalToken();
-          }
-        }
-      }
-      showAuthScreen({ loading: false, configured: true });
-    } catch (err) {
-      showAuthScreen({
-        loading: false,
-        configured: true,
-        errorMsg: err.message || "无法连接服务端，请刷新重试",
-      });
+      state.authenticated = Boolean(st?.authenticated);
+      syncAuthUi();
+    } catch {
+      state.authenticated = false;
+      syncAuthUi();
     }
+    await loadAllData();
   }
 
   bootstrap();

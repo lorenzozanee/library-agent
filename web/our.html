@@ -11,83 +11,30 @@
       }
     } catch (e) {}
   </script>
-  <link rel="stylesheet" href="/our.css?v=3" />
+  <link rel="stylesheet" href="/our.css?v=4" />
 </head>
 <body>
-  <!-- Auth Gate (Visible until server session cookie or token is verified) -->
-  <main class="auth-screen" id="authScreen">
-    <section class="auth-card" aria-labelledby="authTitle">
-      <div class="auth-brand">
-        <span class="brand-badge">SJTU · ZAGENT</span>
-        <div class="auth-brand-right">
-          <button
-            type="button"
-            class="theme-toggle-btn"
-            data-theme-toggle
-            aria-pressed="false"
-            aria-label="切换夜间或日间模式"
-            title="切换日间 / 夜间模式"
-          >
-            <span class="theme-toggle-ico" aria-hidden="true">🌙</span>
-            <span class="theme-toggle-label">夜间</span>
-          </button>
-          <span class="internal-pill">INTERNAL · /our</span>
-        </div>
-      </div>
-      <h1 id="authTitle">自进化内部工作台</h1>
-      <p class="auth-sub" id="authSubtitle">
-        仅限团队内部成员进入。输入内部口令并通过校验后，本设备将持久保持免密登录状态，后续访问无需重复输入。
-      </p>
-
-      <div class="auth-loading" id="authLoading">
-        <span class="spinner" aria-hidden="true"></span>
-        <span>正在核验内部会话状态...</span>
-      </div>
-
-      <div class="auth-unconfigured hidden" id="authUnconfigured" role="alert">
-        <strong>服务端尚未配置内部访问口令</strong>
-        <p>请在部署环境 <code>.env</code> 中配置 <code>EVOLUTION_INTERNAL_TOKEN</code> 并重启服务后再访问内部工作台。</p>
-      </div>
-
-      <form class="auth-form hidden" id="authForm" novalidate>
-        <label class="field-label" for="tokenInput">内部访问口令</label>
-        <div class="token-input-wrap">
-          <input
-            type="password"
-            id="tokenInput"
-            class="text-input"
-            maxlength="256"
-            autocomplete="current-password"
-            spellcheck="false"
-            placeholder="请输入团队内部口令（与反馈弹窗内部通道口令一致）"
-            required
-          />
-          <button type="button" class="toggle-eye-btn" id="btnToggleTokenVis" aria-label="显示或隐藏口令" aria-pressed="false">显示</button>
-        </div>
-        <div class="form-error hidden" id="authError" role="alert"></div>
-        <button type="submit" class="primary-btn full-btn" id="btnLoginSubmit">验证并持久登录</button>
-      </form>
-
-      <div class="auth-footer">
-        <a href="/staff" class="link-subtle">← 返回馆员工作台 (/staff)</a>
-        <span class="dot-sep">·</span>
-        <span class="muted-note">公用演示机使用后请点击右上角退出登录</span>
-      </div>
-    </section>
-  </main>
-
-  <!-- Authenticated Workbench -->
-  <div class="workbench hidden" id="workbench">
+  <!-- Workbench (Directly accessible in read-only mode; inline token input unlocks operations) -->
+  <div class="workbench" id="workbench">
     <header class="our-topbar">
       <div class="our-topbar-inner">
         <div class="brand">
           <span class="brand-badge">SJTU · ZAGENT</span>
           <div class="brand-titles">
             <h1>自进化内部工作台 <span class="route-chip mono">/our</span></h1>
-            <p class="subtitle">审阅双通道全量历史 · 为未处理条目撰写内部处理建议（部署前自进化检查自动同步给 Agent）</p>
+            <p class="subtitle">浏览双通道全量历史与证据原图 · 验证操作口令后可撰写处理建议与流转状态</p>
           </div>
         </div>
         <div class="topbar-actions">
+          <button
+            type="button"
+            class="auth-status-pill readonly"
+            id="btnAuthStatusPill"
+            title="点击定位至操作口令输入框"
+          >
+            <span id="authStatusIcon" aria-hidden="true">🔒</span>
+            <span id="authStatusLabel">只读模式</span>
+          </button>
           <button
             type="button"
             class="theme-toggle-btn"
@@ -102,12 +49,56 @@
           </button>
           <a href="/staff" class="ghost-btn">← 馆员工作台</a>
           <button type="button" class="ghost-btn" id="btnRefreshAll">↻ 刷新</button>
-          <button type="button" class="ghost-btn danger-ghost" id="btnLogout">退出登录</button>
+          <button type="button" class="ghost-btn danger-ghost hidden" id="btnLogout">锁定只读</button>
         </div>
       </div>
     </header>
 
     <div class="our-shell">
+      <!-- Inline Operation Token Bar (Shown while in read-only mode) -->
+      <section class="auth-inline-bar" id="ownerAuthBar" aria-label="操作口令验证">
+        <div class="auth-inline-copy">
+          <div class="auth-inline-title">
+            <span class="auth-lock-badge" aria-hidden="true">🔒</span>
+            <strong>当前为只读浏览模式</strong>
+          </div>
+          <p class="auth-inline-sub" id="authInlineSub">
+            可直接查看全量记录、证据原图与处理进度；输入内部操作口令验证后即可撰写处理建议与流转状态。
+          </p>
+        </div>
+
+        <div class="auth-inline-right">
+          <div class="auth-unconfigured hidden" id="authUnconfigured" role="alert">
+            服务端尚未配置操作口令，当前仅支持只读浏览。
+          </div>
+
+          <form class="auth-inline-form" id="authForm" novalidate>
+            <div class="token-input-wrap">
+              <input
+                type="password"
+                id="tokenInput"
+                class="text-input"
+                maxlength="256"
+                autocomplete="new-password"
+                spellcheck="false"
+                placeholder="请输入内部操作口令解锁写操作"
+                aria-label="内部操作口令"
+                required
+              />
+              <button
+                type="button"
+                class="toggle-eye-btn"
+                id="btnToggleTokenVis"
+                aria-label="显示或隐藏口令"
+                aria-pressed="false"
+              >显示</button>
+              <button type="submit" class="primary-btn compact" id="btnLoginSubmit">验证解锁</button>
+            </div>
+            <div class="form-error hidden" id="authError" role="alert"></div>
+          </form>
+        </div>
+      </section>
+
       <!-- Global KPI Summary -->
       <section class="kpi-grid" aria-label="自进化队列统计">
         <div class="kpi-card accent-pending">
@@ -227,6 +218,6 @@
   <!-- Toast Notification -->
   <div class="toast-banner hidden" id="ourToast" role="status" aria-live="polite"></div>
 
-  <script src="/our.js?v=3"></script>
+  <script src="/our.js?v=4"></script>
 </body>
 </html>
