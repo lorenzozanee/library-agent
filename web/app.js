@@ -2702,9 +2702,9 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: text,
-          history: state.chatHistory[role].slice(-12).map((m) => ({
+          history: state.chatHistory[role].slice(-6).map((m) => ({
             role: m.role,
-            content: String(m.content || "").slice(0, 2000),
+            content: String(m.content || "").slice(0, 800),
           })),
         }),
       });

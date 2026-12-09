@@ -109,6 +109,10 @@ class _FeedbackRateLimiter:
             day_msg_template=day_msg_template,
         )
 
+    @property
+    def _hits(self) -> Any:
+        return self._inner._hits
+
     def reset(self) -> None:
         self._inner.reset()
 
@@ -131,30 +135,61 @@ class _FeedbackRateLimiter:
 _TRUSTED_LOCAL_PROXIES = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
 
 
-def _get_scope_header(scope: dict[str, Any], name: bytes) -> str:
-    for k, v in scope.get("headers") or ():
-        if k.lower() == name:
-            return v.decode("latin-1").strip()
-    return ""
+def _get_scope_headers(scope: dict[str, Any], name: bytes) -> list[str]:
+    return [
+        v.decode("latin-1").strip()
+        for k, v in (scope.get("headers") or ())
+        if k.lower() == name
+    ]
 
 
-def _extract_client_ip_from_scope(scope: dict[str, Any]) -> str:
-    client = scope.get("client")
-    host = client[0] if isinstance(client, (tuple, list)) and client and client[0] else "unknown"
+def _get_scope_header(scope: dict[str, Any], name: bytes, *, join_with: str | None = None) -> str:
+    vals = [v for v in _get_scope_headers(scope, name) if v]
+    if not vals:
+        return ""
+    if join_with is not None:
+        return join_with.join(vals)
+    return vals[0]
+
+
+def _resolve_client_ip(host: str, real_ip: str, xff: str) -> str:
     if host in _TRUSTED_LOCAL_PROXIES:
-        real_ip = _get_scope_header(scope, b"x-real-ip")
         if real_ip:
             return real_ip[:64]
-        xff = _get_scope_header(scope, b"x-forwarded-for")
         if xff:
             parts = [p.strip() for p in xff.split(",") if p.strip()]
             if parts:
                 return parts[-1][:64]
-    return str(host)[:64]
+    return host[:64]
+
+
+def _extract_client_ip_from_scope(scope: dict[str, Any]) -> str:
+    client = scope.get("client")
+    host = str(client[0]) if isinstance(client, (tuple, list)) and client and client[0] else "unknown"
+    real_ip = _get_scope_header(scope, b"x-real-ip")
+    xff = _get_scope_header(scope, b"x-forwarded-for", join_with=", ")
+    return _resolve_client_ip(host, real_ip, xff)
+
+
+def _is_https_scope(scope: dict[str, Any]) -> bool:
+    if str(scope.get("scheme") or "").lower() == "https":
+        return True
+    client = scope.get("client")
+    host = str(client[0]) if isinstance(client, (tuple, list)) and client and client[0] else ""
+    if host in _TRUSTED_LOCAL_PROXIES:
+        raw_xfp = _get_scope_header(scope, b"x-forwarded-proto", join_with=", ")
+        if raw_xfp:
+            parts = [p.strip().lower() for p in raw_xfp.split(",") if p.strip()]
+            if parts and parts[-1] == "https":
+                return True
+    return False
 
 
 def _extract_client_ip(request: Request) -> str:
-    return _extract_client_ip_from_scope(request.scope)
+    host = request.client.host if request.client and request.client.host else "unknown"
+    real_ip = (request.headers.get("x-real-ip") or "").strip()
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    return _resolve_client_ip(host, real_ip, xff)
 
 
 def _get_configured_internal_token() -> str:
@@ -374,7 +409,7 @@ def _has_valid_owner_cookie_in_scope(scope: dict[str, Any]) -> bool:
     expected = _get_configured_owner_token()
     if not expected:
         return False
-    raw_cookie = _get_scope_header(scope, b"cookie")
+    raw_cookie = _get_scope_header(scope, b"cookie", join_with="; ")
     if not raw_cookie or OUR_SESSION_COOKIE_NAME not in raw_cookie:
         return False
     jar = SimpleCookie()
@@ -433,14 +468,19 @@ class _SameOriginWriteMiddleware:
             await self.inner_app(scope, receive, send)
             return
 
-        host = _get_scope_header(scope, b"host")
-        origin = _get_scope_header(scope, b"origin")
+        host_vals = [v for v in _get_scope_headers(scope, b"host") if v]
+        origin_vals = [v for v in _get_scope_headers(scope, b"origin") if v]
         sec_fetch_site = _get_scope_header(scope, b"sec-fetch-site")
-        if not is_same_origin_write_allowed(
+        duplicate_conflict = len(set(host_vals)) > 1 or len(set(origin_vals)) > 1
+        host = host_vals[0] if host_vals else ""
+        origin = origin_vals[0] if origin_vals else ""
+        expected_scheme = "https" if _is_https_scope(scope) else "http"
+        if duplicate_conflict or not is_same_origin_write_allowed(
             host=host,
             origin=origin or None,
             sec_fetch_site=sec_fetch_site or None,
             allowed_origins=self.allowed_origins,
+            expected_scheme=expected_scheme,
         ):
             resp = JSONResponse(
                 {"detail": "拒绝跨站写操作请求，请从本站页面正常操作"},
@@ -509,17 +549,17 @@ _api_rate_limiters: dict[str, SlidingWindowRateLimiter] = {
     ),
     "frames": SlidingWindowRateLimiter(
         window_sec=60,
-        max_per_window=260,
+        max_per_window=360,
         day_sec=600,
-        max_per_day=900,
+        max_per_day=1200,
         window_msg_template="画面请求频率过高，请稍后再试",
         day_msg_template="短时间内画面抓取次数过多，已触发防爬取保护，请稍后再试",
     ),
     "evidence": SlidingWindowRateLimiter(
         window_sec=60,
-        max_per_window=80,
+        max_per_window=800,
         day_sec=600,
-        max_per_day=300,
+        max_per_day=2400,
         window_msg_template="证据图请求频率过高，请稍后再试",
         day_msg_template="短时间内证据图访问过多，已触发防爬取保护，请稍后再试",
     ),
@@ -533,9 +573,9 @@ _api_rate_limiters: dict[str, SlidingWindowRateLimiter] = {
     ),
     "replay_ctrl": SlidingWindowRateLimiter(
         window_sec=60,
-        max_per_window=300,
+        max_per_window=360,
         day_sec=600,
-        max_per_day=1500,
+        max_per_day=1800,
         window_msg_template="回放控制请求过于频繁，请稍后再试",
         day_msg_template="短时间内回放控制请求过多，请稍后再试",
     ),
@@ -549,9 +589,9 @@ _api_rate_limiters: dict[str, SlidingWindowRateLimiter] = {
     ),
     "api_read": SlidingWindowRateLimiter(
         window_sec=60,
-        max_per_window=180,
+        max_per_window=360,
         day_sec=600,
-        max_per_day=1200,
+        max_per_day=2400,
         window_msg_template="接口查询过于频繁，请稍后再试",
         day_msg_template="短时间内接口访问过多，已触发防爬取保护，请稍后再试",
     ),
@@ -789,12 +829,12 @@ def _decode_attachment_payloads(
 
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
-    content: str = Field(..., min_length=1, max_length=2000)
+    content: str = Field(..., min_length=1, max_length=800)
 
 
 class AgentChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=1000)
-    history: list[ChatMessage] = Field(default_factory=list, max_length=12)
+    history: list[ChatMessage] = Field(default_factory=list, max_length=6)
 
 
 @app.get("/api/health")
@@ -933,7 +973,7 @@ def get_clean_frame(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
     if not img_path.exists():
         raise HTTPException(status_code=404, detail="Frame image file not found")
-    headers = {"Cache-Control": "no-store"} if source is None else None
+    headers = {"Cache-Control": "no-store"} if source is None else {"Cache-Control": "private, max-age=3600"}
     return FileResponse(str(img_path), media_type="image/jpeg", headers=headers)
 
 
@@ -948,7 +988,7 @@ def get_evidence_crop(
             jpg_bytes = _engine.crop_seat_evidence_jpg(frame_index, seat_id, image_source=source)
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail="Evidence image not found") from exc
-    headers = {"Cache-Control": "no-store"} if source is None else None
+    headers = {"Cache-Control": "no-store"} if source is None else {"Cache-Control": "private, max-age=3600"}
     return Response(content=jpg_bytes, media_type="image/jpeg", headers=headers)
 
 
@@ -1292,7 +1332,12 @@ def create_user_feedback(req: UserFeedbackCreateRequest, request: Request) -> di
                 status_code=429,
                 detail="当前待排查反馈队列已满，请等待管理员完成本轮处理后再提交",
             )
-    decoded_attachments = _decode_attachment_payloads(req.attachments) if req.attachments else None
+    try:
+        decoded_attachments = _decode_attachment_payloads(req.attachments) if req.attachments else None
+    except HTTPException:
+        if hit_ts is not None:
+            _feedback_rate_limiter.unrecord(client_ip, hit_ts)
+        raise
     with _lock:
         context = {
             "zone": "主馆二楼 C200-东区（E）",
@@ -1447,6 +1492,20 @@ def get_evolution_summary() -> JSONResponse:
     )
 
 
+class _GuardedStreamingResponse(StreamingResponse):
+    """StreamingResponse guaranteeing concurrency-slot release even on early/mid-stream disconnect."""
+
+    def __init__(self, content: Any, *, on_close: Any, **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self._on_close = on_close
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_close()
+
+
 @app.post("/api/agent/{role}/chat/stream")
 def stream_agent_chat(
     role: Literal["reader", "librarian"], req: AgentChatRequest, request: Request
@@ -1463,6 +1522,26 @@ def stream_agent_chat(
             headers={"Retry-After": str(exc.retry_after), "Cache-Control": "no-store"},
         ) from exc
 
+    release_lock = threading.Lock()
+    released = False
+    cancel_event = threading.Event()
+    gen_holder: list[Any] = []
+
+    def release_once() -> None:
+        nonlocal released
+        cancel_event.set()
+        with release_lock:
+            if released:
+                return
+            released = True
+        _agent_concurrency_limiter.release(client_ip)
+        if gen_holder:
+            try:
+                gen_holder[0].close()
+            except (ValueError, RuntimeError):
+                # Generator is currently unwinding in threadpool and will exit via cancel_event
+                pass
+
     try:
         with _lock:
             current_time_iso = _engine.current_time.isoformat()
@@ -1470,23 +1549,26 @@ def stream_agent_chat(
         history_dicts = [{"role": m.role, "content": m.content} for m in req.history]
 
         def event_gen():
-            released = False
             try:
                 for evt in _orchestrator.stream_chat(
                     role=agent_role,
                     user_message=req.message,
                     current_time_iso=current_time_iso,
                     history=history_dicts,
+                    cancel_event=cancel_event,
                 ):
+                    if cancel_event.is_set():
+                        break
                     payload = json.dumps(evt, ensure_ascii=False)
                     yield f"data: {payload}\n\n"
             finally:
-                if not released:
-                    released = True
-                    _agent_concurrency_limiter.release(client_ip)
+                release_once()
 
-        return StreamingResponse(
-            event_gen(),
+        gen = event_gen()
+        gen_holder.append(gen)
+        return _GuardedStreamingResponse(
+            gen,
+            on_close=release_once,
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -1495,7 +1577,7 @@ def stream_agent_chat(
             },
         )
     except Exception:
-        _agent_concurrency_limiter.release(client_ip)
+        release_once()
         raise
 
 

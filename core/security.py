@@ -162,9 +162,16 @@ class SlidingWindowRateLimiter:
                     q = None
 
             if q is not None:
-                recent = [ts for ts in q if ts > win_cutoff]
-                if len(recent) >= eff_win_max:
-                    retry_after = max(1, math.ceil((recent[0] + self._window_sec) - now))
+                recent_count = 0
+                oldest_recent = now
+                for ts in reversed(q):
+                    if ts > win_cutoff:
+                        recent_count += 1
+                        oldest_recent = ts
+                    else:
+                        break
+                if recent_count >= eff_win_max:
+                    retry_after = max(1, math.ceil((oldest_recent + self._window_sec) - now))
                     win_min = max(1, round(self._window_sec / 60))
                     raise RateLimitExceeded(
                         self._window_msg_template.format(
@@ -228,7 +235,9 @@ class ConcurrencyLimiter:
     def release(self, client_key: str) -> None:
         with self._lock:
             cur_key = self._per_key.get(client_key, 0)
-            if cur_key <= 1:
+            if cur_key <= 0:
+                return
+            if cur_key == 1:
                 self._per_key.pop(client_key, None)
             else:
                 self._per_key[client_key] = cur_key - 1
@@ -264,32 +273,48 @@ def is_same_origin_write_allowed(
     origin: str | None,
     sec_fetch_site: str | None = None,
     allowed_origins: frozenset[str] = frozenset(),
+    expected_scheme: str | None = None,
 ) -> bool:
     """Block cross-site state-changing requests (CSRF / cross-origin API leeching).
 
     - Rejects explicit `Origin: null` (sandboxed frames / local HTML files).
+    - Rejects malformed origins containing userinfo, path, query, or fragment.
     - Allows origins explicitly listed in `allowed_origins`.
-    - Compares `Origin` hostname + effective port against `Host` header.
+    - Compares `Origin` scheme (when `expected_scheme` is provided), hostname,
+      and effective port against `Host` header.
     - When `Origin` is absent, rejects `Sec-Fetch-Site: cross-site`.
     - Allows requests lacking browser cross-origin headers (same-origin curl/tests).
     """
     raw_origin = (origin or "").strip()
     if raw_origin:
-        if raw_origin.lower() == "null":
+        if raw_origin.lower() == "null" or any(ch.isspace() for ch in raw_origin):
             return False
-        if raw_origin in allowed_origins:
-            return True
         try:
             op = urlparse(raw_origin)
         except ValueError:
             return False
-        if op.scheme not in ("http", "https") or not op.hostname:
+        if (
+            op.scheme not in ("http", "https")
+            or not op.hostname
+            or op.username is not None
+            or op.password is not None
+            or op.path
+            or op.query
+            or op.fragment
+        ):
             return False
         try:
             origin_port = op.port
         except ValueError:
             return False
-        default_port = 443 if op.scheme == "https" else 80
+        norm_origin = f"{op.scheme.lower()}://{op.hostname.lower()}"
+        if origin_port is not None:
+            norm_origin = f"{norm_origin}:{origin_port}"
+        if norm_origin in allowed_origins or raw_origin in allowed_origins:
+            return True
+        if expected_scheme and op.scheme.lower() != expected_scheme.lower():
+            return False
+        default_port = 443 if op.scheme.lower() == "https" else 80
         eff_origin_port = origin_port if origin_port is not None else default_port
         host_parsed = _parse_host_port(host, default_port=default_port)
         if host_parsed is None:
@@ -358,13 +383,22 @@ def parse_allowed_origins(raw: str | None) -> frozenset[str]:
             continue
         parsed = urlparse(origin)
         if (
-            parsed.scheme in ("http", "https")
+            parsed.scheme.lower() in ("http", "https")
             and parsed.hostname
+            and parsed.username is None
+            and parsed.password is None
             and not parsed.path
             and not parsed.query
             and not parsed.fragment
         ):
-            out.add(origin)
+            try:
+                port = parsed.port
+            except ValueError:
+                continue
+            norm = f"{parsed.scheme.lower()}://{parsed.hostname.lower()}"
+            if port is not None:
+                norm = f"{norm}:{port}"
+            out.add(norm)
     return frozenset(out)
 
 

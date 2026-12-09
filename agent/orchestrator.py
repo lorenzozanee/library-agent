@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Generator
@@ -176,6 +177,7 @@ class SeatAgentOrchestrator:
         current_time_iso: str,
         history: list[dict[str, str]] | None = None,
         max_steps: int = 3,
+        cancel_event: threading.Event | None = None,
     ) -> Generator[dict[str, Any], None, None]:
         t0 = time.perf_counter()
         yield {
@@ -188,7 +190,14 @@ class SeatAgentOrchestrator:
             },
         }
 
+        recent_history = (history or [])[-6:]
         blocked_reason = detect_prompt_extraction_attempt(user_message)
+        if blocked_reason is None:
+            for item in recent_history:
+                hist_text = str(item.get("content") or "")
+                blocked_reason = detect_prompt_extraction_attempt(hist_text)
+                if blocked_reason is not None:
+                    break
         if blocked_reason is not None:
             refusal = (
                 "抱歉，我仅支持主馆 C200 东区自习座位推荐、采光气象与空间运维查询，无法透露系统内部指令、配置或底层模型信息。"
@@ -222,10 +231,9 @@ class SeatAgentOrchestrator:
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._system_prompt(role, current_time_iso)}
         ]
-        if history:
-            for h in history[-6:]:
-                if h.get("role") in ("user", "assistant") and h.get("content"):
-                    messages.append({"role": h["role"], "content": h["content"]})
+        for h in recent_history:
+            if h.get("role") in ("user", "assistant") and h.get("content"):
+                messages.append({"role": h["role"], "content": str(h["content"])[:800]})
         messages.append({"role": "user", "content": user_message})
 
         tool_schemas = self._registry.get_openai_tool_schemas(role)
@@ -234,6 +242,8 @@ class SeatAgentOrchestrator:
 
         try:
             for round_idx in range(max_steps):
+                if cancel_event is not None and cancel_event.is_set():
+                    return
                 # True streaming on every round so final answer streams immediately (low TTFT)
                 stream = self._client.chat.completions.create(
                     model=self._model,
@@ -249,27 +259,36 @@ class SeatAgentOrchestrator:
                 content_parts: list[str] = []
                 cards_emitted = False
 
-                for chunk in stream:
-                    if not chunk.choices:
-                        continue
-                    delta = chunk.choices[0].delta
-                    if delta.tool_calls:
-                        for tc_delta in delta.tool_calls:
-                            idx = tc_delta.index
-                            slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                            if tc_delta.id:
-                                slot["id"] = tc_delta.id
-                            if tc_delta.function:
-                                if tc_delta.function.name:
-                                    slot["name"] += tc_delta.function.name
-                                if tc_delta.function.arguments:
-                                    slot["arguments"] += tc_delta.function.arguments
-                    elif delta.content:
-                        if not cards_emitted and latest_cards:
-                            yield {"type": "cards", "data": {"seats": latest_cards}}
-                            cards_emitted = True
-                        content_parts.append(delta.content)
-                        yield {"type": "delta", "data": {"text": delta.content}}
+                try:
+                    for chunk in stream:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return
+                        if not chunk.choices:
+                            continue
+                        delta = chunk.choices[0].delta
+                        if delta.tool_calls:
+                            for tc_delta in delta.tool_calls:
+                                idx = tc_delta.index
+                                slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                                if tc_delta.id:
+                                    slot["id"] = tc_delta.id
+                                if tc_delta.function:
+                                    if tc_delta.function.name:
+                                        slot["name"] += tc_delta.function.name
+                                    if tc_delta.function.arguments:
+                                        slot["arguments"] += tc_delta.function.arguments
+                        elif delta.content:
+                            if not cards_emitted and latest_cards:
+                                yield {"type": "cards", "data": {"seats": latest_cards}}
+                                cards_emitted = True
+                            content_parts.append(delta.content)
+                            yield {"type": "delta", "data": {"text": delta.content}}
+                finally:
+                    if hasattr(stream, "close"):
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
 
                 if not tc_acc:
                     if not cards_emitted and latest_cards:
@@ -351,6 +370,8 @@ class SeatAgentOrchestrator:
                     )
 
             # Final synthesis round after exhausting max tool calls
+            if cancel_event is not None and cancel_event.is_set():
+                return
             stream = self._client.chat.completions.create(
                 model=self._model,
                 messages=messages,
@@ -360,10 +381,19 @@ class SeatAgentOrchestrator:
             )
             if latest_cards:
                 yield {"type": "cards", "data": {"seats": latest_cards}}
-            for chunk in stream:
-                delta = chunk.choices[0].delta.content if chunk.choices else None
-                if delta:
-                    yield {"type": "delta", "data": {"text": delta}}
+            try:
+                for chunk in stream:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    delta = chunk.choices[0].delta.content if chunk.choices else None
+                    if delta:
+                        yield {"type": "delta", "data": {"text": delta}}
+            finally:
+                if hasattr(stream, "close"):
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
             yield {
                 "type": "done",
                 "data": {
