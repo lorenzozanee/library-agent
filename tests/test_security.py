@@ -174,6 +174,17 @@ class TestApiAndAgentSecurityIntegration(unittest.TestCase):
             self.assertIn("frame-ancestors 'none'", resp.headers.get("content-security-policy", ""))
             self.assertIsNone(resp.headers.get("strict-transport-security"))
 
+        # Enforce zero inline <script> across all current and future HTML templates in web/
+        import re as _re
+        for html_file in sorted(api_app.WEB_DIR.glob("*.html")):
+            content = html_file.read_text(encoding="utf-8")
+            inline_scripts = _re.findall(r"<script(?![^>]*\bsrc=)[^>]*>", content, flags=_re.I)
+            self.assertEqual(
+                inline_scripts,
+                [],
+                f"{html_file.name} must not contain inline <script> under strict CSP",
+            )
+
     def test_cors_closed_and_cross_site_writes_blocked(self) -> None:
         from fastapi.testclient import TestClient
         from api import app as api_app

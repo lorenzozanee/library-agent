@@ -1363,14 +1363,16 @@ class TestToolsAndAgent(unittest.TestCase):
             self.assertEqual(r.status_code, 200)
             self.assertIn("id=\"btnClearFeedbackDraft\"", r.text)
             self.assertIn("id=\"btnThemeToggle\"", r.text)
-            self.assertIn("zagent_theme_v1", r.text)
+            self.assertRegex(r.text, r"/theme-init\.js\?v=\d+")
+            self.assertNotIn("<script>", r.text)
             self.assertRegex(r.text, r"/app\.js\?v=\d+")
             self.assertRegex(r.text, r"/styles\.css\?v=\d+")
             self.assertIn("找有插座连坐2h", r.text)
         our_resp = client.get("/our")
         self.assertEqual(our_resp.status_code, 200)
         self.assertIn("data-theme-toggle", our_resp.text)
-        self.assertIn("zagent_theme_v1", our_resp.text)
+        self.assertRegex(our_resp.text, r"/theme-init\.js\?v=\d+")
+        self.assertNotIn("<script>", our_resp.text)
         self.assertIn('id="ownerAuthBar"', our_resp.text)
         self.assertIn('id="btnAuthStatusPill"', our_resp.text)
         self.assertNotIn("仅限你", our_resp.text)
@@ -1388,6 +1390,9 @@ class TestToolsAndAgent(unittest.TestCase):
         self.assertEqual(our_js_resp.status_code, 200)
         self.assertIn("zagent_theme_v1", our_js_resp.text)
         self.assertIn("function initThemeToggle()", our_js_resp.text)
+        theme_init_resp = client.get("/theme-init.js")
+        self.assertEqual(theme_init_resp.status_code, 200)
+        self.assertIn("zagent_theme_v1", theme_init_resp.text)
 
     def test_c200_power_outlet_distribution_and_query_filter(self) -> None:
         from adapters.c200_replay.seat_profiles import build_c200_seat_profiles

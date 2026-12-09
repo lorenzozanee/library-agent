@@ -2708,7 +2708,18 @@
           })),
         }),
       });
-      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok || !res.body) {
+        let detail = "";
+        try {
+          const errBody = await res.json();
+          if (typeof errBody?.detail === "string") {
+            detail = errBody.detail;
+          }
+        } catch {
+          // Ignore non-JSON error body
+        }
+        throw new Error(detail ? detail : `HTTP ${res.status}`);
+      }
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder("utf-8");
