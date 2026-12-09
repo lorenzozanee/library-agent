@@ -621,16 +621,11 @@ app.add_middleware(_SecurityHeadersMiddleware)
 _lock = threading.RLock()
 _engine = LibraryReplayEngine.for_c200_demo(REPO_ROOT)
 
-PLAYBACK_LEASE_TTL_SEC = 5.0
 _playback_epoch: int = 0
 _playback_active: bool = False
-_playback_last_touch_mono: float = 0.0
 
 
 def _playback_status_locked() -> dict[str, Any]:
-    global _playback_active
-    if _playback_active and (time.monotonic() - _playback_last_touch_mono) > PLAYBACK_LEASE_TTL_SEC:
-        _playback_active = False
     return {"active": _playback_active, "epoch": _playback_epoch}
 
 
@@ -881,7 +876,7 @@ def get_replay_state() -> dict[str, Any]:
 
 @app.post("/api/replay/play")
 def start_shared_playback(req: PlayRequest | None = None) -> dict[str, Any]:
-    global _playback_epoch, _playback_active, _playback_last_touch_mono
+    global _playback_epoch, _playback_active
     restart = True if req is None else req.restart_if_at_end
     with _lock:
         snap = _engine.get_snapshot()
@@ -889,7 +884,6 @@ def start_shared_playback(req: PlayRequest | None = None) -> dict[str, Any]:
             snap = _engine.jump_to(0)
         _playback_epoch += 1
         _playback_active = True
-        _playback_last_touch_mono = time.monotonic()
         return _attach_playback_locked(snap)
 
 
@@ -903,13 +897,11 @@ def pause_shared_playback() -> dict[str, Any]:
 @app.post("/api/replay/jump")
 def jump_replay(req: JumpRequest) -> dict[str, Any]:
     with _lock:
-        _stop_shared_playback_locked()
         return _attach_playback_locked(_engine.jump_to(req.pos))
 
 
 @app.post("/api/replay/step")
 def step_replay(req: StepRequest) -> dict[str, Any]:
-    global _playback_last_touch_mono
     with _lock:
         if req.playback_epoch is not None:
             status = _playback_status_locked()
@@ -918,10 +910,7 @@ def step_replay(req: StepRequest) -> dict[str, Any]:
             snap = _engine.step(req.delta)
             if snap["pos"] >= snap["total_frames"] - 1:
                 _stop_shared_playback_locked()
-            else:
-                _playback_last_touch_mono = time.monotonic()
             return _attach_playback_locked(snap)
-        _stop_shared_playback_locked()
         return _attach_playback_locked(_engine.step(req.delta))
 
 
@@ -929,7 +918,6 @@ def step_replay(req: StepRequest) -> dict[str, Any]:
 def switch_vision_model(req: ModelSwitchRequest) -> dict[str, Any]:
     with _lock:
         try:
-            _stop_shared_playback_locked()
             return _attach_playback_locked(_engine.switch_model(req.model))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -939,7 +927,6 @@ def switch_vision_model(req: ModelSwitchRequest) -> dict[str, Any]:
 def switch_vision_image_source(req: ImageSourceSwitchRequest) -> dict[str, Any]:
     with _lock:
         try:
-            _stop_shared_playback_locked()
             return _attach_playback_locked(_engine.switch_image_source(req.image_source))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -949,7 +936,6 @@ def switch_vision_image_source(req: ImageSourceSwitchRequest) -> dict[str, Any]:
 def update_replay_rules(req: RuleThresholdsRequest) -> dict[str, Any]:
     with _lock:
         try:
-            _stop_shared_playback_locked()
             return _attach_playback_locked(
                 _engine.update_rule_thresholds(
                     t1_min=req.t1_min,

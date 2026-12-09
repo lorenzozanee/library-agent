@@ -593,7 +593,6 @@
     if (state.updatingRules) return;
     state.updatingRules = true;
     setThresholdControlsDisabled(true);
-    stopPlay();
     const seq = ++state.reqSeq;
     enqueueReplayMutation(async () => {
       try {
@@ -2857,16 +2856,18 @@
   function stopPlay({ broadcast = false } = {}) {
     state.playing = false;
     state.playEpoch = null;
+    state.playLoopId = (state.playLoopId || 0) + 1;
     if (state.playTimer) clearTimeout(state.playTimer);
     state.playTimer = null;
     const seq = ++state.reqSeq;
+    const loopId = state.playLoopId;
     if (broadcast && state.snap && state.snap.playback) {
       state.snap = { ...state.snap, playback: { ...state.snap.playback, active: false } };
     }
     updatePlayButtonLabel();
     if (broadcast) {
       enqueueReplayMutation(async () => {
-        if (seq !== state.reqSeq) return;
+        if (loopId !== state.playLoopId) return;
         try {
           const snap = await apiJson("/api/replay/pause", {
             method: "POST",
@@ -2889,17 +2890,18 @@
     state.playTimer = null;
     state.playing = true;
     state.playEpoch = null;
+    state.playLoopId = (state.playLoopId || 0) + 1;
+    const loopId = state.playLoopId;
     updatePlayButtonLabel();
 
-    const seq = ++state.reqSeq;
     enqueueReplayMutation(async () => {
-      if (!state.playing || seq !== state.reqSeq) return;
+      if (!state.playing || loopId !== state.playLoopId) return;
       try {
         const snap = await apiJson("/api/replay/play", {
           method: "POST",
           body: JSON.stringify({ restart_if_at_end: true }),
         });
-        if (!state.playing || seq !== state.reqSeq) return;
+        if (!state.playing || loopId !== state.playLoopId) return;
         const epoch = snap.playback && typeof snap.playback.epoch === "number" ? snap.playback.epoch : null;
         if (epoch === null || !snap.playback?.active) {
           state.snap = snap;
@@ -2926,7 +2928,7 @@
         }
       } catch (err) {
         console.error("Playback start failed:", err);
-        if (seq === state.reqSeq) stopPlay({ broadcast: false });
+        if (loopId === state.playLoopId) stopPlay({ broadcast: false });
       }
     });
   }
@@ -2940,15 +2942,15 @@
       return;
     }
     const epoch = state.playEpoch;
-    const seq = ++state.reqSeq;
+    const loopId = state.playLoopId;
     enqueueReplayMutation(async () => {
-      if (!state.playing || seq !== state.reqSeq || epoch !== state.playEpoch) return;
+      if (!state.playing || loopId !== state.playLoopId || epoch !== state.playEpoch) return;
       try {
         const snap = await apiJson("/api/replay/step", {
           method: "POST",
           body: JSON.stringify({ delta: 1, playback_epoch: epoch }),
         });
-        if (!state.playing || seq !== state.reqSeq || epoch !== state.playEpoch) return;
+        if (!state.playing || loopId !== state.playLoopId || epoch !== state.playEpoch) return;
         state.snap = snap;
         if (
           snap.step_ignored ||
@@ -2966,13 +2968,15 @@
         state.playTimer = setTimeout(scheduleNextTick, ms);
       } catch (err) {
         console.error("Playback step failed:", err);
-        if (seq === state.reqSeq) stopPlay({ broadcast: false });
+        if (state.playing && loopId === state.playLoopId && epoch === state.playEpoch) {
+          const ms = Number($("speedSelect").value) || 600;
+          state.playTimer = setTimeout(scheduleNextTick, Math.max(ms, 1500));
+        }
       }
     });
   }
 
   function jumpTo(pos) {
-    stopPlay();
     const seq = ++state.reqSeq;
     enqueueReplayMutation(async () => {
       if (seq !== state.reqSeq) return;
@@ -2994,7 +2998,6 @@
   }
 
   function switchVisionModel(modelName) {
-    stopPlay();
     const seq = ++state.reqSeq;
     enqueueReplayMutation(async () => {
       if (seq !== state.reqSeq) return;
@@ -3017,7 +3020,6 @@
 
   function switchImageSource(sourceName) {
     if (!sourceName) return;
-    stopPlay();
     const seq = ++state.reqSeq;
     enqueueReplayMutation(async () => {
       if (seq !== state.reqSeq) return;
@@ -3152,36 +3154,7 @@
     });
     $("btnPrev").addEventListener("click", () => jumpTo(Math.max(0, state.snap.pos - 1)));
     $("btnNext").addEventListener("click", () => jumpTo(Math.min(state.snap.total_frames - 1, state.snap.pos + 1)));
-    $("frameSlider").addEventListener("input", () => {
-      if (state.playing || isRemotePlaying()) {
-        stopPlay({ broadcast: true });
-      }
-    });
     $("frameSlider").addEventListener("change", (e) => jumpTo(Number(e.target.value)));
-
-    // Pause automatically when a playing tab goes hidden or unloads so background tabs never advance the shared clock
-    const pauseIfLocallyPlaying = () => {
-      if (!state.playing) return;
-      stopPlay({ broadcast: false });
-      try {
-        if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
-          navigator.sendBeacon("/api/replay/pause", new Blob(["{}"], { type: "application/json" }));
-        } else {
-          fetch("/api/replay/pause", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: "{}",
-            keepalive: true,
-          }).catch(() => {});
-        }
-      } catch {
-        // Ignore unload network errors
-      }
-    };
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden") pauseIfLocallyPlaying();
-    });
-    window.addEventListener("pagehide", pauseIfLocallyPlaying);
 
     $("chkRoi").addEventListener("change", renderCamera);
     $("chkBbox").addEventListener("change", renderCamera);
