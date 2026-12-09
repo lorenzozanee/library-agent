@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 from datetime import datetime, timezone
@@ -10,6 +11,7 @@ from typing import Any
 SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
     {
         "key": "show_gt_comparison",
+        "type": "bool",
         "group": "vision_eval",
         "group_label": "平面图与视觉评测辅助",
         "label": "座位真值（GT）对错圆点与悬停真实态",
@@ -18,6 +20,7 @@ SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
     },
     {
         "key": "show_model_bench_strip",
+        "type": "bool",
         "group": "vision_eval",
         "group_label": "平面图与视觉评测辅助",
         "label": "模型离线真值评测对比条",
@@ -26,6 +29,7 @@ SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
     },
     {
         "key": "show_image_source_switch",
+        "type": "bool",
         "group": "vision_eval",
         "group_label": "平面图与视觉评测辅助",
         "label": "画面版本切换开关（原始去水印 / AI 修复版）",
@@ -33,7 +37,34 @@ SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
         "default": True,
     },
     {
+        "key": "camera_zoom_min",
+        "type": "number",
+        "group": "camera_zoom",
+        "group_label": "实景画面自适应放大",
+        "label": "近端最小放大倍数下限（前排近景座，如 024）",
+        "description": "控制自适应放大算法对前排近景座位及画面底部的最小放大倍数；默认 3.0×，可调范围 1.5× ~ 6.0×，且不能大于远端上限。",
+        "default": 3.0,
+        "min": 1.5,
+        "max": 6.0,
+        "step": 0.1,
+        "unit": "×",
+    },
+    {
+        "key": "camera_zoom_max",
+        "type": "number",
+        "group": "camera_zoom",
+        "group_label": "实景画面自适应放大",
+        "label": "远端最大放大倍数上限（后排远景座，如 025 / 032）",
+        "description": "控制自适应放大算法对后排远景座位及画面顶部的最大放大倍数；默认 8.0×，可调范围 3.0× ~ 12.0×，且不能小于近端下限。",
+        "default": 8.0,
+        "min": 3.0,
+        "max": 12.0,
+        "step": 0.1,
+        "unit": "×",
+    },
+    {
         "key": "show_threshold_controls",
+        "type": "bool",
         "group": "workbench",
         "group_label": "馆员工作台与演示控制",
         "label": "馆员端自定义预警阈值面板",
@@ -42,6 +73,7 @@ SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
     },
     {
         "key": "show_timeline_highlights",
+        "type": "bool",
         "group": "workbench",
         "group_label": "馆员工作台与演示控制",
         "label": "顶部高光场景快捷跳转条",
@@ -50,14 +82,16 @@ SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
     },
     {
         "key": "show_locate_seat_btn",
+        "type": "bool",
         "group": "workbench",
         "group_label": "馆员工作台与演示控制",
         "label": "工单卡片「定位座位」快捷按钮",
-        "description": "控制馆员工单卡片操作栏是否展示「定位座位」按钮（一键滚动至实时态势平面图高亮定位并同步标注实景画面 ROI）。",
+        "description": "控制馆员工单卡片操作栏是否展示「定位座位」按钮（一键滚动至实时态势平面图高亮定位并同步自适应放大实景画面 ROI）。",
         "default": True,
     },
     {
         "key": "show_feedback_entry",
+        "type": "bool",
         "group": "portal_entry",
         "group_label": "全站入口与自进化通道",
         "label": "全站顶部「提建议 / 报 Bug」反馈入口",
@@ -66,6 +100,7 @@ SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
     },
     {
         "key": "show_our_portal_entry",
+        "type": "bool",
         "group": "portal_entry",
         "group_label": "全站入口与自进化通道",
         "label": "馆员端底栏「内部自进化工作台 (/our)」入口",
@@ -74,8 +109,14 @@ SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
     },
 )
 
-SITE_SETTINGS_DEFAULTS: dict[str, bool] = {
-    item["key"]: bool(item["default"]) for item in SITE_SETTINGS_SCHEMA
+SITE_SETTINGS_META: dict[str, dict[str, Any]] = {
+    item["key"]: item for item in SITE_SETTINGS_SCHEMA
+}
+SITE_SETTINGS_DEFAULTS: dict[str, bool | float] = {
+    item["key"]: (
+        float(item["default"]) if item.get("type") == "number" else bool(item["default"])
+    )
+    for item in SITE_SETTINGS_SCHEMA
 }
 VALID_SITE_SETTING_KEYS: frozenset[str] = frozenset(SITE_SETTINGS_DEFAULTS.keys())
 
@@ -84,8 +125,40 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+def _validate_setting_value(key: str, val: Any) -> bool | float:
+    meta = SITE_SETTINGS_META[key]
+    kind = meta.get("type", "bool")
+    if kind == "bool":
+        if not isinstance(val, bool):
+            raise ValueError(f"配置项 {key} 必须为布尔值")
+        return val
+    if kind == "number":
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"配置项 {key} 必须为数值")
+        try:
+            num = float(val)
+        except OverflowError as exc:
+            raise ValueError(f"配置项 {key} 必须为有效数值") from exc
+        if not math.isfinite(num):
+            raise ValueError(f"配置项 {key} 必须为有效数值")
+        num = round(num, 1)
+        lo = float(meta["min"])
+        hi = float(meta["max"])
+        if num < lo or num > hi:
+            raise ValueError(f"配置项 {key} 超出允许范围 [{lo}, {hi}]")
+        return num
+    raise ValueError(f"配置项 {key} 类型不受支持")
+
+
+def _validate_cross_field_invariants(values: dict[str, bool | float]) -> None:
+    z_min = float(values["camera_zoom_min"])
+    z_max = float(values["camera_zoom_max"])
+    if z_min > z_max:
+        raise ValueError("近端最小放大倍数下限不能大于远端最大放大倍数上限")
+
+
 class SiteSettingsStore:
-    """Thread-safe, atomically persisted global site feature-flag store.
+    """Thread-safe, atomically persisted global site configuration store.
 
     Stored under data/evolution/site_settings.json so it survives deployments
     and restarts while remaining ignored by git.
@@ -94,7 +167,7 @@ class SiteSettingsStore:
     def __init__(self, path: Path) -> None:
         self._path = path
         self._lock = threading.RLock()
-        self._values: dict[str, bool] = dict(SITE_SETTINGS_DEFAULTS)
+        self._values: dict[str, bool | float] = dict(SITE_SETTINGS_DEFAULTS)
         self._version: int = 1
         self._updated_at: str | None = None
         self._load_locked()
@@ -110,9 +183,19 @@ class SiteSettingsStore:
             return
         stored_vals = raw.get("settings")
         if isinstance(stored_vals, dict):
+            candidate = dict(self._values)
             for key in VALID_SITE_SETTING_KEYS:
-                if key in stored_vals and isinstance(stored_vals[key], bool):
-                    self._values[key] = stored_vals[key]
+                if key in stored_vals:
+                    try:
+                        candidate[key] = _validate_setting_value(key, stored_vals[key])
+                    except ValueError:
+                        continue
+            try:
+                _validate_cross_field_invariants(candidate)
+            except ValueError:
+                candidate["camera_zoom_min"] = SITE_SETTINGS_DEFAULTS["camera_zoom_min"]
+                candidate["camera_zoom_max"] = SITE_SETTINGS_DEFAULTS["camera_zoom_max"]
+            self._values = candidate
         raw_ver = raw.get("version")
         if isinstance(raw_ver, int) and raw_ver >= 1:
             self._version = raw_ver
@@ -134,7 +217,7 @@ class SiteSettingsStore:
         )
         os.replace(tmp_path, self._path)
 
-    def get_public_values(self) -> dict[str, bool]:
+    def get_public_values(self) -> dict[str, bool | float]:
         with self._lock:
             return dict(self._values)
 
@@ -173,16 +256,17 @@ class SiteSettingsStore:
         unknown = [k for k in patch.keys() if k not in VALID_SITE_SETTING_KEYS]
         if unknown:
             raise ValueError(f"包含未知配置项: {', '.join(sorted(map(str, unknown)))}")
-        validated: dict[str, bool] = {}
+        validated: dict[str, bool | float] = {}
         for k, v in patch.items():
-            if not isinstance(v, bool):
-                raise ValueError(f"配置项 {k} 必须为布尔值")
-            validated[k] = v
+            validated[k] = _validate_setting_value(k, v)
 
         with self._lock:
+            candidate = dict(self._values)
+            candidate.update(validated)
+            _validate_cross_field_invariants(candidate)
             changed = any(self._values[k] != v for k, v in validated.items())
             if changed:
-                self._values.update(validated)
+                self._values = candidate
                 self._version += 1
                 self._updated_at = _utc_now_iso()
                 self._save_locked()

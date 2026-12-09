@@ -27,10 +27,13 @@
       scale: 1,
       txPct: 0,
       tyPct: 0,
+      nx: 0.5,
+      ny: 0.5,
       source: null,
       seatId: null,
       pointerType: "mouse",
     },
+    cameraZoomFieldCache: { roiRef: null, field: null },
     cameraHoverTimer: null,
     updatingRules: false,
     thresholdDirty: false,
@@ -219,7 +222,10 @@
       .map((m) => `${m.message_id}:${m.auto_resolved_at || ""}`)
       .join("|");
     const ss = snap.site_settings || {};
-    const sSig = `${snap.settings_version ?? ""}:${Object.keys(ss).sort().map((k) => `${k}=${ss[k] ? 1 : 0}`).join(",")}`;
+    const sSig = `${snap.settings_version ?? ""}:${Object.keys(ss)
+      .sort()
+      .map((k) => `${k}=${typeof ss[k] === "boolean" ? (ss[k] ? 1 : 0) : String(ss[k] ?? "")}`)
+      .join(",")}`;
     return `${snap.pos}|${snap.active_image_source || "clean"}|${snap.active_model}|${th.t1_min}-${th.t2_min}-${th.absence_min}|ss:${sSig}|${tSig}|${mSig}`;
   }
 
@@ -227,6 +233,22 @@
     const ss = state.snap?.site_settings || state.meta?.site_settings;
     if (ss && typeof ss[key] === "boolean") return ss[key];
     return fallback;
+  }
+
+  function getNumericSiteSetting(key, fallback, minVal, maxVal) {
+    const ss = state.snap?.site_settings || state.meta?.site_settings;
+    const raw = ss ? Number(ss[key]) : NaN;
+    if (!Number.isFinite(raw)) return fallback;
+    return Math.max(minVal, Math.min(maxVal, Math.round(raw * 10) / 10));
+  }
+
+  function getCameraZoomBounds() {
+    const minScale = getNumericSiteSetting("camera_zoom_min", 3.0, 1.5, 6.0);
+    const maxScale = getNumericSiteSetting("camera_zoom_max", 8.0, 3.0, 12.0);
+    if (minScale > maxScale) {
+      return { minScale: maxScale, maxScale: minScale };
+    }
+    return { minScale, maxScale };
   }
 
   function applySiteSettings() {
@@ -243,6 +265,26 @@
     document.querySelectorAll(".librarian-internal-foot, .internal-our-hint-link").forEach((el) => {
       el.classList.toggle("setting-hidden", !showOur);
     });
+    if (
+      state.cameraZoom.active &&
+      Number.isFinite(state.cameraZoom.nx) &&
+      Number.isFinite(state.cameraZoom.ny)
+    ) {
+      const nextScale = computeAdaptiveCameraScale(
+        state.cameraZoom.nx,
+        state.cameraZoom.ny,
+        state.cameraZoom.seatId
+      );
+      if (Math.abs(nextScale - state.cameraZoom.scale) >= 0.05) {
+        zoomCameraAtNormalizedPoint(state.cameraZoom.nx, state.cameraZoom.ny, {
+          scale: nextScale,
+          mode: "center",
+          source: state.cameraZoom.source || "manual",
+          seatId: state.cameraZoom.seatId,
+          pointerType: state.cameraZoom.pointerType || "mouse",
+        });
+      }
+    }
   }
 
   // Serialize state-mutating replay requests so server `_lock` always observes exact client order
@@ -690,16 +732,190 @@
     }
   }
 
+  /**
+   * Build a scene-agnostic adaptive zoom field from any zone's ROI geometry:
+   *   1) Fits a 1D pinhole-perspective scale law s_prior(ny) = a * ny + b over all seat ROIs.
+   *   2) Applies an edge-clipping guard so front-row seats clipped by the frame border
+   *      are not misclassified as tiny far-field seats.
+   *   3) Anchors inverse-scale quantiles (P4 far -> maxScale, P94 near -> minScale)
+   *      for monotonic, smooth magnification across any camera or library zone.
+   */
+  function getCameraZoomField() {
+    const roiCfg = state.meta?.roi_config || null;
+    if (state.cameraZoomFieldCache.roiRef === roiCfg && state.cameraZoomFieldCache.field) {
+      return state.cameraZoomFieldCache.field;
+    }
+    const canvas = $("cameraCanvas");
+    const cw = Number(roiCfg?.image_width) || canvas?.width || 1280;
+    const ch = Number(roiCfg?.image_height) || canvas?.height || 720;
+    const seatsMap = roiCfg?.seats || {};
+    const items = [];
+    const byId = new Map();
+
+    for (const [seatId, spec] of Object.entries(seatsMap)) {
+      if (!spec) continue;
+      const polys = [];
+      if (Array.isArray(spec.desk_polys) && spec.desk_polys.length) polys.push(...spec.desk_polys);
+      else if (Array.isArray(spec.desk_poly) && spec.desk_poly.length) polys.push(spec.desk_poly);
+      if (Array.isArray(spec.person_polys) && spec.person_polys.length) polys.push(...spec.person_polys);
+      else if (Array.isArray(spec.seat_poly) && spec.seat_poly.length) polys.push(spec.seat_poly);
+
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const poly of polys) {
+        if (!Array.isArray(poly)) continue;
+        for (const pt of poly) {
+          if (!Array.isArray(pt) || pt.length < 2) continue;
+          const x = Number(pt[0]);
+          const y = Number(pt[1]);
+          if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+        }
+      }
+      if (!Number.isFinite(minX) || !Number.isFinite(minY)) continue;
+
+      const nw = Math.max(1e-4, (maxX - minX) / cw);
+      const nh = Math.max(1e-4, (maxY - minY) / ch);
+      const nx = Math.max(0, Math.min(1, (minX + maxX) / (2 * cw)));
+      const ny = Math.max(0, Math.min(1, (minY + maxY) / (2 * ch)));
+      const rawSize = Math.sqrt(nw * nh);
+      const sideClipped = minX <= 5 || maxX >= cw - 5;
+      const bottomClipped = maxY >= ch - 5;
+      let robustSize = rawSize;
+      if (sideClipped) robustSize = Math.max(robustSize, nh * 0.65);
+      if (bottomClipped) robustSize = Math.max(robustSize, nw * 0.65);
+      const entry = {
+        seatId,
+        nx,
+        ny,
+        minX: minX / cw,
+        maxX: maxX / cw,
+        minY: minY / ch,
+        maxY: maxY / ch,
+        robustSize,
+        sEff: robustSize,
+      };
+      items.push(entry);
+      byId.set(seatId, entry);
+    }
+
+    let slope = 0.25;
+    let intercept = 0.02;
+    if (items.length >= 2) {
+      let sumY = 0;
+      let sumS = 0;
+      for (const it of items) {
+        sumY += it.ny;
+        sumS += it.robustSize;
+      }
+      const meanY = sumY / items.length;
+      const meanS = sumS / items.length;
+      let cov = 0;
+      let varY = 0;
+      for (const it of items) {
+        const dy = it.ny - meanY;
+        cov += dy * (it.robustSize - meanS);
+        varY += dy * dy;
+      }
+      if (varY > 1e-6) {
+        const rawSlope = cov / varY;
+        if (rawSlope > 0.02) {
+          slope = rawSlope;
+          intercept = Math.max(0.008, meanS - slope * meanY);
+        }
+      }
+    }
+
+    const priorScale = (ny) => Math.max(0.012, slope * Math.max(0, Math.min(1, ny)) + intercept);
+    for (const it of items) {
+      it.sEff = 0.72 * it.robustSize + 0.28 * priorScale(it.ny);
+    }
+
+    let invFar = 1 / priorScale(0.02);
+    let invNear = 1 / priorScale(0.78);
+    if (items.length >= 4) {
+      const sorted = items.map((it) => it.sEff).sort((a, b) => a - b);
+      const sFar = sorted[Math.max(0, Math.floor(sorted.length * 0.04))];
+      const sNear = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.94))];
+      if (sNear > sFar + 1e-5) {
+        invFar = 1 / sFar;
+        invNear = 1 / sNear;
+      }
+    }
+
+    const field = { items, byId, priorScale, invFar, invNear };
+    state.cameraZoomFieldCache = { roiRef: roiCfg, field };
+    return field;
+  }
+
+  function computeAdaptiveCameraScale(nx, ny, seatId = null) {
+    const { minScale, maxScale } = getCameraZoomBounds();
+    if (maxScale - minScale < 1e-4) return minScale;
+    const cx = Math.max(0, Math.min(1, Number.isFinite(Number(nx)) ? Number(nx) : 0.5));
+    const cy = Math.max(0, Math.min(1, Number.isFinite(Number(ny)) ? Number(ny) : 0.5));
+    const field = getCameraZoomField();
+    const sp = field.priorScale(cy);
+    let sEff = sp;
+
+    if (seatId && field.byId.has(seatId)) {
+      sEff = field.byId.get(seatId).sEff;
+    } else if (field.items.length) {
+      // Exact seat ROI hit ensures 0.00x discrepancy between manual click and locate-seat
+      let hit = null;
+      let bestHitD2 = Infinity;
+      for (const it of field.items) {
+        if (cx >= it.minX && cx <= it.maxX && cy >= it.minY && cy <= it.maxY) {
+          const d2 = (cx - it.nx) * (cx - it.nx) + (cy - it.ny) * (cy - it.ny);
+          if (d2 < bestHitD2) {
+            bestHitD2 = d2;
+            hit = it;
+          }
+        }
+      }
+      if (hit) {
+        sEff = hit.sEff;
+      } else {
+        // Gaussian-IDW local ROI scale field smoothly blended with perspective prior
+        const invTwoSigma2 = 1 / (2 * 0.055 * 0.055);
+        let wSum = 0;
+        let wsSum = 0;
+        for (const it of field.items) {
+          const dx = cx - it.nx;
+          const dy = cy - it.ny;
+          const d2 = dx * dx + dy * dy;
+          if (d2 > 0.05) continue;
+          const w = Math.exp(-d2 * invTwoSigma2);
+          wSum += w;
+          wsSum += w * it.sEff;
+        }
+        const alpha = wSum / (wSum + 0.25);
+        const sLocal = wSum > 1e-6 ? wsSum / wSum : sp;
+        sEff = alpha * sLocal + (1 - alpha) * sp;
+      }
+    }
+
+    const denom = Math.max(1e-6, field.invFar - field.invNear);
+    const u = Math.max(0, Math.min(1, (1 / Math.max(0.01, sEff) - field.invNear) / denom));
+    return Math.round((minScale + u * (maxScale - minScale)) * 10) / 10;
+  }
+
   function applyCameraZoom({
     active = false,
     scale = 1,
     txPct = 0,
     tyPct = 0,
+    nx = 0.5,
+    ny = 0.5,
     source = null,
     seatId = null,
     pointerType = "mouse",
   } = {}) {
-    state.cameraZoom = { active, scale, txPct, tyPct, source, seatId, pointerType };
+    state.cameraZoom = { active, scale, txPct, tyPct, nx, ny, source, seatId, pointerType };
     const stage = $("cameraStage");
     const layer = $("cameraZoomLayer");
     const badge = $("cameraZoomBadge");
@@ -720,7 +936,7 @@
         const label =
           source === "locate" && seatId
             ? `📍 定位放大 ${seatId}（${scale.toFixed(1)}× · ${opHint}）`
-            : `🔍 局部放大 ${scale.toFixed(1)}× · ${opHint}`;
+            : `🔍 自适应放大 ${scale.toFixed(1)}× · ${opHint}`;
         badge.textContent = label;
         badge.classList.remove("hidden");
       } else {
@@ -737,68 +953,39 @@
   function zoomCameraAtNormalizedPoint(
     nx,
     ny,
-    { scale = 2.4, mode = "anchor", source = "manual", seatId = null, pointerType = "mouse" } = {}
+    { scale = null, mode = "center", source = "manual", seatId = null, pointerType = "mouse" } = {}
   ) {
     const rawX = Number(nx);
     const rawY = Number(ny);
-    const rawScale = Number(scale);
     const cx = Math.max(0, Math.min(1, Number.isFinite(rawX) ? rawX : 0.5));
     const cy = Math.max(0, Math.min(1, Number.isFinite(rawY) ? rawY : 0.5));
-    const z = Math.max(1.2, Math.min(3.2, Number.isFinite(rawScale) ? rawScale : 2.4));
+    const adaptiveScale =
+      scale !== null && scale !== undefined && Number.isFinite(Number(scale))
+        ? Number(scale)
+        : computeAdaptiveCameraScale(cx, cy, seatId);
+    const z = Math.max(1.2, Math.min(12.0, adaptiveScale));
     const minT = -(z - 1) * 100;
     let txPct;
     let tyPct;
-    if (mode === "center") {
-      txPct = Math.max(minT, Math.min(0, 50 - z * cx * 100));
-      tyPct = Math.max(minT, Math.min(0, 50 - z * cy * 100));
-    } else {
-      // Expand directly from clicked/tapped point while keeping viewport 100% filled
+    if (mode === "anchor") {
       txPct = Math.max(minT, Math.min(0, -(z - 1) * cx * 100));
       tyPct = Math.max(minT, Math.min(0, -(z - 1) * cy * 100));
+    } else {
+      // Viewport-centered clamped framing: brings target to center (50%, 50%) with zero black borders
+      txPct = Math.max(minT, Math.min(0, 50 - z * cx * 100));
+      tyPct = Math.max(minT, Math.min(0, 50 - z * cy * 100));
     }
-    applyCameraZoom({ active: true, scale: z, txPct, tyPct, source, seatId, pointerType });
+    applyCameraZoom({ active: true, scale: z, txPct, tyPct, nx: cx, ny: cy, source, seatId, pointerType });
   }
 
   function computeSeatCameraFocus(seatId) {
-    const spec = state.meta?.roi_config?.seats?.[seatId];
-    if (!spec) return null;
-    const polys = [];
-    if (Array.isArray(spec.desk_polys) && spec.desk_polys.length) polys.push(...spec.desk_polys);
-    else if (Array.isArray(spec.desk_poly) && spec.desk_poly.length) polys.push(spec.desk_poly);
-    if (Array.isArray(spec.person_polys) && spec.person_polys.length) polys.push(...spec.person_polys);
-    else if (Array.isArray(spec.seat_poly) && spec.seat_poly.length) polys.push(spec.seat_poly);
-
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const poly of polys) {
-      if (!Array.isArray(poly)) continue;
-      for (const pt of poly) {
-        if (!Array.isArray(pt) || pt.length < 2) continue;
-        const x = Number(pt[0]);
-        const y = Number(pt[1]);
-        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-        if (x < minX) minX = x;
-        if (y < minY) minY = y;
-        if (x > maxX) maxX = x;
-        if (y > maxY) maxY = y;
-      }
-    }
-    if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
-    const canvas = $("cameraCanvas");
-    const cw = canvas?.width || 1280;
-    const ch = canvas?.height || 720;
-    const cx = (minX + maxX) / 2;
-    const cy = (minY + maxY) / 2;
-    const roiW = Math.max(1, maxX - minX);
-    let scale = 2.4;
-    if (roiW < 75) scale = 2.8;
-    else if (roiW > 145) scale = 2.1;
+    const field = getCameraZoomField();
+    const entry = field.byId.get(seatId);
+    if (!entry) return null;
     return {
-      nx: cx / cw,
-      ny: cy / ch,
-      scale,
+      nx: entry.nx,
+      ny: entry.ny,
+      scale: computeAdaptiveCameraScale(entry.nx, entry.ny, seatId),
     };
   }
 
@@ -818,7 +1005,7 @@
         if (state.cameraZoom.active) return;
         const hint = $("cameraZoomHint");
         if (hint) {
-          hint.textContent = "🔍 单击画面局部放大核查";
+          hint.textContent = "🔍 单击画面自适应放大核查";
           hint.classList.remove("hidden");
         }
       }, 1000);
@@ -851,10 +1038,15 @@
       const dist = Math.hypot(dx, dy);
       const pType = e.pointerType || start.pointerType || "mouse";
 
-      const rect = stage.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      const nx = (e.clientX - rect.left) / rect.width;
-      const ny = (e.clientY - rect.top) / rect.height;
+      // Measure against #cameraStage inner content box (excludes border & immune to CSS zoom transition)
+      const sRect = stage.getBoundingClientRect();
+      const innerW = stage.clientWidth || sRect.width;
+      const innerH = stage.clientHeight || sRect.height;
+      if (!innerW || !innerH) return;
+      const innerLeft = sRect.left + (stage.clientLeft || 0);
+      const innerTop = sRect.top + (stage.clientTop || 0);
+      const nx = Math.max(0, Math.min(1, (e.clientX - innerLeft) / innerW));
+      const ny = Math.max(0, Math.min(1, (e.clientY - innerTop) / innerH));
 
       if (pType === "mouse") {
         if (dist > 6) return;
@@ -863,8 +1055,8 @@
           resetCameraZoom();
         } else {
           zoomCameraAtNormalizedPoint(nx, ny, {
-            scale: 2.4,
-            mode: "anchor",
+            scale: computeAdaptiveCameraScale(nx, ny),
+            mode: "center",
             source: "manual",
             pointerType: "mouse",
           });
@@ -888,8 +1080,8 @@
           resetCameraZoom();
         } else {
           zoomCameraAtNormalizedPoint(nx, ny, {
-            scale: 2.4,
-            mode: "anchor",
+            scale: computeAdaptiveCameraScale(nx, ny),
+            mode: "center",
             source: "manual",
             pointerType: pType,
           });
@@ -1450,9 +1642,9 @@
       }
     });
 
-    const covHint = seatObj && !hasCameraRoi
-      ? "（该座属盲区/无监控，已在平面图高亮）"
-      : "（平面图已高亮，实景画面同步局部放大）";
+    const covHint = hasCameraRoi
+      ? `（平面图已高亮，实景画面同步自适应放大 ${roiFocus.scale.toFixed(1)}×）`
+      : "（该座属盲区/无监控，已在平面图高亮）";
     showToast(`📍 已定位 ${seatId}（${shortId} 号座）${covHint}`, 4200);
 
     state.locateTimer = setTimeout(() => {

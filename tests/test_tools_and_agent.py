@@ -634,7 +634,11 @@ class TestToolsAndAgent(unittest.TestCase):
         from unittest.mock import patch
         from fastapi.testclient import TestClient
         import api.app as api_app
-        from core.feedback_store import FalsePositiveFeedbackStore, UserFeedbackStore
+        from core.feedback_store import (
+            FalsePositiveFeedbackStore,
+            ImageAttachmentInput,
+            UserFeedbackStore,
+        )
 
         png_bytes = b"\x89PNG\r\n\x1a\nAPI_TEST_SHOT"
         png_data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
@@ -1035,7 +1039,11 @@ class TestToolsAndAgent(unittest.TestCase):
         from unittest.mock import patch
         from fastapi.testclient import TestClient
         import api.app as api_app
-        from core.feedback_store import FalsePositiveFeedbackStore, UserFeedbackStore
+        from core.feedback_store import (
+            FalsePositiveFeedbackStore,
+            ImageAttachmentInput,
+            UserFeedbackStore,
+        )
 
         orig_fp = api_app._engine._feedback_store
         orig_fb = api_app._user_feedback_store
@@ -1815,10 +1823,10 @@ class TestToolsAndAgent(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_store = SiteSettingsStore(Path(tmpdir) / "site_settings.json")
             orig_store = api_app._site_settings
-            api_app._site_settings = tmp_store
-            api_app._our_login_rate_limiter.reset()
-            client = TestClient(api_app.app)
             try:
+                api_app._site_settings = tmp_store
+                api_app.reset_all_rate_limiters()
+                client = TestClient(api_app.app)
                 # 1) /setting HTML serves with no-store
                 r_page = client.get("/setting")
                 self.assertEqual(r_page.status_code, 200)
@@ -1863,7 +1871,7 @@ class TestToolsAndAgent(unittest.TestCase):
                     self.assertIn("no-store", r_admin.headers.get("cache-control", ""))
                     self.assertEqual(r_admin.json()["settings"], SITE_SETTINGS_DEFAULTS)
 
-                    # Reject unknown key & non-bool values with 400
+                    # Reject unknown key, non-bool for bool key, bool/out-of-range/inverted bounds for zoom numbers
                     self.assertEqual(
                         client.put("/api/settings/admin", json={"settings": {"unknown_flag": False}}).status_code,
                         400,
@@ -1872,29 +1880,78 @@ class TestToolsAndAgent(unittest.TestCase):
                         client.put("/api/settings/admin", json={"settings": {"show_gt_comparison": "false"}}).status_code,
                         400,
                     )
+                    self.assertEqual(
+                        client.put("/api/settings/admin", json={"settings": {"camera_zoom_min": True}}).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        client.put("/api/settings/admin", json={"settings": {"camera_zoom_min": 0.5}}).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        client.put("/api/settings/admin", json={"settings": {"camera_zoom_max": 20.0}}).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        client.put(
+                            "/api/settings/admin",
+                            json={"settings": {"camera_zoom_min": 5.5, "camera_zoom_max": 4.0}},
+                        ).status_code,
+                        400,
+                    )
+                    # Huge integer causing float() OverflowError must return 400 (never 500)
+                    self.assertEqual(
+                        client.put(
+                            "/api/settings/admin",
+                            json={"settings": {"camera_zoom_max": 10**400}},
+                        ).status_code,
+                        400,
+                    )
+                    # Single-field update violating cross-field min <= max against current max must return 400
+                    self.assertEqual(
+                        client.put("/api/settings/admin", json={"settings": {"camera_zoom_max": 3.5}}).status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        client.put("/api/settings/admin", json={"settings": {"camera_zoom_min": 4.0}}).status_code,
+                        400,
+                    )
 
-                    # 5) Toggle setting -> persists to disk AND propagates globally to unauthenticated clients
+                    # 5) Toggle boolean & numeric zoom bounds -> persist & propagate globally
                     r_put = client.put(
                         "/api/settings/admin",
-                        json={"settings": {"show_gt_comparison": False, "show_feedback_entry": False}},
+                        json={
+                            "settings": {
+                                "show_gt_comparison": False,
+                                "show_feedback_entry": False,
+                                "camera_zoom_min": 2.6,
+                                "camera_zoom_max": 9.5,
+                            }
+                        },
                     )
                     self.assertEqual(r_put.status_code, 200)
                     self.assertFalse(r_put.json()["settings"]["show_gt_comparison"])
                     self.assertFalse(r_put.json()["settings"]["show_feedback_entry"])
+                    self.assertEqual(r_put.json()["settings"]["camera_zoom_min"], 2.6)
+                    self.assertEqual(r_put.json()["settings"]["camera_zoom_max"], 9.5)
                     ver_after = r_put.json()["version"]
                     self.assertGreater(ver_after, 1)
 
-                    # Separate unauthenticated client observes the global toggle immediately!
+                    # Separate unauthenticated client observes the global toggle & zoom bounds immediately!
                     anon_client = TestClient(api_app.app)
                     r_pub = anon_client.get("/api/settings/public")
                     self.assertEqual(r_pub.status_code, 200)
                     self.assertFalse(r_pub.json()["settings"]["show_gt_comparison"])
+                    self.assertEqual(r_pub.json()["settings"]["camera_zoom_min"], 2.6)
+                    self.assertEqual(r_pub.json()["settings"]["camera_zoom_max"], 9.5)
                     self.assertEqual(r_pub.json()["version"], ver_after)
 
                     r_state = anon_client.get("/api/replay/state")
                     self.assertEqual(r_state.status_code, 200)
                     snap = r_state.json()
                     self.assertFalse(snap["site_settings"]["show_gt_comparison"])
+                    self.assertEqual(snap["site_settings"]["camera_zoom_min"], 2.6)
+                    self.assertEqual(snap["site_settings"]["camera_zoom_max"], 9.5)
                     self.assertEqual(snap["settings_version"], ver_after)
 
                     # Verify per-seat ground_truth_state & vision_gt_match fields
@@ -1910,16 +1967,20 @@ class TestToolsAndAgent(unittest.TestCase):
                     # Persistence survives reload from disk
                     reloaded = SiteSettingsStore(Path(tmpdir) / "site_settings.json")
                     self.assertFalse(reloaded.get_public_values()["show_gt_comparison"])
+                    self.assertEqual(reloaded.get_public_values()["camera_zoom_min"], 2.6)
+                    self.assertEqual(reloaded.get_public_values()["camera_zoom_max"], 9.5)
                     self.assertEqual(reloaded.get_version(), ver_after)
 
                     # 6) Reset defaults works and increments version
                     r_reset = client.post("/api/settings/admin/reset")
                     self.assertEqual(r_reset.status_code, 200)
                     self.assertTrue(r_reset.json()["settings"]["show_gt_comparison"])
+                    self.assertEqual(r_reset.json()["settings"]["camera_zoom_min"], 3.0)
+                    self.assertEqual(r_reset.json()["settings"]["camera_zoom_max"], 8.0)
                     self.assertGreater(r_reset.json()["version"], ver_after)
             finally:
                 api_app._site_settings = orig_store
-                api_app._our_login_rate_limiter.reset()
+                api_app.reset_all_rate_limiters()
 
 
 if __name__ == "__main__":

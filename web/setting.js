@@ -128,13 +128,70 @@
     }
 
     const htmlParts = [];
-    for (const [, grp] of groupMap) {
-      const enabledCount = grp.items.filter((i) => i.value).length;
+    for (const [gk, grp] of groupMap) {
+      const hasNumbers = grp.items.some((i) => i.type === "number");
+      const boolItems = grp.items.filter((i) => i.type !== "number");
+      const enabledCount = boolItems.filter((i) => i.value).length;
+      const headBadge = hasNumbers
+        ? (() => {
+            const zMin = Number(payload.settings?.camera_zoom_min ?? 3.0);
+            const zMax = Number(payload.settings?.camera_zoom_max ?? 8.0);
+            return `当前范围 ${zMin.toFixed(1)}× ~ ${zMax.toFixed(1)}×`;
+          })()
+        : `${enabledCount} / ${boolItems.length} 开启`;
+
       const rowsHtml = grp.items
         .map((item) => {
-          const checked = Boolean(item.value);
-          const disabled = state.savingKeys.has(item.key);
+          const disabled = state.savingKeys.has(item.key) || state.savingKeys.has(`group:${gk}`);
           const safeKey = escapeHtml(item.key);
+          if (item.type === "number") {
+            const val = Number(item.value ?? item.default ?? 3.0);
+            const minV = Number(item.min ?? 1.0);
+            const maxV = Number(item.max ?? 12.0);
+            const stepV = Number(item.step ?? 0.1);
+            const unit = escapeHtml(item.unit || "");
+            return `
+              <div class="setting-row" data-setting-row="${safeKey}">
+                <div class="setting-info">
+                  <div class="setting-title-line">
+                    <span class="setting-title">${escapeHtml(item.label)}</span>
+                    <span class="setting-key-pill mono">${safeKey}</span>
+                  </div>
+                  <p class="setting-desc">${escapeHtml(item.description)}</p>
+                </div>
+                <div class="setting-ctrl-number">
+                  <input
+                    type="range"
+                    class="num-range-input"
+                    data-num-range="${safeKey}"
+                    data-group="${escapeHtml(gk)}"
+                    min="${minV}"
+                    max="${maxV}"
+                    step="${stepV}"
+                    value="${val.toFixed(1)}"
+                    aria-label="${escapeHtml(item.label)}滑块"
+                    ${disabled ? "disabled" : ""}
+                  />
+                  <div class="num-box-wrap">
+                    <input
+                      type="number"
+                      class="num-input"
+                      data-num-input="${safeKey}"
+                      data-group="${escapeHtml(gk)}"
+                      min="${minV}"
+                      max="${maxV}"
+                      step="${stepV}"
+                      value="${val.toFixed(1)}"
+                      aria-label="${escapeHtml(item.label)}"
+                      ${disabled ? "disabled" : ""}
+                    />
+                    <span class="num-unit">${unit}</span>
+                  </div>
+                </div>
+              </div>
+            `;
+          }
+          const checked = Boolean(item.value);
           return `
             <div class="setting-row" data-setting-row="${safeKey}">
               <div class="setting-info">
@@ -161,13 +218,33 @@
         })
         .join("");
 
+      const groupFootHtml = hasNumbers
+        ? (() => {
+            const defMin = Number(payload.defaults?.camera_zoom_min ?? 3.0).toFixed(1);
+            const defMax = Number(payload.defaults?.camera_zoom_max ?? 8.0).toFixed(1);
+            const busy = state.savingKeys.has(`group:${gk}`);
+            return `
+              <div class="setting-group-foot" data-num-group-foot="${escapeHtml(gk)}">
+                <span class="group-foot-hint" data-num-group-hint="${escapeHtml(gk)}">
+                  混合透视+局部ROI自适应算法：近端贴近下限、远端贴近上限；修改后点击保存立即全局生效
+                </span>
+                <div class="group-foot-actions">
+                  <button type="button" class="ghost-btn" data-reset-num-group="${escapeHtml(gk)}" ${busy ? "disabled" : ""}>恢复默认 (${defMin}× ~ ${defMax}×)</button>
+                  <button type="button" class="primary-btn compact" data-save-num-group="${escapeHtml(gk)}" ${busy ? "disabled" : ""}>${busy ? "保存中..." : "保存上下限"}</button>
+                </div>
+              </div>
+            `;
+          })()
+        : "";
+
       htmlParts.push(`
-        <article class="setting-group">
+        <article class="setting-group" data-setting-group="${escapeHtml(gk)}">
           <div class="setting-group-head">
             <h2>${escapeHtml(grp.label)}</h2>
-            <span class="setting-group-cnt mono">${enabledCount} / ${grp.items.length} 开启</span>
+            <span class="setting-group-cnt mono" data-group-badge="${escapeHtml(gk)}">${escapeHtml(headBadge)}</span>
           </div>
           ${rowsHtml}
+          ${groupFootHtml}
         </article>
       `);
     }
@@ -180,6 +257,176 @@
         handleToggleSetting(key, nextVal, inp);
       });
     });
+
+    const syncNumericGroupHint = (gk) => {
+      const grpEl = groupsContainer.querySelector(`article[data-setting-group="${CSS.escape(gk)}"]`);
+      if (!grpEl) return;
+      const minInp = grpEl.querySelector(`input[data-num-input="camera_zoom_min"]`);
+      const maxInp = grpEl.querySelector(`input[data-num-input="camera_zoom_max"]`);
+      const hintEl = grpEl.querySelector(`[data-num-group-hint="${CSS.escape(gk)}"]`);
+      const badgeEl = grpEl.querySelector(`[data-group-badge="${CSS.escape(gk)}"]`);
+      const rawMin = (minInp?.value || "").trim();
+      const rawMax = (maxInp?.value || "").trim();
+      const vMin = rawMin === "" ? NaN : Number(rawMin);
+      const vMax = rawMax === "" ? NaN : Number(rawMax);
+      const minLo = Number(minInp?.min ?? 1.5);
+      const minHi = Number(minInp?.max ?? 6.0);
+      const maxLo = Number(maxInp?.min ?? 3.0);
+      const maxHi = Number(maxInp?.max ?? 12.0);
+      if (!Number.isFinite(vMin) || !Number.isFinite(vMax)) {
+        if (hintEl) {
+          hintEl.textContent = "请输入有效的放大倍数数值";
+          hintEl.classList.add("is-err");
+        }
+        return;
+      }
+      if (badgeEl) badgeEl.textContent = `预览范围 ${vMin.toFixed(1)}× ~ ${vMax.toFixed(1)}×`;
+      if (hintEl) {
+        if (vMin < minLo || vMin > minHi) {
+          hintEl.textContent = `近端最小放大倍数下限必须在 ${minLo}× ~ ${minHi}× 之间`;
+          hintEl.classList.add("is-err");
+        } else if (vMax < maxLo || vMax > maxHi) {
+          hintEl.textContent = `远端最大放大倍数上限必须在 ${maxLo}× ~ ${maxHi}× 之间`;
+          hintEl.classList.add("is-err");
+        } else if (vMin > vMax) {
+          hintEl.textContent = "近端最小放大倍数下限不能大于远端最大放大倍数上限";
+          hintEl.classList.add("is-err");
+        } else {
+          hintEl.textContent = "混合透视+局部ROI自适应算法：近端贴近下限、远端贴近上限；修改后点击保存立即全局生效";
+          hintEl.classList.remove("is-err");
+        }
+      }
+    };
+
+    groupsContainer.querySelectorAll("input[data-num-range]").forEach((rng) => {
+      rng.addEventListener("input", () => {
+        const key = rng.dataset.numRange;
+        const gk = rng.dataset.group;
+        const numInp = groupsContainer.querySelector(`input[data-num-input="${CSS.escape(key)}"]`);
+        if (numInp) numInp.value = Number(rng.value).toFixed(1);
+        syncNumericGroupHint(gk);
+      });
+    });
+
+    groupsContainer.querySelectorAll("input[data-num-input]").forEach((numInp) => {
+      numInp.addEventListener("input", () => {
+        const key = numInp.dataset.numInput;
+        const gk = numInp.dataset.group;
+        const rng = groupsContainer.querySelector(`input[data-num-range="${CSS.escape(key)}"]`);
+        const v = Number(numInp.value);
+        if (rng && Number.isFinite(v)) {
+          rng.value = String(Math.max(Number(rng.min), Math.min(Number(rng.max), v)));
+        }
+        syncNumericGroupHint(gk);
+      });
+      numInp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          handleSaveNumericGroup(numInp.dataset.group);
+        }
+      });
+    });
+
+    groupsContainer.querySelectorAll("button[data-save-num-group]").forEach((btn) => {
+      btn.addEventListener("click", () => handleSaveNumericGroup(btn.dataset.saveNumGroup));
+    });
+
+    groupsContainer.querySelectorAll("button[data-reset-num-group]").forEach((btn) => {
+      btn.addEventListener("click", () => handleResetNumericGroup(btn.dataset.resetNumGroup));
+    });
+  }
+
+  async function handleSaveNumericGroup(gk) {
+    const lockKey = `group:${gk}`;
+    if (!gk || state.savingKeys.has(lockKey)) return;
+    const grpEl = $("settingsGroups")?.querySelector(`article[data-setting-group="${CSS.escape(gk)}"]`);
+    if (!grpEl) return;
+    const patch = {};
+    let invalidMsg = "";
+    grpEl.querySelectorAll("input[data-num-input]").forEach((inp) => {
+      const key = inp.dataset.numInput;
+      const v = Math.round(Number(inp.value) * 10) / 10;
+      const lo = Number(inp.min);
+      const hi = Number(inp.max);
+      if (!Number.isFinite(v) || v < lo || v > hi) {
+        invalidMsg = `配置项 ${key} 必须在 ${lo} ~ ${hi} 之间`;
+        return;
+      }
+      patch[key] = v;
+    });
+    if (!invalidMsg && "camera_zoom_min" in patch && "camera_zoom_max" in patch) {
+      if (patch.camera_zoom_min > patch.camera_zoom_max) {
+        invalidMsg = "近端最小放大倍数下限不能大于远端最大放大倍数上限";
+      }
+    }
+    if (invalidMsg) {
+      showToast(invalidMsg);
+      return;
+    }
+    state.savingKeys.add(lockKey);
+    grpEl.querySelectorAll("input, button").forEach((el) => {
+      el.disabled = true;
+    });
+    const saveBtn = grpEl.querySelector(`button[data-save-num-group="${CSS.escape(gk)}"]`);
+    if (saveBtn) saveBtn.textContent = "保存中...";
+    try {
+      const updated = await apiJson("/api/settings/admin", {
+        method: "PUT",
+        body: JSON.stringify({ settings: patch }),
+      });
+      state.payload = updated;
+      showToast(
+        `自适应放大上下限已更新为 ${Number(updated.settings.camera_zoom_min).toFixed(1)}× ~ ${Number(updated.settings.camera_zoom_max).toFixed(1)}×`
+      );
+    } catch (err) {
+      if (err.status === 401 || err.status === 503) {
+        state.authenticated = false;
+        state.payload = null;
+        renderAuthView();
+        showToast("授权已失效，请重新验证口令");
+        return;
+      }
+      showToast(`保存失败：${err.message}`);
+    } finally {
+      state.savingKeys.delete(lockKey);
+      if (state.authenticated) renderSettings();
+    }
+  }
+
+  async function handleResetNumericGroup(gk) {
+    const lockKey = `group:${gk}`;
+    if (!gk || state.savingKeys.has(lockKey) || !state.payload) return;
+    const patch = {};
+    for (const item of state.payload.items || []) {
+      if (item.group === gk && item.type === "number") {
+        patch[item.key] = Number(item.default);
+      }
+    }
+    if (!Object.keys(patch).length) return;
+    state.savingKeys.add(lockKey);
+    renderSettings();
+    try {
+      const updated = await apiJson("/api/settings/admin", {
+        method: "PUT",
+        body: JSON.stringify({ settings: patch }),
+      });
+      state.payload = updated;
+      showToast(
+        `已恢复默认自适应放大范围（${Number(updated.settings.camera_zoom_min).toFixed(1)}× ~ ${Number(updated.settings.camera_zoom_max).toFixed(1)}×）`
+      );
+    } catch (err) {
+      if (err.status === 401 || err.status === 503) {
+        state.authenticated = false;
+        state.payload = null;
+        renderAuthView();
+        showToast("授权已失效，请重新验证口令");
+        return;
+      }
+      showToast(`恢复默认失败：${err.message}`);
+    } finally {
+      state.savingKeys.delete(lockKey);
+      if (state.authenticated) renderSettings();
+    }
   }
 
   async function loadAdminSettings() {
