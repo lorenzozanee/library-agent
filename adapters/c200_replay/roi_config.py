@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 from adapters.c200_replay.labeling._io import atomic_write_text
+from adapters.c200_replay.roi_v8_refinements import apply_c200_v8_roi_refinements
 from adapters.c200_replay.seat_profiles import save_c200_seat_profiles
 from core.models import VisionCoverage
 
@@ -736,6 +737,9 @@ def build_c200_roi_config() -> dict[str, Any]:
         if len(spec["person_polys"]) > 1:
             spec["person_polys"][1] = spec["desk_polys"][0]
 
+    # Apply multi-frame zoomed & causal-heatmap calibrated v8 per-seat refinements
+    apply_c200_v8_roi_refinements(seats)
+
     # Coverage map for all 108 seats (103 monitored + 4 BLIND 001/002/005/006 + 1 left-clipped NO_CAMERA 103)
     all_coverages: dict[str, str] = {}
     no_camera_seats = {"LC2-E-103"}
@@ -753,7 +757,7 @@ def build_c200_roi_config() -> dict[str, Any]:
         "zone": "C200-东区（E）",
         "image_width": 1280,
         "image_height": 720,
-        "roi_version": "v7_zoom_calibrated_103seats",
+        "roi_version": "v8_evo_calibrated_103seats",
         "summary": {
             "total_zone_seats": 108,
             "monitored_seats": len(seats),

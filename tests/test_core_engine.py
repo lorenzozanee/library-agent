@@ -1334,11 +1334,18 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         self.assertEqual(st027["vision_state"], 1)
 
         engine.switch_model("yolo11s")
+        # F162 LC2-E-030 has a real seated reader (GT=1); v8 ROI rescues it with zero false ticket
         snap162 = engine.jump_to(161)
-        st030 = next(s for s in snap162["seats"] if s["seat_id"] == "LC2-E-030")
-        self.assertEqual(st030["booking_status"], "CHECKED_IN")
-        self.assertEqual(st030["vision_state"], 0)
-        self.assertEqual(st030["anomaly_code"], AnomalyCode.CHECKED_IN_EMPTY.value)
+        st030_occ = next(s for s in snap162["seats"] if s["seat_id"] == "LC2-E-030")
+        self.assertEqual(st030_occ["booking_status"], "CHECKED_IN")
+        self.assertEqual(st030_occ["vision_state"], 1)
+        self.assertEqual(st030_occ["anomaly_code"], 0)
+        # F96 LC2-E-030 is genuinely empty while CHECKED_IN (GT=0); far seat still triggers anomaly 3
+        snap96 = engine.jump_to(95)
+        st030_empty = next(s for s in snap96["seats"] if s["seat_id"] == "LC2-E-030")
+        self.assertEqual(st030_empty["booking_status"], "CHECKED_IN")
+        self.assertEqual(st030_empty["vision_state"], 0)
+        self.assertEqual(st030_empty["anomaly_code"], AnomalyCode.CHECKED_IN_EMPTY.value)
 
     def test_far_head_score_mid_far_fg_head_clipping_and_modes(self) -> None:
         """Unit test for _far_head_score: bright saturation clipping, symmetric lum/chroma, bg_lab=None, far_dark_head."""
