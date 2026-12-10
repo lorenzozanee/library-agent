@@ -33,17 +33,18 @@ def build_c200_seat_profiles(roi_coverages: dict[str, str] | None = None) -> lis
 
     # 1) Right column: 6 clusters x 4 seats = LC2-E-001..024 (north -> south)
     # Within each 2-seat row: right = odd (against east window), left = even (aisle side)
+    # Like the left long tables, desks sit in the middle of each cluster:
+    # - North row (row_side="north", base/base+1): seated on north side facing south (toward camera; desk occluded by high partition -> PARTIAL)
+    # - South row (row_side="south", base+2/base+3): seated on south side facing north (back to camera; cubicle opens toward camera -> FULL)
     for cluster_idx in range(6):
         base = cluster_idx * 4 + 1
-        # Row A (north-facing / back to camera): right=base, left=base+1
-        # Row B (south-facing / facing camera): right=base+2, left=base+3
         row_defs = [
-            (base, "right", "north", cluster_idx * 2),
-            (base + 1, "left", "north", cluster_idx * 2),
-            (base + 2, "right", "south", cluster_idx * 2 + 1),
-            (base + 3, "left", "south", cluster_idx * 2 + 1),
+            (base, "right", "north", "south", cluster_idx * 2),
+            (base + 1, "left", "north", "south", cluster_idx * 2),
+            (base + 2, "right", "south", "north", cluster_idx * 2 + 1),
+            (base + 3, "left", "south", "north", cluster_idx * 2 + 1),
         ]
-        for num, side, facing, grid_y in row_defs:
+        for num, side, row_side, facing, grid_y in row_defs:
             seat_id = f"LC2-E-{num:03d}"
             is_right_window = side == "right"
             default_cov = (
@@ -51,7 +52,7 @@ def build_c200_seat_profiles(roi_coverages: dict[str, str] | None = None) -> lis
                 if cluster_idx < 3
                 else (
                     VisionCoverage.PARTIAL.value
-                    if facing == "north"
+                    if row_side == "north"
                     else VisionCoverage.FULL.value
                 )
             )

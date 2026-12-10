@@ -1709,6 +1709,34 @@ class TestToolsAndAgent(unittest.TestCase):
         first_call = next(e for e in events if e["type"] == "tool_call")
         self.assertTrue(first_call["data"]["arguments"].get("has_power"))
 
+    def test_c200_seat_facing_consistency(self) -> None:
+        from adapters.c200_replay.seat_profiles import build_c200_seat_profiles
+
+        # Across both right-column cubicles (001..024) and left-column long tables (025..108),
+        # north rows (even layout_pos.y) face south (toward camera) and south rows (odd y) face north.
+        default_profiles = build_c200_seat_profiles()
+        for source_profiles in (default_profiles, list(self.engine.seat_profiles.values())):
+            self.assertEqual(len(source_profiles), 108)
+            by_id = {p["seat_id"]: p for p in source_profiles}
+            for p in source_profiles:
+                expected_facing = "south" if p["layout_pos"]["y"] % 2 == 0 else "north"
+                self.assertEqual(
+                    p["facing"],
+                    expected_facing,
+                    f"{p['seat_id']} (y={p['layout_pos']['y']}) should face {expected_facing}",
+                )
+            for sid in ("LC2-E-021", "LC2-E-022", "LC2-E-025", "LC2-E-030"):
+                self.assertEqual(by_id[sid]["facing"], "south")
+            for sid in ("LC2-E-023", "LC2-E-024", "LC2-E-031", "LC2-E-036", "LC2-E-108"):
+                self.assertEqual(by_id[sid]["facing"], "north")
+
+        # Default fallback coverage for near cubicles (clusters 4..6) must still map north row -> PARTIAL, south row -> FULL
+        default_by_id = {p["seat_id"]: p for p in default_profiles}
+        for sid in ("LC2-E-013", "LC2-E-014", "LC2-E-017", "LC2-E-018", "LC2-E-021", "LC2-E-022"):
+            self.assertEqual(default_by_id[sid]["vision_coverage"], "PARTIAL")
+        for sid in ("LC2-E-015", "LC2-E-016", "LC2-E-019", "LC2-E-020", "LC2-E-023", "LC2-E-024"):
+            self.assertEqual(default_by_id[sid]["vision_coverage"], "FULL")
+
     @unittest.skipUnless(
         (REPO_ROOT / "data/cleaned/c200_vision_yolo11x.json").exists(),
         "Real C200 cleaned vision files not present",

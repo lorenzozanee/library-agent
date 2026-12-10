@@ -289,7 +289,7 @@ def build_c200_roi_config() -> dict[str, Any]:
         head_ref_poly=[[890, 42], [910, 42], [910, 72], [890, 72]],
     )
 
-    # Cluster 3 (011/012 front FULL facing camera, 009/010 back PARTIAL head-only)
+    # Cluster 3 (011/012 south-row FULL opening toward camera / seated north-facing, 009/010 north-row PARTIAL head-only / seated south-facing)
     add_seat(
         "LC2-E-012",
         VisionCoverage.FULL,
@@ -339,7 +339,7 @@ def build_c200_roi_config() -> dict[str, Any]:
         head_mode="far_dark_head",
     )
 
-    # Cluster 2 (007/008 front FULL facing camera, 005/006 back BLIND)
+    # Cluster 2 (007/008 south-row FULL opening toward camera / seated north-facing, 005/006 north-row BLIND)
     add_seat(
         "LC2-E-008",
         VisionCoverage.FULL,
