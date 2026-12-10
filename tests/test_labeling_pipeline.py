@@ -378,6 +378,40 @@ class TestLabelingPipelineGuards(unittest.TestCase):
             self.assertEqual(m["per_frame"]["2"]["matched"], 1)
             self.assertEqual(m["per_frame"]["2"]["accuracy"], 0.5)
 
+    def test_complete_human_gt_file_supersedes_legacy_batches(self) -> None:
+        """A complete frame-level GT bundle wins over sparse legacy benchmark batches."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_mini_repo(root)
+            # Legacy benchmark batch conflicts with the human GT (LC2-E-013: batch=1, human=0)
+            (root / "data/cleaned/gt_batch_01.json").write_text(
+                json.dumps({"1": {"LC2-E-013": 1, "LC2-E-108": 1}}),
+                encoding="utf-8",
+            )
+            (root / "data/cleaned/c200_ground_truth.json").write_text(
+                json.dumps(
+                    {
+                        "benchmark_frames": [1],
+                        "total_labeled_frames": 1,
+                        "monitored_seats_per_frame": 2,
+                        "total_seat_frame_samples": 2,
+                        "frames": {"1": {"LC2-E-013": 0, "LC2-E-108": 1, "LC2-E-999": 2}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            rep = evaluate_models_against_ground_truth(root / "data/cleaned")
+            m = rep["models"]["yolo11x"]
+            self.assertEqual(rep["total_labeled_frames"], 1)
+            # Non-ROI seat is filtered; human GT (2/2) wins over the legacy batch (1/2)
+            self.assertEqual(m["total_samples"], 2)
+            self.assertEqual(m["accuracy"], 1.0)
+            self.assertEqual(m["per_frame"]["1"]["gt_source"], "human_gt")
+            # The canonical GT payload is sanitized to monitored ROI seats
+            canonical = json.loads((root / "data/cleaned/c200_ground_truth.json").read_text(encoding="utf-8"))
+            self.assertNotIn("LC2-E-999", canonical["frames"]["1"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -100,6 +100,28 @@ def evaluate_models_against_ground_truth(
                 key = str(int(rec["frame_index"]))
                 merged_gt[key] = {sid: int(val) for sid, val in rec["seat_states"].items()}
 
+    # Prefer a complete frame-level GT bundle (e.g. a full human seat-labeling pass)
+    # over the legacy sparse benchmark batches: every manifest frame is then backed
+    # by the same GT source for both aggregate KPIs and per-frame accuracy.
+    gt_path = cleaned_dir / "c200_ground_truth.json"
+    used_file_gt = False
+    if not merged_gt and gt_path.exists():
+        try:
+            raw_gt = json.loads(gt_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            raw_gt = {}
+        raw_frames = raw_gt.get("frames") if isinstance(raw_gt, dict) else None
+        if isinstance(raw_frames, dict):
+            wanted = {str(idx) for idx in expected_indices}
+            file_frames = {str(int(k)): v for k, v in raw_frames.items() if isinstance(v, dict)}
+            if wanted and wanted <= set(file_frames):
+                used_file_gt = True
+                merged_gt = {
+                    key: {sid: int(val) for sid, val in seats.items()}
+                    for key, seats in file_frames.items()
+                    if key in wanted
+                }
+
     if not merged_gt:
         for batch_path in sorted(cleaned_dir.glob("gt_batch_*.json")):
             data = json.loads(batch_path.read_text(encoding="utf-8"))
@@ -127,9 +149,9 @@ def evaluate_models_against_ground_truth(
             if stem in stem_to_idx:
                 val_frame_set.add(stem_to_idx[stem])
 
-    gt_path = cleaned_dir / "c200_ground_truth.json"
     if not merged_gt and gt_path.exists():
         merged_gt = json.loads(gt_path.read_text(encoding="utf-8")).get("frames", {})
+        used_file_gt = True
 
     if not merged_gt:
         raise FileNotFoundError(f"No ground truth batch files found in {cleaned_dir}")
@@ -276,7 +298,9 @@ def evaluate_models_against_ground_truth(
                 "accuracy": round(f_ok / max(1, f_tot), 4),
                 "mismatch_count": len(mismatches),
                 "mismatches_preview": mismatches[:10],
-                "gt_source": "seat_gt_pro" if used_full_seat_gt else "benchmark",
+                "gt_source": (
+                    "seat_gt_pro" if used_full_seat_gt else ("human_gt" if used_file_gt else "benchmark")
+                ),
             }
 
         for fidx_str, (sup_gt_seats, sup_src) in supplemental_frame_gt.items():
