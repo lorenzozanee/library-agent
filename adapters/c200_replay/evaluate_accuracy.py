@@ -10,6 +10,12 @@ ALL_MODELS = ("yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo11s_ft
 VALID_IMAGE_SOURCES = ("clean", "ai_restore")
 
 
+def _is_core_seat(spec: dict[str, Any]) -> bool:
+    if "is_core" in spec:
+        return bool(spec["is_core"])
+    return int(spec.get("depth_rank", 0)) >= 44
+
+
 def _compute_f1(tp: int, fp: int, fn: int) -> float:
     denom = 2 * tp + fp + fn
     return round((2 * tp / denom), 4) if denom > 0 else 0.0
@@ -268,7 +274,7 @@ def evaluate_models_against_ground_truth(
                     if is_ok:
                         val_correct += 1
 
-                if int(roi_seats[sid].get("depth_rank", 0)) >= 44:
+                if _is_core_seat(roi_seats[sid]):
                     core_total += 1
                     if is_ok:
                         core_correct += 1

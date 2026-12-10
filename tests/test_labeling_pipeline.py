@@ -412,6 +412,27 @@ class TestLabelingPipelineGuards(unittest.TestCase):
             canonical = json.loads((root / "data/cleaned/c200_ground_truth.json").read_text(encoding="utf-8"))
             self.assertNotIn("LC2-E-999", canonical["frames"]["1"])
 
+    def test_c200_explicit_core_seats_and_eval_precedence(self) -> None:
+        """C200 core zone is exactly 43 seats (011-024 + 079-102 + 104-108) and explicit is_core overrides depth_rank."""
+        from adapters.c200_replay.evaluate_accuracy import _is_core_seat
+        from adapters.c200_replay.roi_config import build_c200_roi_config
+
+        cfg = build_c200_roi_config()
+        expected_core = (
+            {f"LC2-E-{i:03d}" for i in range(11, 25)}
+            | {f"LC2-E-{i:03d}" for i in range(79, 103)}
+            | {f"LC2-E-{i:03d}" for i in range(104, 109)}
+        )
+        actual_core = {sid for sid, spec in cfg["seats"].items() if _is_core_seat(spec)}
+        self.assertEqual(len(expected_core), 43)
+        self.assertEqual(cfg["summary"]["core_seats"], 43)
+        self.assertEqual(actual_core, expected_core)
+        # Explicit is_core flag takes precedence over depth_rank fallback
+        self.assertTrue(_is_core_seat({"is_core": True, "depth_rank": 10}))
+        self.assertFalse(_is_core_seat({"is_core": False, "depth_rank": 99}))
+        self.assertTrue(_is_core_seat({"depth_rank": 44}))
+        self.assertFalse(_is_core_seat({"depth_rank": 43}))
+
 
 if __name__ == "__main__":
     unittest.main()

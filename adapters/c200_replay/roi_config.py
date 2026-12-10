@@ -91,6 +91,22 @@ def build_c200_roi_config() -> dict[str, Any]:
     - Preserves legacy `seat_poly` / `desk_poly` aliases for backwards-compatible renderers.
     """
     seats: dict[str, dict[str, Any]] = {}
+    core_zone_groups = frozenset(
+        {
+            "left_table_5_south",
+            "left_table_6_north",
+            "left_table_6_south",
+            "left_table_7_north",
+            "left_table_7_south",
+            "right_cluster_3_front",
+            "right_cluster_4_back",
+            "right_cluster_4_front",
+            "right_cluster_5_back",
+            "right_cluster_5_front",
+            "right_cluster_6_back",
+            "right_cluster_6_front",
+        }
+    )
 
     def add_seat(
         seat_id: str,
@@ -108,6 +124,7 @@ def build_c200_roi_config() -> dict[str, Any]:
             "seat_id": seat_id,
             "vision_coverage": coverage.value,
             "person_only": coverage == VisionCoverage.PARTIAL,
+            "is_core": zone_group in core_zone_groups,
             "anchor_mode": anchor_mode,
             "person_polys": person_polys,
             "desk_polys": desk_polys,
@@ -761,6 +778,7 @@ def build_c200_roi_config() -> dict[str, Any]:
         "summary": {
             "total_zone_seats": 108,
             "monitored_seats": len(seats),
+            "core_seats": sum(1 for s in seats.values() if s.get("is_core")),
             "full_seats": sum(1 for s in seats.values() if s["vision_coverage"] == "FULL"),
             "partial_seats": sum(1 for s in seats.values() if s["vision_coverage"] == "PARTIAL"),
             "blind_seats": sum(1 for v in all_coverages.values() if v == "BLIND"),
