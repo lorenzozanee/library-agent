@@ -148,10 +148,17 @@ class LibraryReplayEngine:
         # Bootstrap directly to initial_pos (default frame 0)
         self.jump_to(initial_pos)
 
-    def clone_for_session(self, *, initial_pos: int | None = None) -> LibraryReplayEngine:
+    def clone_for_session(
+        self, *, initial_pos: int | None = None, default_model: str | None = None
+    ) -> LibraryReplayEngine:
         """Create a lightweight per-device engine sharing immutable vision/booking/ROI data."""
         pos = self._current_pos if initial_pos is None else initial_pos
         default_models = self._vision_sources[self._default_image_source]
+        chosen_model = (
+            default_model
+            if default_model and default_model in default_models
+            else self._default_model
+        )
         return LibraryReplayEngine(
             repo_root=self._repo_root,
             booking_adapter=self._booking_adapter,
@@ -162,7 +169,7 @@ class LibraryReplayEngine:
             accuracy_reports=self._accuracy_reports,
             default_image_source=self._default_image_source,
             rule_config=self._default_rule_config,
-            default_model=self._default_model,
+            default_model=chosen_model,
             accuracy_report=self._accuracy_reports.get(self._default_image_source),
             feedback_store=self._feedback_store,
             seat_gt_frames=self._seat_gt_frames,

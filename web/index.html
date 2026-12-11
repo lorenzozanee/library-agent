@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>交大主馆 C200 东区 · 自习座位智能感知与协同调度智能体</title>
   <script src="/theme-init.js?v=1"></script>
-  <link rel="stylesheet" href="/styles.css?v=21" />
+  <link rel="stylesheet" href="/styles.css?v=22" />
 </head>
 <body>
   <!-- Top Global Causal Replay Header -->
@@ -31,7 +31,9 @@
           <button class="seg-btn" data-model="yolo11s">s</button>
           <button class="seg-btn" data-model="yolo11m">m</button>
           <button class="seg-btn" data-model="yolo11l">l</button>
-          <button class="seg-btn active" data-model="yolo11x">x</button>
+          <button class="seg-btn" data-model="yolo11x">x</button>
+          <button class="seg-btn is-ft" data-model="yolo11s_ft">sft</button>
+          <button class="seg-btn is-ft active" data-model="yolo11x_ft">xft</button>
         </div>
 
         <nav class="desktop-view-switch" id="desktopViewSwitch">
@@ -562,6 +564,6 @@
   <!-- Transient Toast Feedback -->
   <div class="toast-banner hidden" id="toastBanner" role="status" aria-live="polite"></div>
 
-  <script src="/app.js?v=34"></script>
+  <script src="/app.js?v=35"></script>
 </body>
 </html>

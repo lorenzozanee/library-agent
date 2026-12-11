@@ -128,9 +128,11 @@
     }
 
     const htmlParts = [];
+    const availSet = new Set(Array.isArray(payload.available_models) ? payload.available_models : []);
     for (const [gk, grp] of groupMap) {
       const hasNumbers = grp.items.some((i) => i.type === "number");
-      const boolItems = grp.items.filter((i) => i.type !== "number");
+      const hasMultiSelect = grp.items.some((i) => i.type === "multi_select");
+      const boolItems = grp.items.filter((i) => i.type !== "number" && i.type !== "multi_select");
       const enabledCount = boolItems.filter((i) => i.value).length;
       const headBadge = hasNumbers
         ? (() => {
@@ -138,12 +140,85 @@
             const zMax = Number(payload.settings?.camera_zoom_max ?? 8.0);
             return `当前范围 ${zMin.toFixed(1)}× ~ ${zMax.toFixed(1)}×`;
           })()
+        : hasMultiSelect
+        ? (() => {
+            const msItem = grp.items.find((i) => i.type === "multi_select");
+            const selLen = Array.isArray(msItem?.value) ? msItem.value.length : 0;
+            const totLen = Array.isArray(msItem?.options) ? msItem.options.length : 0;
+            return `已选 ${selLen} / ${totLen} 个`;
+          })()
         : `${enabledCount} / ${boolItems.length} 开启`;
 
       const rowsHtml = grp.items
         .map((item) => {
           const disabled = state.savingKeys.has(item.key) || state.savingKeys.has(`group:${gk}`);
           const safeKey = escapeHtml(item.key);
+          if (item.type === "multi_select") {
+            const selected = new Set(Array.isArray(item.value) ? item.value : []);
+            const opts = Array.isArray(item.options) ? item.options : [];
+            const chipsHtml = opts
+              .map((opt) => {
+                const val = String(opt.value || "");
+                const isSel = selected.has(val);
+                const isFt = Boolean(opt.is_ft);
+                const isLoaded = availSet.size === 0 || availSet.has(val);
+                const shortText = escapeHtml(opt.short_label || opt.label || val);
+                const subText = escapeHtml(opt.label || "");
+                return `
+                  <button
+                    type="button"
+                    class="ms-chip${isSel ? " is-selected" : ""}${isFt ? " is-ft" : ""}${!isLoaded ? " is-unloaded" : ""}"
+                    data-ms-key="${safeKey}"
+                    data-ms-val="${escapeHtml(val)}"
+                    aria-pressed="${isSel ? "true" : "false"}"
+                    ${disabled ? "disabled" : ""}
+                  >
+                    <span class="ms-chip-check" aria-hidden="true">${isSel ? "✓" : ""}</span>
+                    <span class="ms-chip-body">
+                      <span class="ms-chip-top">
+                        <span class="ms-chip-short mono">${shortText}</span>
+                        ${isFt && isLoaded ? `<span class="ms-chip-tag is-ft-tag">微调</span>` : ""}
+                        ${!isLoaded ? `<span class="ms-chip-tag">未加载</span>` : ""}
+                      </span>
+                      <span class="ms-chip-sub" title="${subText}">${subText}</span>
+                    </span>
+                  </button>
+                `;
+              })
+              .join("");
+            const allSelected = opts.length > 0 && opts.every((o) => selected.has(o.value));
+            const selectedKey = opts.map((o) => o.value).filter((v) => selected.has(v)).join(",");
+            const compareFtKey = opts
+              .map((o) => o.value)
+              .filter((v) => ["yolo11s", "yolo11x", "yolo11s_ft", "yolo11x_ft"].includes(v))
+              .join(",");
+            const ftOnlyKey = opts
+              .map((o) => o.value)
+              .filter((v) => ["yolo11s_ft", "yolo11x_ft"].includes(v))
+              .join(",");
+            return `
+              <div class="setting-row setting-row-block" data-setting-row="${safeKey}">
+                <div class="setting-info">
+                  <div class="setting-title-line">
+                    <span class="setting-title">${escapeHtml(item.label)}</span>
+                    <span class="setting-key-pill mono">${safeKey}</span>
+                  </div>
+                  <p class="setting-desc">${escapeHtml(item.description)}</p>
+                </div>
+                <div class="ms-grid" role="group" aria-label="${escapeHtml(item.label)}">
+                  ${chipsHtml}
+                </div>
+                <div class="ms-presets">
+                  <span class="group-foot-hint">点击任意档位即刻生效（至少保留 ${Number(item.min_selected || 1)} 个）</span>
+                  <div class="group-foot-actions">
+                    <button type="button" class="ghost-btn" data-ms-preset="${safeKey}" data-preset="all" ${disabled || allSelected ? "disabled" : ""}>全选 (${opts.length})</button>
+                    <button type="button" class="ghost-btn" data-ms-preset="${safeKey}" data-preset="compare_ft" ${disabled || selectedKey === compareFtKey ? "disabled" : ""}>基础 + 微调 (s/x/sft/xft)</button>
+                    <button type="button" class="ghost-btn" data-ms-preset="${safeKey}" data-preset="ft_only" ${disabled || selectedKey === ftOnlyKey ? "disabled" : ""}>仅微调 (sft/xft)</button>
+                  </div>
+                </div>
+              </div>
+            `;
+          }
           if (item.type === "number") {
             const val = Number(item.value ?? item.default ?? 3.0);
             const minV = Number(item.min ?? 1.0);
@@ -334,6 +409,97 @@
     groupsContainer.querySelectorAll("button[data-reset-num-group]").forEach((btn) => {
       btn.addEventListener("click", () => handleResetNumericGroup(btn.dataset.resetNumGroup));
     });
+
+    groupsContainer.querySelectorAll("button[data-ms-key]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        handleToggleMultiSelectOption(btn.dataset.msKey, btn.dataset.msVal);
+      });
+    });
+
+    groupsContainer.querySelectorAll("button[data-ms-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        handleApplyMultiSelectPreset(btn.dataset.msPreset, btn.dataset.preset);
+      });
+    });
+  }
+
+  function findSettingItem(key) {
+    return (state.payload?.items || []).find((i) => i.key === key) || null;
+  }
+
+  async function saveMultiSelectSetting(key, nextValues, toastText) {
+    if (!key || state.savingKeys.has(key)) return;
+    state.savingKeys.add(key);
+    renderSettings();
+    try {
+      const updated = await apiJson("/api/settings/admin", {
+        method: "PUT",
+        body: JSON.stringify({ settings: { [key]: nextValues } }),
+      });
+      state.payload = updated;
+      const avail = Array.isArray(updated.available_models) ? updated.available_models : [];
+      const hasLoadedOverlap = avail.length === 0 || nextValues.some((v) => avail.includes(v));
+      if (!hasLoadedOverlap) {
+        showToast("已保存配置，但所选档位均未加载，前端将自动回退展示已加载模型");
+      } else {
+        showToast(toastText || `已更新展示模型档位（共 ${nextValues.length} 个），全站在线页面即将同步`);
+      }
+    } catch (err) {
+      if (err.status === 401 || err.status === 503) {
+        state.authenticated = false;
+        state.payload = null;
+        renderAuthView();
+        showToast("授权已失效，请重新验证口令");
+        return;
+      }
+      showToast(`保存失败：${err.message}`);
+    } finally {
+      state.savingKeys.delete(key);
+      if (state.authenticated) renderSettings();
+    }
+  }
+
+  function handleToggleMultiSelectOption(key, val) {
+    const item = findSettingItem(key);
+    if (!item || !val) return;
+    const opts = Array.isArray(item.options) ? item.options : [];
+    const current = new Set(Array.isArray(item.value) ? item.value : []);
+    const minSel = Number(item.min_selected || 1);
+    const turningOn = !current.has(val);
+    if (!turningOn && current.size <= minSel) {
+      showToast(`至少保留 ${minSel} 个展示模型档位`);
+      return;
+    }
+    if (turningOn) current.add(val);
+    else current.delete(val);
+    const ordered = opts.map((o) => o.value).filter((v) => current.has(v));
+    const optMeta = opts.find((o) => o.value === val);
+    const shortName = optMeta?.short_label || optMeta?.label || val;
+    saveMultiSelectSetting(
+      key,
+      ordered,
+      `模型「${shortName}」已${turningOn ? "开启展示" : "隐藏"}（当前共展示 ${ordered.length} 个）`
+    );
+  }
+
+  function handleApplyMultiSelectPreset(key, preset) {
+    const item = findSettingItem(key);
+    if (!item) return;
+    const opts = Array.isArray(item.options) ? item.options : [];
+    const allVals = opts.map((o) => o.value);
+    let nextVals = allVals;
+    let label = "全部 7 档模型";
+    if (preset === "compare_ft") {
+      const target = new Set(["yolo11s", "yolo11x", "yolo11s_ft", "yolo11x_ft"]);
+      nextVals = allVals.filter((v) => target.has(v));
+      label = "s / x / sft / xft 对比组合";
+    } else if (preset === "ft_only") {
+      const target = new Set(["yolo11s_ft", "yolo11x_ft"]);
+      nextVals = allVals.filter((v) => target.has(v));
+      label = "仅微调模型 (sft / xft)";
+    }
+    if (!nextVals.length) return;
+    saveMultiSelectSetting(key, nextVals, `已切换展示为：${label}`);
   }
 
   async function handleSaveNumericGroup(gk) {
@@ -482,7 +648,7 @@
       });
       state.payload = updated;
       renderSettings();
-      showToast("已恢复全部全局开关为默认开启状态");
+      showToast("已恢复全部全局设置为默认值");
     } catch (err) {
       if (err.status === 401 || err.status === 503) {
         state.authenticated = false;

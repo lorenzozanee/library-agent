@@ -553,6 +553,153 @@ code {
   border-radius: 8px;
 }
 
+/* Multi-select Model Visibility Chips */
+.setting-row-block {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+}
+
+.ms-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  gap: 8px;
+}
+
+.ms-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--panel-alt);
+  color: var(--ink-muted);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.16s, background 0.16s, color 0.16s, transform 0.12s;
+}
+
+.ms-chip:hover:not(:disabled) {
+  border-color: var(--sjtu);
+  transform: translateY(-1px);
+}
+
+.ms-chip:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.ms-chip-check {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--panel);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 800;
+  color: #ffffff;
+  flex-shrink: 0;
+}
+
+.ms-chip-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  gap: 1px;
+}
+
+.ms-chip-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ms-chip-short {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--ink);
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+}
+
+.ms-chip-tag {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ink-subtle);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 4px;
+  line-height: 1.45;
+  flex-shrink: 0;
+}
+
+.ms-chip-tag.is-ft-tag {
+  color: var(--emerald);
+  border-color: var(--emerald);
+  background: var(--panel);
+}
+
+.ms-chip-sub {
+  font-size: 11px;
+  color: var(--ink-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.3;
+}
+
+.ms-chip.is-selected {
+  border-color: var(--sjtu);
+  background: var(--sjtu-soft);
+  color: var(--ink);
+}
+
+.ms-chip.is-selected .ms-chip-check {
+  border-color: var(--sjtu);
+  background: var(--sjtu);
+}
+
+.ms-chip.is-selected .ms-chip-short {
+  color: var(--sjtu);
+}
+
+.ms-chip.is-ft.is-selected {
+  border-color: var(--emerald);
+  background: var(--emerald-soft);
+}
+
+.ms-chip.is-ft.is-selected .ms-chip-check {
+  border-color: var(--emerald);
+  background: var(--emerald);
+}
+
+.ms-chip.is-ft.is-selected .ms-chip-short {
+  color: var(--emerald);
+}
+
+.ms-chip.is-unloaded {
+  border-style: dashed;
+}
+
+.ms-presets {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+}
+
 /* Toast */
 .toast-banner {
   position: fixed;

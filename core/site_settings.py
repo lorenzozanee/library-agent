@@ -4,11 +4,45 @@ import json
 import math
 import os
 import threading
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+VISION_MODEL_OPTIONS: tuple[dict[str, Any], ...] = (
+    {"value": "yolo11n", "short_label": "n", "label": "模型 N", "is_ft": False},
+    {"value": "yolo11s", "short_label": "s", "label": "模型 S", "is_ft": False},
+    {"value": "yolo11m", "short_label": "m", "label": "模型 M", "is_ft": False},
+    {"value": "yolo11l", "short_label": "l", "label": "模型 L", "is_ft": False},
+    {"value": "yolo11x", "short_label": "x", "label": "模型 X", "is_ft": False},
+    {"value": "yolo11s_ft", "short_label": "sft", "label": "模型 SFT", "is_ft": True},
+    {"value": "yolo11x_ft", "short_label": "xft", "label": "模型 XFT", "is_ft": True},
+)
+ALL_VISION_MODEL_VALUES: tuple[str, ...] = tuple(opt["value"] for opt in VISION_MODEL_OPTIONS)
+PREFERRED_VISION_MODEL_ORDER: tuple[str, ...] = (
+    "yolo11x_ft",
+    "yolo11x",
+    "yolo11s_ft",
+    "yolo11s",
+    "yolo11l",
+    "yolo11m",
+    "yolo11n",
+)
+
+SettingValue = bool | float | list[str]
+
 SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
+    {
+        "key": "visible_vision_models",
+        "type": "multi_select",
+        "group": "vision_models",
+        "group_label": "视觉模型档位展示",
+        "label": "网页端展示的视觉模型档位（7 选多）",
+        "description": "自由勾选在顶栏模型切换器与离线真值评测对比条中展示的视觉模型档位（至少保留 1 个）；未勾选的模型将在前端隐藏，若当前正在查看被隐藏的模型将自动切换至已勾选的首选模型。",
+        "options": [dict(opt) for opt in VISION_MODEL_OPTIONS],
+        "min_selected": 1,
+        "default": list(ALL_VISION_MODEL_VALUES),
+    },
     {
         "key": "show_gt_comparison",
         "type": "bool",
@@ -127,12 +161,24 @@ SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
     },
 )
 
+def _clone_setting_value(val: SettingValue) -> SettingValue:
+    return list(val) if isinstance(val, list) else val
+
+
+def _clone_settings_dict(values: dict[str, SettingValue]) -> dict[str, SettingValue]:
+    return {k: _clone_setting_value(v) for k, v in values.items()}
+
+
 SITE_SETTINGS_META: dict[str, dict[str, Any]] = {
     item["key"]: item for item in SITE_SETTINGS_SCHEMA
 }
-SITE_SETTINGS_DEFAULTS: dict[str, bool | float] = {
+SITE_SETTINGS_DEFAULTS: dict[str, SettingValue] = {
     item["key"]: (
-        float(item["default"]) if item.get("type") == "number" else bool(item["default"])
+        float(item["default"])
+        if item.get("type") == "number"
+        else list(item["default"])
+        if item.get("type") == "multi_select"
+        else bool(item["default"])
     )
     for item in SITE_SETTINGS_SCHEMA
 }
@@ -143,7 +189,7 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
-def _validate_setting_value(key: str, val: Any) -> bool | float:
+def _validate_setting_value(key: str, val: Any) -> SettingValue:
     meta = SITE_SETTINGS_META[key]
     kind = meta.get("type", "bool")
     if kind == "bool":
@@ -165,10 +211,25 @@ def _validate_setting_value(key: str, val: Any) -> bool | float:
         if num < lo or num > hi:
             raise ValueError(f"配置项 {key} 超出允许范围 [{lo}, {hi}]")
         return num
+    if kind == "multi_select":
+        if not isinstance(val, list):
+            raise ValueError(f"配置项 {key} 必须为字符串数组")
+        allowed_order = [str(opt["value"]) for opt in meta.get("options", ())]
+        allowed_set = set(allowed_order)
+        seen: set[str] = set()
+        for item in val:
+            if not isinstance(item, str) or item not in allowed_set:
+                raise ValueError(f"配置项 {key} 包含不支持的选项: {item!r}")
+            seen.add(item)
+        ordered = [v for v in allowed_order if v in seen]
+        min_sel = int(meta.get("min_selected", 1))
+        if len(ordered) < min_sel:
+            raise ValueError(f"配置项 {key} 至少保留 {min_sel} 个选项")
+        return ordered
     raise ValueError(f"配置项 {key} 类型不受支持")
 
 
-def _validate_cross_field_invariants(values: dict[str, bool | float]) -> None:
+def _validate_cross_field_invariants(values: dict[str, SettingValue]) -> None:
     z_min = float(values["camera_zoom_min"])
     z_max = float(values["camera_zoom_max"])
     if z_min > z_max:
@@ -185,7 +246,7 @@ class SiteSettingsStore:
     def __init__(self, path: Path) -> None:
         self._path = path
         self._lock = threading.RLock()
-        self._values: dict[str, bool | float] = dict(SITE_SETTINGS_DEFAULTS)
+        self._values: dict[str, SettingValue] = _clone_settings_dict(SITE_SETTINGS_DEFAULTS)
         self._version: int = 1
         self._updated_at: str | None = None
         self._load_locked()
@@ -201,7 +262,7 @@ class SiteSettingsStore:
             return
         stored_vals = raw.get("settings")
         if isinstance(stored_vals, dict):
-            candidate = dict(self._values)
+            candidate = _clone_settings_dict(self._values)
             for key in VALID_SITE_SETTING_KEYS:
                 if key in stored_vals:
                     try:
@@ -226,7 +287,7 @@ class SiteSettingsStore:
         payload = {
             "version": self._version,
             "updated_at": self._updated_at,
-            "settings": dict(self._values),
+            "settings": _clone_settings_dict(self._values),
         }
         tmp_path = self._path.with_suffix(".json.tmp")
         tmp_path.write_text(
@@ -235,14 +296,14 @@ class SiteSettingsStore:
         )
         os.replace(tmp_path, self._path)
 
-    def get_public_values(self) -> dict[str, bool | float]:
+    def get_public_values(self) -> dict[str, SettingValue]:
         with self._lock:
-            return dict(self._values)
+            return _clone_settings_dict(self._values)
 
     def get_public_payload(self) -> dict[str, Any]:
         with self._lock:
             return {
-                "settings": dict(self._values),
+                "settings": _clone_settings_dict(self._values),
                 "version": self._version,
                 "updated_at": self._updated_at,
             }
@@ -251,18 +312,47 @@ class SiteSettingsStore:
         with self._lock:
             return self._version
 
+    def resolve_visible_models(self, available_models: Sequence[str]) -> list[str]:
+        """Return the ordered intersection of available_models and visible_vision_models.
+
+        Falls back to all available_models if the intersection is empty so the UI
+        never renders an empty switcher.
+        """
+        avail = list(available_models)
+        if not avail:
+            return []
+        with self._lock:
+            raw_visible = self._values.get("visible_vision_models")
+            visible_set = set(raw_visible) if isinstance(raw_visible, list) else set(ALL_VISION_MODEL_VALUES)
+        filtered = [m for m in avail if m in visible_set]
+        return filtered if filtered else avail
+
+    def pick_preferred_visible_model(
+        self,
+        available_models: Sequence[str],
+        preferred_order: Sequence[str] = PREFERRED_VISION_MODEL_ORDER,
+    ) -> str | None:
+        visible = self.resolve_visible_models(available_models)
+        if not visible:
+            return None
+        visible_set = set(visible)
+        for m in preferred_order:
+            if m in visible_set:
+                return m
+        return visible[0]
+
     def get_admin_payload(self) -> dict[str, Any]:
         with self._lock:
             items = [
                 {
                     **item,
-                    "value": self._values[item["key"]],
+                    "value": _clone_setting_value(self._values[item["key"]]),
                 }
                 for item in SITE_SETTINGS_SCHEMA
             ]
             return {
-                "settings": dict(self._values),
-                "defaults": dict(SITE_SETTINGS_DEFAULTS),
+                "settings": _clone_settings_dict(self._values),
+                "defaults": _clone_settings_dict(SITE_SETTINGS_DEFAULTS),
                 "items": items,
                 "version": self._version,
                 "updated_at": self._updated_at,
@@ -274,12 +364,12 @@ class SiteSettingsStore:
         unknown = [k for k in patch.keys() if k not in VALID_SITE_SETTING_KEYS]
         if unknown:
             raise ValueError(f"包含未知配置项: {', '.join(sorted(map(str, unknown)))}")
-        validated: dict[str, bool | float] = {}
+        validated: dict[str, SettingValue] = {}
         for k, v in patch.items():
             validated[k] = _validate_setting_value(k, v)
 
         with self._lock:
-            candidate = dict(self._values)
+            candidate = _clone_settings_dict(self._values)
             candidate.update(validated)
             _validate_cross_field_invariants(candidate)
             changed = any(self._values[k] != v for k, v in validated.items())
@@ -294,7 +384,7 @@ class SiteSettingsStore:
         with self._lock:
             changed = any(self._values[k] != v for k, v in SITE_SETTINGS_DEFAULTS.items())
             if changed or not self._path.exists():
-                self._values = dict(SITE_SETTINGS_DEFAULTS)
+                self._values = _clone_settings_dict(SITE_SETTINGS_DEFAULTS)
                 self._version += 1
                 self._updated_at = _utc_now_iso()
                 self._save_locked()

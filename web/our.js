@@ -45,8 +45,8 @@
     yolo11m: "模型 M",
     yolo11l: "模型 L",
     yolo11x: "模型 X",
-    yolo11s_ft: "模型 S-FT",
-    yolo11x_ft: "模型 X-FT",
+    yolo11s_ft: "模型 SFT",
+    yolo11x_ft: "模型 XFT",
   };
 
   function readInitialTab() {

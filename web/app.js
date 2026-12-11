@@ -14,6 +14,8 @@
     playTimer: null,
     playLoopId: 0,
     reqSeq: 0,
+    autoSwitchInFlight: false,
+    autoSwitchRetryAfter: 0,
     modalReqSeq: 0,
     modalOpen: false,
     ticketFilter: "PENDING_VERIFY",
@@ -435,14 +437,15 @@
   }
 
   const MODEL_ORDER = ["yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x", "yolo11s_ft", "yolo11x_ft"];
+  const PREFERRED_MODEL_ORDER = ["yolo11x_ft", "yolo11x", "yolo11s_ft", "yolo11s", "yolo11l", "yolo11m", "yolo11n"];
   const MODEL_SHORT = {
     yolo11n: "n",
     yolo11s: "s",
     yolo11m: "m",
     yolo11l: "l",
     yolo11x: "x",
-    yolo11s_ft: "s-FT",
-    yolo11x_ft: "x-FT",
+    yolo11s_ft: "sft",
+    yolo11x_ft: "xft",
   };
   const MODEL_DISPLAY = {
     yolo11n: "模型 N",
@@ -450,9 +453,59 @@
     yolo11m: "模型 M",
     yolo11l: "模型 L",
     yolo11x: "模型 X",
-    yolo11s_ft: "模型 S-FT",
-    yolo11x_ft: "模型 X-FT",
+    yolo11s_ft: "模型 SFT",
+    yolo11x_ft: "模型 XFT",
   };
+
+  function getVisibleModels(availableModels) {
+    const avail = Array.isArray(availableModels) && availableModels.length ? availableModels : [];
+    const orderedAvail = MODEL_ORDER.filter((m) => avail.includes(m));
+    if (!orderedAvail.length) return [];
+    const ss = state.snap?.site_settings || state.meta?.site_settings;
+    const configured = ss && Array.isArray(ss.visible_vision_models) ? ss.visible_vision_models : null;
+    if (!configured || !configured.length) return orderedAvail;
+    const allowed = new Set(configured);
+    const filtered = orderedAvail.filter((m) => allowed.has(m));
+    return filtered.length ? filtered : orderedAvail;
+  }
+
+  function ensureActiveModelVisible(snap) {
+    if (!snap || !snap.active_model) return;
+    const visible = getVisibleModels(snap.available_models);
+    if (!visible.length || visible.includes(snap.active_model)) {
+      state.autoSwitchInFlight = false;
+      state.autoSwitchRetryAfter = 0;
+      return;
+    }
+    const target = PREFERRED_MODEL_ORDER.find((m) => visible.includes(m)) || visible[0];
+    if (!target || target === snap.active_model) return;
+    if (state.autoSwitchInFlight || Date.now() < state.autoSwitchRetryAfter) return;
+    state.autoSwitchInFlight = true;
+    enqueueReplayMutation(async () => {
+      try {
+        const latestVisible = getVisibleModels(state.snap?.available_models || snap.available_models);
+        if (state.snap && latestVisible.includes(state.snap.active_model)) {
+          return;
+        }
+        const nextSnap = await apiJson("/api/replay/model", {
+          method: "POST",
+          body: JSON.stringify({ model: target }),
+        });
+        state.reqSeq += 1;
+        state.snap = nextSnap;
+        state.autoSwitchRetryAfter = 0;
+        renderAll();
+        if (state.modalOpen && state.highlightedSeat) {
+          openSeatModal(state.highlightedSeat);
+        }
+      } catch (err) {
+        console.error("Auto model switch failed:", err);
+        state.autoSwitchRetryAfter = Date.now() + 2500;
+      } finally {
+        state.autoSwitchInFlight = false;
+      }
+    });
+  }
 
   const IMAGE_SOURCE_ORDER = ["clean", "ai_restore"];
   const IMAGE_SOURCE_LABEL = {
@@ -493,8 +546,7 @@
   function renderModelSwitch(availableModels, activeModel) {
     const sw = $("modelSwitch");
     if (!sw) return;
-    const avail = Array.isArray(availableModels) && availableModels.length ? availableModels : [];
-    const ordered = MODEL_ORDER.filter((m) => avail.includes(m));
+    const ordered = getVisibleModels(availableModels);
     const key = ordered.join(",");
     if (sw.dataset.renderedModels !== key) {
       sw.dataset.renderedModels = key;
@@ -577,7 +629,7 @@
     $("kpiPending").textContent = String(sum.pending_verify_tickets);
     $("kpiGrace").textContent = `宽限观察中 ${sum.in_grace_tickets} · 绝不自动扣分`;
     $("kpiReminders").textContent = String(sum.total_reminders_sent);
-    const activeLabel = MODEL_DISPLAY[snap.active_model] || snap.active_model.toUpperCase();
+    const activeLabel = MODEL_DISPLAY[snap.active_model] || "视觉模型";
     $("kpiModelSpeed").textContent = `单次幂等 · ${activeLabel} · ${activeSourceLabel} (${snap.model_avg_ms || "--"}ms/帧)`;
 
     $("ticketCountBadge").textContent = String(sum.pending_verify_tickets);
@@ -588,8 +640,7 @@
     // Render multi-model accuracy comparison strip (5 baselines + fine-tuned models side-by-side)
     const bench = $("modelBenchStrip");
     if (bench && snap.all_models_accuracy) {
-      bench.innerHTML = MODEL_ORDER
-        .filter((m) => (snap.available_models || []).includes(m))
+      bench.innerHTML = getVisibleModels(snap.available_models)
         .map((m) => {
           const info = snap.all_models_accuracy[m] || {};
           const accText = typeof info.accuracy === "number" ? `${(info.accuracy * 100).toFixed(1)}%` : "--";
@@ -598,7 +649,7 @@
           const subTag = valText || coreText;
           const msText = info.avg_ms_per_frame ? `${info.avg_ms_per_frame}ms` : "--";
           const isFt = m.endsWith("_ft");
-          const disp = MODEL_DISPLAY[m] || m.toUpperCase();
+          const disp = MODEL_DISPLAY[m] || "视觉模型";
           return `<button class="bench-pill ${m === snap.active_model ? "active" : ""} ${isFt ? "is-ft" : ""}" data-switch-model="${escapeHtml(m)}">
             <strong>${escapeHtml(disp)} · ${escapeHtml(accText)}</strong>
             <span>${subTag ? escapeHtml(subTag) + " · " : ""}${escapeHtml(msText)}</span>
@@ -609,6 +660,8 @@
         btn.addEventListener("click", () => switchVisionModel(btn.dataset.switchModel));
       });
     }
+
+    ensureActiveModelVisible(snap);
   }
 
   // ==================== Custom Rule Threshold Controls ====================

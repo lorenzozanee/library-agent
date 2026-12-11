@@ -2018,8 +2018,87 @@ class TestToolsAndAgent(unittest.TestCase):
                     self.assertEqual(r_reset.json()["settings"]["camera_zoom_min"], 3.0)
                     self.assertEqual(r_reset.json()["settings"]["camera_zoom_max"], 8.0)
                     self.assertGreater(r_reset.json()["version"], ver_after)
+
+                    # 7) visible_vision_models multi_select validation, canonical ordering, persistence & session init
+                    self.assertEqual(
+                        len(r_reset.json()["settings"]["visible_vision_models"]), 7
+                    )
+                    self.assertEqual(
+                        client.put(
+                            "/api/settings/admin",
+                            json={"settings": {"visible_vision_models": []}},
+                        ).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        client.put(
+                            "/api/settings/admin",
+                            json={"settings": {"visible_vision_models": ["yolo11x", "unknown_m"]}},
+                        ).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        client.put(
+                            "/api/settings/admin",
+                            json={"settings": {"visible_vision_models": "yolo11x"}},
+                        ).status_code,
+                        400,
+                    )
+                    # Out-of-order + duplicate values get deduplicated and canonically ordered
+                    r_vis = client.put(
+                        "/api/settings/admin",
+                        json={
+                            "settings": {
+                                "visible_vision_models": ["yolo11x_ft", "yolo11s", "yolo11s_ft", "yolo11s"]
+                            }
+                        },
+                    )
+                    self.assertEqual(r_vis.status_code, 200)
+                    self.assertEqual(
+                        r_vis.json()["settings"]["visible_vision_models"],
+                        ["yolo11s", "yolo11s_ft", "yolo11x_ft"],
+                    )
+                    self.assertIn("available_models", r_vis.json())
+                    # Reload from disk preserves multi_select
+                    reloaded_vis = SiteSettingsStore(Path(tmpdir) / "site_settings.json")
+                    self.assertEqual(
+                        reloaded_vis.get_public_values()["visible_vision_models"],
+                        ["yolo11s", "yolo11s_ft", "yolo11x_ft"],
+                    )
+                    # New device session starts on a preferred visible model when default is hidden
+                    r_only_s = client.put(
+                        "/api/settings/admin",
+                        json={"settings": {"visible_vision_models": ["yolo11s"]}},
+                    )
+                    self.assertEqual(r_only_s.status_code, 200)
+                    r_new_dev = anon_client.get(
+                        "/api/replay/state",
+                        headers={"X-Device-Id": "dev-visible-model-check-01"},
+                    )
+                    self.assertEqual(r_new_dev.status_code, 200)
+                    self.assertEqual(r_new_dev.json()["active_model"], "yolo11s")
+                    self.assertEqual(
+                        r_new_dev.json()["site_settings"]["visible_vision_models"],
+                        ["yolo11s"],
+                    )
+                    # Reset restores all 7 visible models
+                    r_reset2 = client.post("/api/settings/admin/reset")
+                    self.assertEqual(r_reset2.status_code, 200)
+                    self.assertEqual(
+                        r_reset2.json()["settings"]["visible_vision_models"],
+                        [
+                            "yolo11n",
+                            "yolo11s",
+                            "yolo11m",
+                            "yolo11l",
+                            "yolo11x",
+                            "yolo11s_ft",
+                            "yolo11x_ft",
+                        ],
+                    )
             finally:
                 api_app._site_settings = orig_store
+                api_app._device_sessions.reset()
                 api_app.reset_all_rate_limiters()
 
     def test_real_env_demo_video_route_is_cacheless_and_range_capable(self) -> None:

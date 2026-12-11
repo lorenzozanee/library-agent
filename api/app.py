@@ -718,7 +718,12 @@ class _DeviceSessionManager:
             return _engine, _lock, _registry
 
         # Clone outside manager lock so other devices are not blocked during initial frame replay
-        new_engine = _engine.clone_for_session(initial_pos=_DEFAULT_BOOT_POS)
+        with _lock:
+            base_default_models = list(_engine._vision_sources[_engine._default_image_source].keys())
+        preferred_model = _site_settings.pick_preferred_visible_model(base_default_models)
+        new_engine = _engine.clone_for_session(
+            initial_pos=_DEFAULT_BOOT_POS, default_model=preferred_model
+        )
         new_lock = threading.RLock()
         new_registry = ToolRegistry(new_engine, _weather, lock=new_lock)
 
@@ -789,6 +794,12 @@ def _attach_replay_meta_locked(snap: dict[str, Any]) -> dict[str, Any]:
     return out
 _user_feedback_store = UserFeedbackStore(REPO_ROOT / "data/evolution/user_feedback")
 _site_settings = SiteSettingsStore(REPO_ROOT / "data/evolution/site_settings.json")
+with _lock:
+    _boot_visible = _site_settings.resolve_visible_models(_engine.available_models)
+    if _boot_visible and _engine.active_model not in _boot_visible:
+        _boot_pref = _site_settings.pick_preferred_visible_model(_engine.available_models)
+        if _boot_pref and _boot_pref != _engine.active_model:
+            _engine.switch_model(_boot_pref)
 _feedback_rate_limiter = _FeedbackRateLimiter()
 _fp_report_rate_limiter = _FeedbackRateLimiter(
     window_sec=FP_REPORT_RATE_WINDOW_SEC,
@@ -1070,9 +1081,15 @@ def switch_vision_image_source(req: ImageSourceSwitchRequest, request: Request) 
     eng, lock, _ = _get_session_context(request)
     with lock:
         try:
-            return _attach_replay_meta_locked(eng.switch_image_source(req.image_source))
+            snap = eng.switch_image_source(req.image_source)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        visible = _site_settings.resolve_visible_models(eng.available_models)
+        if visible and eng.active_model not in visible:
+            preferred = _site_settings.pick_preferred_visible_model(eng.available_models)
+            if preferred and preferred != eng.active_model:
+                snap = eng.switch_model(preferred)
+        return _attach_replay_meta_locked(snap)
 
 
 @app.post("/api/replay/rules")
@@ -1296,11 +1313,25 @@ def get_public_site_settings() -> JSONResponse:
     )
 
 
+def _enrich_admin_settings_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    out = dict(payload)
+    with _lock:
+        union_models: list[str] = []
+        seen: set[str] = set()
+        for src_models in _engine._vision_sources.values():
+            for m in src_models.keys():
+                if m not in seen:
+                    seen.add(m)
+                    union_models.append(m)
+    out["available_models"] = union_models
+    return out
+
+
 @app.get("/api/settings/admin")
 def get_admin_site_settings(request: Request) -> JSONResponse:
     _require_owner_auth(request)
     return JSONResponse(
-        _site_settings.get_admin_payload(),
+        _enrich_admin_settings_payload(_site_settings.get_admin_payload()),
         headers={"Cache-Control": "no-store"},
     )
 
@@ -1314,14 +1345,17 @@ def update_admin_site_settings(
         updated = _site_settings.update(req.settings)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return JSONResponse(updated, headers={"Cache-Control": "no-store"})
+    return JSONResponse(
+        _enrich_admin_settings_payload(updated),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/api/settings/admin/reset")
 def reset_admin_site_settings(request: Request) -> JSONResponse:
     _require_owner_auth(request)
     return JSONResponse(
-        _site_settings.reset_defaults(),
+        _enrich_admin_settings_payload(_site_settings.reset_defaults()),
         headers={"Cache-Control": "no-store"},
     )
 
