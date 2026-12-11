@@ -18,6 +18,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
     FileResponse,
+    HTMLResponse,
     JSONResponse,
     PlainTextResponse,
     RedirectResponse,
@@ -29,6 +30,11 @@ from pydantic import BaseModel, Field, StrictBool, field_validator
 
 from adapters.weather_cache import WeatherSunlightCache
 from agent.orchestrator import SeatAgentOrchestrator
+from core.evolution_report import (
+    list_evolution_reports,
+    prepare_online_report_html,
+    resolve_report_path,
+)
 from core.feedback_store import (
     MAX_DATA_URL_LEN,
     MAX_GUIDANCE_LEN,
@@ -65,6 +71,7 @@ from tools.registry import AgentRole, ToolRegistry
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WEB_DIR = REPO_ROOT / "web"
+EVOLUTION_REPORTS_DIR = REPO_ROOT / "reports" / "evolution"
 load_dotenv(REPO_ROOT / ".env", override=False)
 
 MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB hard guard (4 × 5MB base64 + JSON overhead)
@@ -1868,6 +1875,56 @@ def reader_page() -> FileResponse:
     return FileResponse(str(index_path), media_type="text/html")
 
 
+_report_detail_concurrency_limiter = ConcurrencyLimiter(max_per_key=2, max_global=6)
+_report_html_cache_lock = threading.Lock()
+_report_html_cache: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
+_REPORT_HTML_CACHE_MAX_ITEMS = 4
+
+
+def _collect_hidden_evolution_ids() -> set[str]:
+    hidden: set[str] = set()
+    with _lock:
+        fp_store = _engine.feedback_store
+    if fp_store is not None:
+        for rep in fp_store.list_reports(status="ALL", include_hidden=True):
+            if rep.get("hidden_from_readonly") and rep.get("report_id"):
+                hidden.add(str(rep["report_id"]))
+    for fb in _user_feedback_store.list_feedback(status="ALL", include_hidden=True):
+        if fb.get("hidden_from_readonly") and fb.get("feedback_id"):
+            hidden.add(str(fb["feedback_id"]))
+    return hidden
+
+
+@app.get("/api/evolution/reports")
+def list_evolution_reports_api(
+    request: Request,
+    view: Literal["default", "readonly"] = Query(default="default"),
+) -> JSONResponse:
+    is_owner = _is_owner_request_authenticated(request, enforce_header_rate_limit=True)
+    effective_owner = is_owner and view != "readonly"
+    linked_counts: dict[str, int] = {}
+    with _lock:
+        fp_store = _engine.feedback_store
+    if fp_store is not None:
+        for rep in fp_store.list_reports(status="ALL", include_hidden=effective_owner):
+            rf = rep.get("evolution_report_file")
+            if isinstance(rf, str):
+                rf = rf.strip()
+                if rf:
+                    linked_counts[rf] = linked_counts.get(rf, 0) + 1
+    for fb in _user_feedback_store.list_feedback(status="ALL", include_hidden=effective_owner):
+        rf = fb.get("evolution_report_file")
+        if isinstance(rf, str):
+            rf = rf.strip()
+            if rf:
+                linked_counts[rf] = linked_counts.get(rf, 0) + 1
+    reports = list_evolution_reports(EVOLUTION_REPORTS_DIR, linked_counts=linked_counts)
+    return JSONResponse(
+        {"count": len(reports), "reports": reports},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/our", include_in_schema=False)
 @app.get("/our/", include_in_schema=False)
 def our_internal_page() -> FileResponse:
@@ -1877,6 +1934,89 @@ def our_internal_page() -> FileResponse:
     return FileResponse(
         str(our_path),
         media_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/evolution", include_in_schema=False)
+@app.get("/evolution/", include_in_schema=False)
+def evolution_reports_index_page() -> FileResponse:
+    evo_path = WEB_DIR / "evolution.html"
+    if not evo_path.exists():
+        raise HTTPException(status_code=404, detail="Evolution reports index frontend not found")
+    return FileResponse(
+        str(evo_path),
+        media_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/evolution/{filename}", include_in_schema=False)
+def evolution_report_detail_page(
+    filename: str,
+    request: Request,
+    view: Literal["default", "readonly"] = Query(default="default"),
+) -> Response:
+    client_ip = _extract_client_ip(request)
+    is_owner = _is_owner_request_authenticated(request, enforce_header_rate_limit=True)
+    effective_owner = is_owner and view != "readonly"
+    resolved = resolve_report_path(EVOLUTION_REPORTS_DIR, filename)
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="Evolution report not found")
+
+    try:
+        st = resolved.stat()
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="Evolution report not found") from exc
+
+    hidden_ids = set() if effective_owner else _collect_hidden_evolution_ids()
+    hidden_sig = (
+        hashlib.sha256("|".join(sorted(hidden_ids)).encode("utf-8")).hexdigest()[:16]
+        if hidden_ids
+        else ""
+    )
+    readonly_nav = view == "readonly"
+    cache_key = (str(resolved), st.st_mtime_ns, st.st_size, effective_owner, readonly_nav, hidden_sig)
+
+    with _report_html_cache_lock:
+        cached = _report_html_cache.get(cache_key)
+        if cached is not None:
+            _report_html_cache.move_to_end(cache_key)
+            return Response(
+                content=cached,
+                media_type="text/html; charset=utf-8",
+                headers={"Cache-Control": "no-store"},
+            )
+
+    try:
+        with _report_detail_concurrency_limiter.slot(client_ip):
+            try:
+                raw_html = resolved.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                raise HTTPException(status_code=404, detail="Evolution report not found") from exc
+            rendered_bytes = prepare_online_report_html(
+                raw_html,
+                resolved.name,
+                redact_internal=not effective_owner,
+                hidden_ids=hidden_ids,
+                readonly_view=readonly_nav,
+            ).encode("utf-8")
+    except ConcurrencyLimitExceeded as exc:
+        raise HTTPException(
+            status_code=429,
+            detail="当前同时打开的自进化报告过多，请稍候片刻重试",
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from exc
+
+    with _report_html_cache_lock:
+        _report_html_cache[cache_key] = rendered_bytes
+        _report_html_cache.move_to_end(cache_key)
+        while len(_report_html_cache) > _REPORT_HTML_CACHE_MAX_ITEMS:
+            _report_html_cache.popitem(last=False)
+
+    return Response(
+        content=rendered_bytes,
+        media_type="text/html; charset=utf-8",
         headers={"Cache-Control": "no-store"},
     )
 

@@ -29,6 +29,199 @@ _ROLE_LABEL = {
     "visitor": "体验者",
 }
 _SAFE_CSS_COLOR_RE = re.compile(r"^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,20})$")
+SAFE_REPORT_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.html$")
+_REPORT_TS_RE = re.compile(r"(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})")
+_HTML_TITLE_RE = re.compile(r"<title>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_HTML_H1_RE = re.compile(r"<h1[^>]*>(.*?)</h1>", re.IGNORECASE | re.DOTALL)
+_HTML_KPI_RE = re.compile(
+    r'<div class="kpi"><div class="lbl">(.*?)</div><div class="val"[^>]*>(.*?)</div></div>',
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_ANY_SCRIPT_RE = re.compile(r"<script\b[^>]*>.*?</script\s*>", re.IGNORECASE | re.DOTALL)
+_HTML_GUIDANCE_BOX_RE = re.compile(
+    r'<div class="guidance-box">(?:<div[^>]*>.*?</div>\s*)*</div>',
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_ROLE_CONTACT_RE = re.compile(
+    r'(<td><b>(?:读者|馆员|体验者|[^<]{1,20})</b>)\s*·\s*[^<]+(?=<div class="anom-tag">|</td>)',
+    re.IGNORECASE,
+)
+_HTML_TR_RE = re.compile(r"<tr\b[^>]*>.*?</tr>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+
+
+def is_safe_report_filename(filename: str) -> bool:
+    """Strictly allow flat safe .html report filenames (blocks path traversal / hidden files)."""
+    if not isinstance(filename, str):
+        return False
+    if "/" in filename or "\\" in filename or ".." in filename:
+        return False
+    return bool(SAFE_REPORT_FILENAME_RE.fullmatch(filename))
+
+
+def resolve_report_path(reports_dir: Path, filename: str) -> Optional[Path]:
+    """Resolve a safe report filename inside `reports_dir`, rejecting symlinks and escapes."""
+    if not is_safe_report_filename(filename):
+        return None
+    try:
+        base_resolved = reports_dir.resolve()
+        candidate = reports_dir / filename
+        if candidate.is_symlink() or not candidate.is_file():
+            return None
+        resolved = candidate.resolve()
+        if resolved.parent != base_resolved:
+            return None
+        return resolved
+    except OSError:
+        return None
+
+
+def _parse_report_meta(path: Path) -> Optional[dict[str, object]]:
+    """Read only the leading header slice (up to 64 KiB) to extract title/KPIs without loading MBs of base64 images."""
+    try:
+        stat = path.stat()
+        with path.open("rb") as fh:
+            head_text = fh.read(65536).decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+
+    def _clean(raw: str) -> str:
+        return html.unescape(_HTML_TAG_STRIP_RE.sub("", raw)).strip()
+
+    title = ""
+    m_h1 = _HTML_H1_RE.search(head_text)
+    if m_h1:
+        title = _clean(m_h1.group(1))
+    if not title:
+        m_title = _HTML_TITLE_RE.search(head_text)
+        if m_title:
+            title = _clean(m_title.group(1))
+    if not title:
+        title = path.stem
+
+    kpis: list[dict[str, str]] = []
+    for m_kpi in _HTML_KPI_RE.finditer(head_text):
+        lbl = _clean(m_kpi.group(1))
+        val = _clean(m_kpi.group(2))
+        if lbl and val:
+            kpis.append({"label": lbl, "value": val})
+        if len(kpis) >= 8:
+            break
+
+    m_ts = _REPORT_TS_RE.search(path.name)
+    if m_ts:
+        generated_at = f"{m_ts.group(1)}-{m_ts.group(2)}-{m_ts.group(3)} {m_ts.group(4)}:{m_ts.group(5)}:{m_ts.group(6)}"
+        sort_key = f"{m_ts.group(1)}{m_ts.group(2)}{m_ts.group(3)}{m_ts.group(4)}{m_ts.group(5)}{m_ts.group(6)}"
+    else:
+        dt = datetime.fromtimestamp(stat.st_mtime).astimezone()
+        generated_at = dt.strftime("%Y-%m-%d %H:%M:%S")
+        sort_key = dt.strftime("%Y%m%d%H%M%S")
+
+    return {
+        "filename": path.name,
+        "title": title,
+        "generated_at": generated_at,
+        "size_bytes": int(stat.st_size),
+        "url": f"/evolution/{path.name}",
+        "kpis": kpis,
+        "_sort_key": sort_key,
+    }
+
+
+def list_evolution_reports(
+    reports_dir: Path,
+    *,
+    linked_counts: Optional[dict[str, int]] = None,
+) -> list[dict[str, object]]:
+    """List all valid self-evolution HTML reports in `reports_dir`, newest first."""
+    try:
+        if not reports_dir.exists() or not reports_dir.is_dir():
+            return []
+        entries = list(reports_dir.iterdir())
+    except OSError:
+        return []
+    counts = linked_counts or {}
+    items: list[dict[str, object]] = []
+    for p in entries:
+        if not is_safe_report_filename(p.name):
+            continue
+        resolved = resolve_report_path(reports_dir, p.name)
+        if resolved is None:
+            continue
+        meta = _parse_report_meta(resolved)
+        if meta is None:
+            continue
+        meta["linked_count"] = int(counts.get(p.name, 0))
+        items.append(meta)
+    items.sort(key=lambda it: (str(it.get("_sort_key", "")), str(it.get("filename", ""))), reverse=True)
+    for it in items:
+        it.pop("_sort_key", None)
+    return items
+
+
+def prepare_online_report_html(
+    raw_html: str,
+    filename: str,
+    *,
+    redact_internal: bool = False,
+    hidden_ids: Optional[set[str]] = None,
+    readonly_view: bool = False,
+) -> str:
+    """Adapt an offline standalone HTML report for strict CSP (`script-src 'self'`) online serving.
+
+    - Unconditionally strips all `<script>` blocks and injects same-origin `/evolution-report-lightbox.js?v=1`
+      so browsers keep full image lightbox zoom without relaxing strict CSP.
+    - When `redact_internal` is True (anonymous or `?view=readonly`), redacts `<div class="guidance-box">`,
+      user `contact` text, and table rows whose IDs are marked `hidden_from_readonly`.
+    - Injects a compact navigation bar back to `/evolution` and `/our`.
+    """
+    cleaned = _HTML_ANY_SCRIPT_RE.sub("", raw_html)
+    if redact_internal:
+        cleaned = _HTML_GUIDANCE_BOX_RE.sub("", cleaned)
+        cleaned = _HTML_ROLE_CONTACT_RE.sub(r"\1", cleaned)
+        if hidden_ids:
+            escaped_tokens = tuple(f"<small>{html.escape(hid)}</small>" for hid in hidden_ids if hid)
+            if escaped_tokens:
+                cleaned = _HTML_TR_RE.sub(
+                    lambda m: "" if any(tok in m.group(0) for tok in escaped_tokens) else m.group(0),
+                    cleaned,
+                )
+
+    evo_href = "/evolution?view=readonly" if readonly_view else "/evolution"
+    our_href = "/our?view=readonly" if readonly_view else "/our"
+    nav_bar = (
+        '<div class="evo-online-nav" style="position:sticky;top:0;z-index:200;display:flex;'
+        'align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;'
+        'padding:10px 16px;margin:-18px -20px 18px;background:rgba(255,255,255,0.94);'
+        'backdrop-filter:blur(8px);border-bottom:1px solid #e2e8f0;font-size:13px;">'
+        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">'
+        f'<a href="{evo_href}" style="display:inline-flex;align-items:center;gap:4px;'
+        'padding:5px 11px;border-radius:8px;background:#9e1b32;color:#fff;'
+        'text-decoration:none;font-weight:600;">← 全部自进化报告</a>'
+        f'<a href="{our_href}" style="display:inline-flex;align-items:center;gap:4px;'
+        'padding:5px 11px;border-radius:8px;border:1px solid #cbd5e1;background:#fff;'
+        'color:#0f172a;text-decoration:none;font-weight:600;">自进化工作台 (/our)</a>'
+        '<a href="/staff" style="display:inline-flex;align-items:center;gap:4px;'
+        'padding:5px 11px;border-radius:8px;border:1px solid #cbd5e1;background:#fff;'
+        'color:#475569;text-decoration:none;">馆员工作台</a>'
+        "</div>"
+        f'<span style="font-family:ui-monospace,Menlo,monospace;font-size:12px;color:#64748b;">{html.escape(filename)}</span>'
+        "</div>"
+    )
+    body_open = re.search(r"<body[^>]*>", cleaned, flags=re.IGNORECASE)
+    if body_open:
+        cleaned = cleaned[: body_open.end()] + "\n" + nav_bar + cleaned[body_open.end() :]
+    else:
+        cleaned = nav_bar + cleaned
+
+    ext_script = '<script src="/evolution-report-lightbox.js?v=1"></script>'
+    body_closes = list(re.finditer(r"</body>", cleaned, flags=re.IGNORECASE))
+    if body_closes:
+        pos = body_closes[-1].start()
+        cleaned = cleaned[:pos] + ext_script + "\n" + cleaned[pos:]
+    else:
+        cleaned = cleaned + "\n" + ext_script
+    return cleaned
 
 
 @dataclass

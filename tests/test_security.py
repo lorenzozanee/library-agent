@@ -173,7 +173,7 @@ class TestApiAndAgentSecurityIntegration(unittest.TestCase):
         self.assertIn("Disallow: /", robots.text)
         self.assertIn("GPTBot", robots.text)
 
-        for route in ("/staff", "/reader", "/our", "/setting", "/api/health", "/api/meta"):
+        for route in ("/staff", "/reader", "/our", "/evolution", "/setting", "/api/health", "/api/meta", "/api/evolution/reports"):
             resp = client.get(route)
             self.assertEqual(resp.status_code, 200, f"Route failed: {route}")
             self.assertEqual(resp.headers.get("x-frame-options"), "DENY")
@@ -351,6 +351,195 @@ class TestApiAndAgentSecurityIntegration(unittest.TestCase):
             self.assertIn("retry-after", r_lim.headers)
         finally:
             api_app._api_rate_limiters["api_read"] = orig_read_lim
+
+    def test_evolution_reports_index_detail_csp_and_path_traversal_guard(self) -> None:
+        import os
+        import re as _re
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from api import app as api_app
+        from core.evolution_report import (
+            EvolutionKpi,
+            FeedbackEvolutionReportItem,
+            render_evolution_report_html,
+        )
+        from core.feedback_store import UserFeedbackStore
+        from core.site_settings import SiteSettingsStore
+
+        client = TestClient(api_app.app)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            rep_dir = td_path / "reports"
+            rep_dir.mkdir(parents=True, exist_ok=True)
+            fb_store = UserFeedbackStore(td_path / "fb")
+            settings_store = SiteSettingsStore(td_path / "site_settings.json")
+
+            sample_name = "evolution_report_20261211_120000.html"
+            fb_pub = fb_store.record_feedback(
+                category="FEATURE",
+                title="公开测试反馈",
+                description="可见详情",
+                reporter_role="librarian",
+                contact="alice@sjtu.edu.cn",
+                trust_level="INTERNAL",
+            )
+            fb_store.update_evolution_status(
+                fb_pub["feedback_id"],
+                "RESOLVED",
+                resolution="已实现",
+                report_file=f"  {sample_name} ",
+            )
+            fb_hid = fb_store.record_feedback(
+                category="BUG",
+                title="内部隐藏反馈",
+                description="隐藏细节",
+                reporter_role="librarian",
+                contact="secret@sjtu.edu.cn",
+                trust_level="INTERNAL",
+            )
+            fb_store.update_evolution_status(
+                fb_hid["feedback_id"],
+                "RESOLVED",
+                resolution="内部修复",
+                report_file=sample_name,
+            )
+            fb_store.update_readonly_visibility(fb_hid["feedback_id"], True)
+
+            # Create a real offline HTML report containing guidance-box, contact, hidden row, and tricky script tags
+            sample_html = render_evolution_report_html(
+                title="自进化报告在线测试",
+                kpis=[EvolutionKpi("处理总数", "2 条")],
+                feedback_items=[
+                    FeedbackEvolutionReportItem(
+                        feedback_id=fb_pub["feedback_id"],
+                        category="FEATURE",
+                        title="公开测试反馈",
+                        description="可见详情",
+                        submitted_at="2026-12-11T12:00:00",
+                        status="RESOLVED",
+                        analysis_and_action="已实现",
+                        reporter_role="librarian",
+                        contact="alice@sjtu.edu.cn",
+                        trust_level="INTERNAL",
+                        internal_guidance="内部机密处理意见-SECRET-GUIDANCE",
+                    ),
+                    FeedbackEvolutionReportItem(
+                        feedback_id=fb_hid["feedback_id"],
+                        category="BUG",
+                        title="内部隐藏反馈",
+                        description="隐藏细节",
+                        submitted_at="2026-12-11T12:01:00",
+                        status="RESOLVED",
+                        analysis_and_action="内部修复",
+                        reporter_role="librarian",
+                        contact="secret@sjtu.edu.cn",
+                        trust_level="INTERNAL",
+                    ),
+                ],
+            )
+            sample_html = sample_html.replace(
+                "</body>",
+                '<script data-src="bypass">alert(1)</script ></body>',
+            )
+            (rep_dir / sample_name).write_text(sample_html, encoding="utf-8")
+
+            # Create an outside secret file + symlink inside reports dir (must be rejected)
+            secret = td_path / "secret.html"
+            secret.write_text("<html>SECRET</html>", encoding="utf-8")
+            sym_path = rep_dir / "evolution_report_symlink.html"
+            os.symlink(secret, sym_path)
+
+            orig_dir = api_app.EVOLUTION_REPORTS_DIR
+            orig_fb_store = api_app._user_feedback_store
+            orig_site_settings = api_app._site_settings
+            api_app.EVOLUTION_REPORTS_DIR = rep_dir
+            api_app._user_feedback_store = fb_store
+            api_app._site_settings = settings_store
+            with api_app._report_html_cache_lock:
+                api_app._report_html_cache.clear()
+            try:
+                with patch.dict(os.environ, {"EVOLUTION_OWNER_TOKEN": "owner-test-token-123456"}, clear=False):
+                    r_idx = client.get("/evolution")
+                    self.assertEqual(r_idx.status_code, 200)
+                    self.assertEqual(r_idx.headers.get("cache-control"), "no-store")
+
+                    # Anonymous visitor: linked_count excludes hidden item (1, not 2)
+                    r_list_anon = client.get("/api/evolution/reports")
+                    self.assertEqual(r_list_anon.status_code, 200)
+                    data = r_list_anon.json()
+                    self.assertEqual(data["count"], 1)
+                    self.assertEqual(data["reports"][0]["filename"], sample_name)
+                    self.assertEqual(data["reports"][0]["linked_count"], 1)
+
+                    # Owner default view: linked_count includes hidden item (2); ?view=readonly drops back to 1
+                    owner_hdrs = {"X-Owner-Token": "owner-test-token-123456"}
+                    r_list_owner = client.get("/api/evolution/reports", headers=owner_hdrs)
+                    self.assertEqual(r_list_owner.status_code, 200)
+                    self.assertEqual(r_list_owner.json()["reports"][0]["linked_count"], 2)
+
+                    r_list_ro = client.get("/api/evolution/reports?view=readonly", headers=owner_hdrs)
+                    self.assertEqual(r_list_ro.status_code, 200)
+                    self.assertEqual(r_list_ro.json()["reports"][0]["linked_count"], 1)
+
+                    # Anonymous detail: strips ALL inline/bypass scripts, redacts guidance-box, contact & hidden row
+                    r_det_anon = client.get(f"/evolution/{sample_name}")
+                    self.assertEqual(r_det_anon.status_code, 200)
+                    self.assertEqual(r_det_anon.headers.get("cache-control"), "no-store")
+                    self.assertIn("script-src 'self'", r_det_anon.headers.get("content-security-policy", ""))
+                    self.assertIn('/evolution-report-lightbox.js?v=1', r_det_anon.text)
+                    self.assertIn('href="/evolution"', r_det_anon.text)
+                    self.assertNotIn("alert(1)", r_det_anon.text)
+                    self.assertNotIn("SECRET-GUIDANCE", r_det_anon.text)
+                    self.assertNotIn("alice@sjtu.edu.cn", r_det_anon.text)
+                    self.assertNotIn(fb_hid["feedback_id"], r_det_anon.text)
+                    self.assertIn(fb_pub["feedback_id"], r_det_anon.text)
+                    inline_scripts = _re.findall(r"<script(?![^>]*\bsrc=)[^>]*>", r_det_anon.text, flags=_re.I)
+                    self.assertEqual(inline_scripts, [], "Online report detail must not contain inline <script>")
+
+                    # Owner default view sees guidance, contact, and hidden row; ?view=readonly redacts them again
+                    r_det_owner = client.get(f"/evolution/{sample_name}", headers=owner_hdrs)
+                    self.assertEqual(r_det_owner.status_code, 200)
+                    self.assertIn("SECRET-GUIDANCE", r_det_owner.text)
+                    self.assertIn("alice@sjtu.edu.cn", r_det_owner.text)
+                    self.assertIn(fb_hid["feedback_id"], r_det_owner.text)
+
+                    r_det_ro = client.get(f"/evolution/{sample_name}?view=readonly", headers=owner_hdrs)
+                    self.assertEqual(r_det_ro.status_code, 200)
+                    self.assertNotIn("SECRET-GUIDANCE", r_det_ro.text)
+                    self.assertNotIn(fb_hid["feedback_id"], r_det_ro.text)
+                    self.assertIn('href="/evolution?view=readonly"', r_det_ro.text)
+
+                    # Symlink, traversal, non-html, and missing files must all return 404
+                    for bad in (
+                        "/evolution/evolution_report_symlink.html",
+                        "/evolution/nonexistent.html",
+                        "/evolution/..%2Fsecret.html",
+                        "/evolution/.hidden.html",
+                        "/evolution/report.txt",
+                    ):
+                        r_bad = client.get(bad)
+                        self.assertEqual(r_bad.status_code, 404, f"Expected 404 for {bad}, got {r_bad.status_code}")
+
+                    # Global setting switch defaults to True and toggles via /api/settings/admin
+                    r_pub = client.get("/api/settings/public")
+                    self.assertEqual(r_pub.status_code, 200)
+                    self.assertTrue(r_pub.json()["settings"]["show_evolution_reports_entry"])
+
+                    r_upd = client.put(
+                        "/api/settings/admin",
+                        json={"settings": {"show_evolution_reports_entry": False}},
+                        headers=owner_hdrs,
+                    )
+                    self.assertEqual(r_upd.status_code, 200)
+                    self.assertFalse(client.get("/api/settings/public").json()["settings"]["show_evolution_reports_entry"])
+            finally:
+                api_app.EVOLUTION_REPORTS_DIR = orig_dir
+                api_app._user_feedback_store = orig_fb_store
+                api_app._site_settings = orig_site_settings
+                with api_app._report_html_cache_lock:
+                    api_app._report_html_cache.clear()
 
 
 if __name__ == "__main__":

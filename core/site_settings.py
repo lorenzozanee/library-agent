@@ -116,6 +116,15 @@ SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
         "description": "控制馆员工作台底栏及反馈弹窗内是否显示 /our 跳转链接（关闭后仅隐藏入口链接，仍可直接通过 URL 访问）。",
         "default": True,
     },
+    {
+        "key": "show_evolution_reports_entry",
+        "type": "bool",
+        "group": "portal_entry",
+        "group_label": "全站入口与自进化通道",
+        "label": "自进化工作台「自进化报告 (/evolution)」入口与单条报告直达",
+        "description": "控制自进化工作台 (/our) 顶栏「自进化报告 (/evolution)」入口按钮，以及每条已结案记录上的「查看自进化报告」直达按钮显示（关闭后仅隐藏入口按钮，仍可直接通过 URL 访问 /evolution）。",
+        "default": True,
+    },
 )
 
 SITE_SETTINGS_META: dict[str, dict[str, Any]] = {
