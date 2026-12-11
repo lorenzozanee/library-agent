@@ -704,6 +704,7 @@ html[data-theme="dark"] .theme-toggle-btn:hover {
   border-color: var(--sjtu);
   background: var(--sjtu-soft);
   color: var(--ink);
+  box-shadow: 0 0 0 1px var(--sjtu), 0 3px 8px rgba(158, 27, 50, 0.14);
 }
 
 .ms-chip.is-selected .ms-chip-check {
@@ -718,6 +719,7 @@ html[data-theme="dark"] .theme-toggle-btn:hover {
 .ms-chip.is-ft.is-selected {
   border-color: var(--emerald);
   background: var(--emerald-soft);
+  box-shadow: 0 0 0 1px var(--emerald), 0 3px 8px rgba(5, 150, 105, 0.16);
 }
 
 .ms-chip.is-ft.is-selected .ms-chip-check {

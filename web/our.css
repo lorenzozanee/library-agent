@@ -503,9 +503,9 @@ body {
 
 .channel-tab.active {
   border-color: var(--sjtu);
-  background: linear-gradient(135deg, #fff 0%, var(--sjtu-soft) 100%);
-  color: var(--sjtu-dark);
-  box-shadow: 0 4px 14px rgba(158, 27, 50, 0.12);
+  background: linear-gradient(135deg, var(--sjtu) 0%, #b81d38 100%);
+  color: #fff;
+  box-shadow: 0 4px 14px rgba(158, 27, 50, 0.24);
 }
 
 .tab-icon {
@@ -533,9 +533,9 @@ body {
 }
 
 .channel-tab.active .tab-badge {
-  background: var(--sjtu);
-  border-color: var(--sjtu);
-  color: #fff;
+  background: #fff;
+  border-color: rgba(255, 255, 255, 0.85);
+  color: var(--sjtu);
 }
 
 /* ==================== Toolbar ==================== */
@@ -1344,8 +1344,16 @@ html[data-theme="dark"] .theme-toggle-btn:hover {
 }
 
 html[data-theme="dark"] .channel-tab.active {
-  background: linear-gradient(135deg, #1e293b 0%, rgba(225, 29, 72, 0.22) 100%);
-  color: #fda4af;
+  background: linear-gradient(135deg, #e11d48 0%, #be123c 100%);
+  border-color: #fb7185;
+  color: #fff;
+  box-shadow: 0 4px 16px rgba(225, 29, 72, 0.36);
+}
+
+html[data-theme="dark"] .channel-tab.active .tab-badge {
+  background: #fff;
+  border-color: #fff;
+  color: #be123c;
 }
 
 html[data-theme="dark"] .filter-chip.active {
