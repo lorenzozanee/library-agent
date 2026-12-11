@@ -1153,6 +1153,7 @@ body {
 
 @media (max-width: 640px) {
   .our-topbar {
+    position: static;
     padding: 9px 12px;
   }
 
@@ -1272,17 +1273,19 @@ body {
 .theme-toggle-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  flex-shrink: 0;
   border: 1px solid var(--border-strong);
   background: var(--surface);
   color: var(--ink-muted);
   border-radius: 999px;
-  padding: 5px 11px;
-  font-size: 12px;
-  font-weight: 700;
+  font-size: 15px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.12s ease;
 }
 
 .theme-toggle-btn:hover {
@@ -1291,8 +1294,12 @@ body {
   color: var(--ink);
 }
 
+.theme-toggle-btn:active {
+  transform: scale(0.95);
+}
+
 .theme-toggle-ico {
-  font-size: 13px;
+  font-size: 15px;
   line-height: 1;
 }
 
@@ -1341,14 +1348,21 @@ html[data-theme="dark"] .channel-tab.active {
   color: #fda4af;
 }
 
-html[data-theme="dark"] .pill-btn.active {
-  background: #e11d48;
-  border-color: #e11d48;
+html[data-theme="dark"] .filter-chip.active {
+  background: var(--sjtu);
+  border-color: var(--sjtu);
   color: #fff;
+}
+
+html[data-theme="dark"] .route-chip {
+  background: var(--sjtu-soft);
+  border-color: rgba(251, 113, 133, 0.35);
+  color: #fda4af;
 }
 
 html[data-theme="dark"] .channel-hint {
   background: rgba(99, 102, 241, 0.18);
+  border-color: rgba(129, 140, 248, 0.38);
   color: #c7d2fe;
 }
 
@@ -1360,6 +1374,7 @@ html[data-theme="dark"] .status-PENDING {
 html[data-theme="dark"] .status-NEEDS_HUMAN,
 html[data-theme="dark"] .trust-INTERNAL {
   background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(251, 191, 36, 0.42);
   color: #fde68a;
 }
 
@@ -1371,7 +1386,14 @@ html[data-theme="dark"] .status-RESOLVED {
 html[data-theme="dark"] .status-REJECTED,
 html[data-theme="dark"] .trust-EXTERNAL {
   background: #334155;
+  border-color: #475569;
   color: #cbd5e1;
+}
+
+html[data-theme="dark"] .toast-banner {
+  background: #1e293b;
+  color: #f8fafc;
+  border: 1px solid #475569;
 }
 
 html[data-theme="dark"] .guid-badge {
@@ -1392,7 +1414,7 @@ html[data-theme="dark"] .ghost-btn.danger-ghost {
   background: rgba(239, 68, 68, 0.14);
 }
 
-html[data-theme="dark"] .ghost-btn.danger-ghost:hover {
+html[data-theme="dark"] .ghost-btn.danger-ghost:hover:not(:disabled) {
   background: rgba(239, 68, 68, 0.24);
   border-color: rgba(248, 113, 113, 0.6);
 }
@@ -1403,7 +1425,7 @@ html[data-theme="dark"] .ghost-btn.ok-ghost {
   background: rgba(16, 185, 129, 0.14);
 }
 
-html[data-theme="dark"] .ghost-btn.ok-ghost:hover {
+html[data-theme="dark"] .ghost-btn.ok-ghost:hover:not(:disabled) {
   background: rgba(16, 185, 129, 0.24);
   border-color: rgba(52, 211, 153, 0.6);
 }
@@ -1414,7 +1436,7 @@ html[data-theme="dark"] .ghost-btn.warn-ghost {
   background: rgba(245, 158, 11, 0.14);
 }
 
-html[data-theme="dark"] .ghost-btn.warn-ghost:hover {
+html[data-theme="dark"] .ghost-btn.warn-ghost:hover:not(:disabled) {
   background: rgba(245, 158, 11, 0.24);
   border-color: rgba(251, 191, 36, 0.6);
 }

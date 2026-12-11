@@ -23,6 +23,7 @@
 }
 
 html[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #0b1120;
   --panel: #111827;
   --panel-alt: #1e293b;
@@ -135,7 +136,7 @@ code {
   flex-wrap: wrap;
 }
 
-.ghost-btn, .theme-toggle-btn {
+.ghost-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -148,10 +149,52 @@ code {
   font-weight: 600;
   text-decoration: none;
   cursor: pointer;
-  transition: background 0.14s, border-color 0.14s;
+  transition: background 0.14s, border-color 0.14s, opacity 0.14s;
 }
-.ghost-btn:hover, .theme-toggle-btn:hover {
+.ghost-btn:hover:not(:disabled) {
   background: var(--panel-alt);
+}
+.ghost-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.theme-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  flex-shrink: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel);
+  color: var(--ink-muted);
+  font-size: 15px;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.12s ease;
+}
+.theme-toggle-btn:hover {
+  background: var(--panel-alt);
+  border-color: var(--sjtu);
+  color: var(--ink);
+}
+.theme-toggle-btn:active {
+  transform: scale(0.95);
+}
+.theme-toggle-ico {
+  font-size: 15px;
+  line-height: 1;
+}
+html[data-theme="dark"] .theme-toggle-btn {
+  background: #1e293b;
+  color: #fde68a;
+  border-color: #475569;
+}
+html[data-theme="dark"] .theme-toggle-btn:hover {
+  background: #273549;
+  border-color: #fbbf24;
+  color: #fef3c7;
 }
 .danger-ghost {
   color: var(--rose);
