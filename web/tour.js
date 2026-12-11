@@ -29,6 +29,9 @@
   let triggerBtnEl = null;
   let activeSubHighlightEls = [];
   let activeFocusEls = [];
+  let duckTimer = null;
+  let ducked = false;
+  let duckListenAbort = null;
 
   function escapeHtml(s) {
     return String(s ?? "")
@@ -85,6 +88,12 @@
   function settingOn(key, fallback = true) {
     if (!bridge || typeof bridge.getSiteSetting !== "function") return fallback;
     return Boolean(bridge.getSiteSetting(key, fallback));
+  }
+
+  function getEnabledStepIds() {
+    const raw = bridge?.getSiteSetting?.("visible_tour_steps", null);
+    if (!Array.isArray(raw) || raw.length === 0) return null;
+    return new Set(raw.map(String));
   }
 
   function isElementVisible(el) {
@@ -245,13 +254,14 @@
       });
     }
 
-    return [
+    const allSteps = [
       {
         id: "welcome",
+        stepLabel: "",
         badge: "交互式实操引导",
         title: "欢迎体验 · 跟着高亮控件亲手操作全站功能",
         summary:
-          "接下来 9 步会依次高亮页面上的真实按钮与面板，你可以直接点击、缩放、提问并查看实时反馈；悬停或点击引导窗内的功能卡片还能精准定位对应控件。",
+          "接下来会依次高亮页面上的真实按钮与面板，你可以直接点击、缩放、提问并查看实时反馈；悬停或点击引导窗内的功能卡片还能精准定位对应控件。",
         target: null,
         subTargets: [],
         view: null,
@@ -276,6 +286,7 @@
       },
       {
         id: "model-switch",
+        stepLabel: "视觉档位",
         badge: "实操 1 · 视觉档位",
         title: "切换视觉模型档位",
         summary:
@@ -316,6 +327,7 @@
       },
       {
         id: "timeline",
+        stepLabel: "因果回放",
         badge: "实操 2 · 因果回放",
         title: "操控全天实景时间轴与高光剧本",
         summary:
@@ -369,6 +381,7 @@
       },
       {
         id: "camera",
+        stepLabel: "实景感知",
         badge: "实操 3 · 实景感知",
         title: "实景画面自适应放大与叠加层",
         summary:
@@ -410,6 +423,7 @@
       },
       {
         id: "floorplan",
+        stepLabel: "108 座平面图",
         badge: "实操 4 · 108 座平面图",
         title: "点击 108 座实时态势平面图查轨迹",
         summary:
@@ -437,6 +451,7 @@
       },
       {
         id: "tickets",
+        stepLabel: "馆员工单终审",
         badge: "实操 5 · 馆员工单终审",
         title: "馆员预警核验工单（人机协同）",
         summary:
@@ -462,6 +477,12 @@
           panel.addEventListener(
             "click",
             (e) => {
+              if (e.target?.closest?.("button[data-locate]")) {
+                // "定位座位" scrolls the floorplan & auto-zooms the camera: get out of the way
+                duck({ text: "已为你让开视线，请看平面图高亮与实景自动放大效果", holdMs: 6000 });
+                onDone("已定位座位！请注意平面图高亮与实景画面自适应放大");
+                return;
+              }
               if (
                 e.target?.closest?.(
                   ".filter-chip, #btnToggleThresholds, .ticket-card button, .ticket-thumb"
@@ -476,6 +497,7 @@
       },
       {
         id: "ops-qa",
+        stepLabel: "馆员运维助手",
         badge: "实操 6 · 馆员运维助手",
         title: "馆员智能运维自然语言问答",
         summary:
@@ -520,8 +542,53 @@
         },
       },
       {
+        id: "our-workbench",
+        stepLabel: "内部自进化工作台",
+        badge: "实操 7 · 自进化闭环",
+        title: "内部自进化工作台（/our）与双通道反馈闭环",
+        summary:
+          "馆员对工单的「误报驳回」与全站「提建议 / 报 Bug」都会持久化留存，汇总到内部自进化工作台供团队复盘与版本演进。",
+        target: ".librarian-internal-foot",
+        subTargets: ["#btnOpenOurPortal"],
+        view: { mode: "staff", mobileTab: "librarian", librarianTab: "tickets" },
+        prefer: "top",
+        targetTag: "👆 这里是自进化闭环入口",
+        actionPrompt: "馆员工作台底栏提供「内部自进化工作台 (/our)」低调入口，普通读者端不展示",
+        doneText: "已了解自进化闭环入口！点击「下一步 →」继续",
+        autoAdvanceMs: 0,
+        items: [
+          {
+            label: "双通道反馈持久化",
+            desc: "馆员 `误报驳回`（含证据原图快照与补充截图）与全站 `提建议 / 报 Bug` 分别写入 `false_positive_reports/` 与 `user_feedback/`。",
+            focusSelector: "#btnOpenOurPortal",
+          },
+          {
+            label: "只读直入 + 口令解锁写操作",
+            desc: "`/our` 免登录可浏览四大板块历史与证据灯箱；撰写处理建议与流转状态需验证内部操作口令。",
+          },
+          {
+            label: "部署前自进化门禁",
+            desc: "每次部署前自动检查两通道 `PENDING` 队列，`PENDING > 0` 时物理阻断发版，确保反馈不积压。",
+          },
+        ],
+        bindAction: (signal, onDone) => {
+          const foot = document.querySelector(".librarian-internal-foot");
+          if (!foot) return;
+          foot.addEventListener(
+            "click",
+            (e) => {
+              if (e.target?.closest?.("#btnOpenOurPortal")) {
+                onDone("已看到内部自进化工作台入口（演示中不自动跳转）！");
+              }
+            },
+            { signal }
+          );
+        },
+      },
+      {
         id: "reader-chat",
-        badge: "实操 7 · 读者智能找座",
+        stepLabel: "读者智能找座",
+        badge: "实操 8 · 读者智能找座",
         title: "读者自然语言找座、选座图与报修",
         summary:
           "已为你切至读者视角（/reader）。支持多条件找座推荐、展开仿交我办实时选座平面图及设施故障报修。",
@@ -564,7 +631,8 @@
       },
       {
         id: "inbox",
-        badge: "实操 8 · 信息中心",
+        stepLabel: "信息中心",
+        badge: "实操 9 · 信息中心",
         title: "模拟「交我办·信息中心」单向提醒",
         summary:
           "向读者推送温和、单向只读的异常提醒，杜绝远程“续命”漏洞，同时兼顾误报自动致歉的人文体验。",
@@ -600,7 +668,8 @@
       },
       {
         id: "utilities",
-        badge: "实操 9 · 个性化与反馈",
+        stepLabel: "个性化与反馈",
+        badge: "实操 10 · 个性化与反馈",
         title: showFeedback ? "日夜间模式切换 & 自进化反馈入口" : "日夜间模式 & 随时重看引导",
         summary: mobile
           ? "顶栏工具区可随时切换日夜间视觉主题、重看引导教程" +
@@ -656,6 +725,24 @@
         },
       },
     ];
+
+    // Respect /setting "新手引导教程" multi-select: keep only enabled steps and renumber hands-on badges
+    const enabledIds = getEnabledStepIds();
+    const showOurEntry = settingOn("show_our_portal_entry", true);
+    const kept = allSteps.filter((s) => {
+      // The /our step only makes sense while its low-key entry is actually rendered
+      if (s.id === "our-workbench" && !showOurEntry) return false;
+      return enabledIds ? enabledIds.has(s.id) : true;
+    });
+    const finalSteps = kept.length ? kept : allSteps.slice(0, 1);
+    let handsOnNo = 0;
+    finalSteps.forEach((s) => {
+      if (s.stepLabel) {
+        handsOnNo += 1;
+        s.badge = `实操 ${handsOnNo} · ${s.stepLabel}`;
+      }
+    });
+    return finalSteps;
   }
 
   function ensureDom() {
@@ -673,7 +760,11 @@
         <span class="tour-target-tag hidden" id="tourTargetTag"></span>
       </div>
       <section class="tour-popover" id="tourPopover" role="dialog" aria-modal="false" aria-labelledby="tourStepTitle" tabindex="-1">
-        <div class="tour-pop-head">
+        <div class="tour-duck-hint" id="tourDuckHint">
+          <span class="tour-duck-ico" aria-hidden="true">👀</span>
+          <span class="tour-duck-text" id="tourDuckText">已为你让开视线，请查看定位效果</span>
+          <button type="button" class="tour-duck-btn" id="tourBtnUnduck">继续引导 →</button>
+        </div>        <div class="tour-pop-head">
           <div class="tour-pop-meta">
             <span class="tour-step-badge" id="tourStepBadge">交互式实操引导</span>
             <span class="tour-step-counter mono" id="tourStepCounter">1 / 10</span>
@@ -751,6 +842,7 @@
 
     rootEl.querySelector("#tourBtnClose").addEventListener("click", () => close("skipped"));
     rootEl.querySelector("#tourBtnSkip").addEventListener("click", () => close("skipped"));
+    rootEl.querySelector("#tourBtnUnduck")?.addEventListener("click", () => unduck());
     rootEl.querySelector("#tourBtnPrev").addEventListener("click", () => goTo(currentIdx - 1));
     rootEl.querySelector("#tourBtnNext").addEventListener("click", () => {
       if (currentIdx >= steps.length - 1) {
@@ -779,6 +871,56 @@
       clearTimeout(autoAdvanceTimer);
       autoAdvanceTimer = null;
     }
+    unduck({ silent: true });
+  }
+
+  /**
+   * Temporarily step the guide aside so the user can actually watch a live effect
+   * (e.g. "定位座位" scrolls the floorplan & auto-zooms the camera under the popover).
+   */
+  function duck({ text = "", holdMs = 0 } = {}) {
+    if (!active || !popoverEl) return;
+    if (duckTimer) {
+      clearTimeout(duckTimer);
+      duckTimer = null;
+    }
+    ducked = true;
+    popoverEl.classList.add("is-ducked");
+    // Inline left/top/max-height from the previous placement would override the ducked CSS
+    popoverEl.style.left = "";
+    popoverEl.style.top = "";
+    popoverEl.style.right = "";
+    popoverEl.style.bottom = "";
+    popoverEl.style.maxHeight = "";
+    // Clear the dimming layers so the live effect (floorplan pulse + camera auto-zoom) is seen in full colour
+    scrimFullEl?.classList.add("hidden");
+    hideFourPanelScrims();
+    spotlightEl?.classList.add("hidden");
+    targetTagEl?.classList.add("hidden");
+    clearSubHighlights();
+    const textEl = rootEl?.querySelector("#tourDuckText");
+    if (textEl && text) textEl.textContent = text;
+    if (holdMs > 0) {
+      duckTimer = setTimeout(() => unduck(), holdMs);
+    }
+  }
+
+  function unduck({ silent = false } = {}) {
+    if (duckTimer) {
+      clearTimeout(duckTimer);
+      duckTimer = null;
+    }
+    if (!ducked) return;
+    ducked = false;
+    popoverEl?.classList.remove("is-ducked");
+    if (!silent) {
+      applySubHighlights(steps[currentIdx]);
+      positionStepVisuals(steps[currentIdx]);
+    }
+  }
+
+  function isDucked() {
+    return ducked;
   }
 
   function syncModalCompactMode() {
@@ -893,6 +1035,7 @@
 
   function positionStepVisuals(step) {
     if (!active || !popoverEl || !spotlightEl) return;
+    if (ducked) return;
 
     if (bridge?.isAnyBlockingModalOpen?.()) {
       syncModalCompactMode();
@@ -1114,6 +1257,15 @@
     nextBtn.textContent = isFirst ? "开始动手体验 →" : isLast ? "完成引导 ✓" : "下一步 →";
     skipBtn.classList.toggle("hidden", isLast);
 
+    // Summary on the welcome step should reflect the real number of remaining hands-on steps
+    if (isFirst) {
+      const handsOnCount = steps.filter((s) => s.stepLabel).length;
+      const summaryEl = rootEl.querySelector("#tourStepSummary");
+      if (summaryEl) {
+        summaryEl.textContent = `接下来 ${handsOnCount} 个实操环节会依次高亮页面上的真实按钮与面板，你可以直接点击、缩放、提问并查看实时反馈；悬停或点击引导窗内的功能卡片还能精准定位对应控件。`;
+      }
+    }
+
     updateActionBanner(step);
   }
 
@@ -1228,6 +1380,35 @@
       window.addEventListener("scroll", scheduleReposition, { passive: true });
       resizeScrollBound = true;
     }
+    if (!duckListenAbort) {
+      duckListenAbort = new AbortController();
+      // Any "定位座位" anywhere in the page ducks the guide so the pulse highlight
+      // and camera auto-zoom are fully visible while the tour is running.
+      document.addEventListener(
+        "click",
+        (e) => {
+          if (!active) return;
+          if (e.target?.closest?.("button[data-locate]")) {
+            duck({
+              text: "已为你让开视线，请看平面图高亮与实景自动放大效果",
+              holdMs: 6000,
+            });
+          }
+        },
+        { signal: duckListenAbort.signal, capture: true }
+      );
+      // Opening any live overlay (seat detail / booking map / feedback …) also steps the guide aside
+      document.addEventListener(
+        "click",
+        (e) => {
+          if (!active) return;
+          if (e.target?.closest?.("button[data-inspect]")) {
+            duck({ text: "已为你让开视线，请查看单座详情与状态轨迹", holdMs: 8000 });
+          }
+        },
+        { signal: duckListenAbort.signal, capture: true }
+      );
+    }
   }
 
   function start({ force = false } = {}) {
@@ -1268,6 +1449,10 @@
     clearStepActionBinding();
     clearSubHighlights();
     stopModalObserver();
+    if (duckListenAbort) {
+      duckListenAbort.abort();
+      duckListenAbort = null;
+    }
     if (scrollSettleTimer) {
       clearTimeout(scrollSettleTimer);
       scrollSettleTimer = null;

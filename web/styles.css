@@ -4815,6 +4815,101 @@ html[data-theme="dark"] .student-report-thumb {
   transform: scale(0.98);
 }
 
+/* Ducked state: guide steps fully aside so live effects (定位座位 pulse + camera auto-zoom) are visible */
+.tour-duck-hint {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tour-duck-ico {
+  font-size: 14px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.tour-duck-text {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tour-duck-btn {
+  border: none;
+  background: var(--sjtu);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: filter 0.14s;
+}
+
+.tour-duck-btn:hover {
+  filter: brightness(1.08);
+}
+
+.tour-popover.is-ducked {
+  width: auto;
+  max-width: min(420px, calc(100vw - 24px));
+  padding: 10px 12px;
+  gap: 0;
+  right: 14px !important;
+  bottom: 14px !important;
+  left: auto !important;
+  top: auto !important;
+  transform: none;
+  max-height: none !important;
+  border-top-width: 1px;
+  border-left: 3px solid var(--emerald);
+  animation: tourDuckIn 0.22s ease-out;
+}
+
+.tour-popover.is-ducked .tour-duck-hint {
+  display: flex;
+}
+
+.tour-popover.is-ducked .tour-pop-head,
+.tour-popover.is-ducked .tour-action-banner,
+.tour-popover.is-ducked .tour-pop-body,
+.tour-popover.is-ducked .tour-pop-bottom {
+  display: none;
+}
+
+@keyframes tourDuckIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (max-width: 1023px) {
+  .tour-popover.is-ducked {
+    right: 12px !important;
+    left: 12px !important;
+    bottom: 78px !important;
+    max-width: none;
+  }
+}
+
+html[data-theme="dark"] .tour-popover.is-ducked {
+  border-left-color: #34d399;
+}
+
+html[data-theme="dark"] .tour-duck-btn {
+  background: var(--sjtu);
+}
+
 /* Dark Mode Overrides for Onboarding Tour */
 html[data-theme="dark"] .tour-trigger-btn {
   background: var(--surface-alt);

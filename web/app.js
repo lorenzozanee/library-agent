@@ -251,6 +251,13 @@
     return fallback;
   }
 
+  // Raw accessor for non-boolean settings (e.g. the onboarding tour step multi-select)
+  function getSiteSettingValue(key, fallback = null) {
+    const ss = state.snap?.site_settings || state.meta?.site_settings;
+    if (ss && Object.prototype.hasOwnProperty.call(ss, key)) return ss[key];
+    return fallback;
+  }
+
   function getNumericSiteSetting(key, fallback, minVal, maxVal) {
     const ss = state.snap?.site_settings || state.meta?.site_settings;
     const raw = ss ? Number(ss[key]) : NaN;
@@ -4300,7 +4307,11 @@
       getPageMode: () => state.pageMode,
       getMobileTab: () => document.querySelector(".workspace")?.dataset.mobileTab || "reader",
       getLibrarianTab: () => ($("ltabOps")?.classList.contains("active") ? "ops" : "tickets"),
-      getSiteSetting: (key, fallback = true) => getSiteSetting(key, fallback),
+      getSiteSetting: (key, fallback = true) => {
+        const raw = getSiteSettingValue(key, undefined);
+        if (raw !== undefined) return raw;
+        return getSiteSetting(key, fallback);
+      },
       isAnyBlockingModalOpen: isAnyOverlayOpen,
       prepareForTour: closeTourSubOverlays,
       cleanupStepOverlays: closeTourSubOverlays,
