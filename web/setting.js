@@ -158,12 +158,14 @@
           if (item.type === "multi_select") {
             const selected = new Set(Array.isArray(item.value) ? item.value : []);
             const opts = Array.isArray(item.options) ? item.options : [];
+            // "未加载 / 微调" annotations are specific to the vision-model selector
+            const isModelSelector = item.key === "visible_vision_models";
             const chipsHtml = opts
               .map((opt) => {
                 const val = String(opt.value || "");
                 const isSel = selected.has(val);
-                const isFt = Boolean(opt.is_ft);
-                const isLoaded = availSet.size === 0 || availSet.has(val);
+                const isFt = isModelSelector && Boolean(opt.is_ft);
+                const isLoaded = !isModelSelector || availSet.size === 0 || availSet.has(val);
                 const shortText = escapeHtml(opt.short_label || opt.label || val);
                 const subText = escapeHtml(opt.label || "");
                 return `
@@ -198,6 +200,23 @@
               .map((o) => o.value)
               .filter((v) => ["yolo11s_ft", "yolo11x_ft"].includes(v))
               .join(",");
+            // Model-tier presets only make sense for the vision model selector;
+            // the onboarding tour selector offers "全部 / 仅对外展示" instead.
+            const isTourSetting = item.key === "visible_tour_steps";
+            const publicOnlyKey = opts
+              .map((o) => o.value)
+              .filter((v) => v !== "our-workbench")
+              .join(",");
+            const presetsHtml = isTourSetting
+              ? `
+                    <button type="button" class="ghost-btn" data-ms-preset="${safeKey}" data-preset="all" ${disabled || allSelected ? "disabled" : ""}>全选 (${opts.length})</button>
+                    <button type="button" class="ghost-btn" data-ms-preset="${safeKey}" data-preset="public_only" ${disabled || selectedKey === publicOnlyKey ? "disabled" : ""}>仅对外展示（不含 /our 步骤）</button>
+                  `
+              : `
+                    <button type="button" class="ghost-btn" data-ms-preset="${safeKey}" data-preset="all" ${disabled || allSelected ? "disabled" : ""}>全选 (${opts.length})</button>
+                    <button type="button" class="ghost-btn" data-ms-preset="${safeKey}" data-preset="compare_ft" ${disabled || selectedKey === compareFtKey ? "disabled" : ""}>基础 + 微调 (s/x/sft/xft)</button>
+                    <button type="button" class="ghost-btn" data-ms-preset="${safeKey}" data-preset="ft_only" ${disabled || selectedKey === ftOnlyKey ? "disabled" : ""}>仅微调 (sft/xft)</button>
+                  `;
             return `
               <div class="setting-row setting-row-block" data-setting-row="${safeKey}">
                 <div class="setting-info">
@@ -211,11 +230,9 @@
                   ${chipsHtml}
                 </div>
                 <div class="ms-presets">
-                  <span class="group-foot-hint">点击任意档位即刻生效（至少保留 ${Number(item.min_selected || 1)} 个）</span>
+                  <span class="group-foot-hint">点击任意${isTourSetting ? "步骤" : "档位"}即刻生效（至少保留 ${Number(item.min_selected || 1)} 个）</span>
                   <div class="group-foot-actions">
-                    <button type="button" class="ghost-btn" data-ms-preset="${safeKey}" data-preset="all" ${disabled || allSelected ? "disabled" : ""}>全选 (${opts.length})</button>
-                    <button type="button" class="ghost-btn" data-ms-preset="${safeKey}" data-preset="compare_ft" ${disabled || selectedKey === compareFtKey ? "disabled" : ""}>基础 + 微调 (s/x/sft/xft)</button>
-                    <button type="button" class="ghost-btn" data-ms-preset="${safeKey}" data-preset="ft_only" ${disabled || selectedKey === ftOnlyKey ? "disabled" : ""}>仅微调 (sft/xft)</button>
+                    ${presetsHtml}
                   </div>
                 </div>
               </div>
@@ -445,10 +462,11 @@
       state.payload = updated;
       const avail = Array.isArray(updated.available_models) ? updated.available_models : [];
       const hasLoadedOverlap = avail.length === 0 || nextValues.some((v) => avail.includes(v));
-      if (!hasLoadedOverlap) {
+      // Only the vision-model selector can reference "unloaded" tiers
+      if (key === "visible_vision_models" && !hasLoadedOverlap) {
         showToast("已保存配置，但所选档位均未加载，前端将自动回退展示已加载模型");
       } else {
-        showToast(toastText || `已更新展示模型档位（共 ${nextValues.length} 个），全站在线页面即将同步`);
+        showToast(toastText || `已更新配置（共 ${nextValues.length} 项），全站在线页面即将同步`);
       }
     } catch (err) {
       if (err.status === 401 || err.status === 503) {
@@ -481,10 +499,13 @@
     const ordered = opts.map((o) => o.value).filter((v) => current.has(v));
     const optMeta = opts.find((o) => o.value === val);
     const shortName = optMeta?.short_label || optMeta?.label || val;
+    const isTourSetting = key === "visible_tour_steps";
     saveMultiSelectSetting(
       key,
       ordered,
-      `模型「${shortName}」已${turningOn ? "开启展示" : "隐藏"}（当前共展示 ${ordered.length} 个）`
+      isTourSetting
+        ? `引导步骤「${optMeta?.label || val}」已${turningOn ? "加入" : "移出"}（当前共 ${ordered.length} 步）`
+        : `模型「${shortName}」已${turningOn ? "开启展示" : "隐藏"}（当前共展示 ${ordered.length} 个）`
     );
   }
 
@@ -493,9 +514,13 @@
     if (!item) return;
     const opts = Array.isArray(item.options) ? item.options : [];
     const allVals = opts.map((o) => o.value);
+    const isTourSetting = key === "visible_tour_steps";
     let nextVals = allVals;
-    let label = "全部 7 档模型";
-    if (preset === "compare_ft") {
+    let label = isTourSetting ? `全部 ${allVals.length} 个步骤` : "全部 7 档模型";
+    if (preset === "public_only") {
+      nextVals = allVals.filter((v) => v !== "our-workbench");
+      label = "仅对外展示步骤（不含 /our 步骤）";
+    } else if (preset === "compare_ft") {
       const target = new Set(["yolo11s", "yolo11x", "yolo11s_ft", "yolo11x_ft"]);
       nextVals = allVals.filter((v) => target.has(v));
       label = "s / x / sft / xft 对比组合";
@@ -505,7 +530,11 @@
       label = "仅微调模型 (sft / xft)";
     }
     if (!nextVals.length) return;
-    saveMultiSelectSetting(key, nextVals, `已切换展示为：${label}`);
+    saveMultiSelectSetting(
+      key,
+      nextVals,
+      isTourSetting ? `引导步骤已切换为：${label}` : `已切换展示为：${label}`
+    );
   }
 
   async function handleSaveNumericGroup(gk) {

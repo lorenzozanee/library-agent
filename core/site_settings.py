@@ -31,6 +31,21 @@ PREFERRED_VISION_MODEL_ORDER: tuple[str, ...] = (
 
 SettingValue = bool | float | list[str]
 
+TOUR_STEP_OPTIONS: tuple[dict[str, Any], ...] = (
+    {"value": "welcome", "short_label": "欢迎", "label": "欢迎总览与全站导览"},
+    {"value": "model-switch", "short_label": "档位", "label": "视觉档位切换"},
+    {"value": "timeline", "short_label": "回放", "label": "全天因果时间轴与高光剧本"},
+    {"value": "camera", "short_label": "实景", "label": "实景画面自适应放大与叠加层"},
+    {"value": "floorplan", "short_label": "平面图", "label": "108 座态势平面图与单座轨迹"},
+    {"value": "tickets", "short_label": "工单", "label": "馆员预警核验与可撤回终审"},
+    {"value": "ops-qa", "short_label": "运维", "label": "馆员智能运维问答"},
+    {"value": "our-workbench", "short_label": "/our", "label": "内部自进化工作台 (/our) 入口"},
+    {"value": "reader-chat", "short_label": "找座", "label": "读者智能找座 / 选座图 / 报修"},
+    {"value": "inbox", "short_label": "提醒", "label": "信息中心单向温和提醒"},
+    {"value": "utilities", "short_label": "主题", "label": "日夜间模式与自进化反馈入口"},
+)
+ALL_TOUR_STEP_VALUES: tuple[str, ...] = tuple(opt["value"] for opt in TOUR_STEP_OPTIONS)
+
 SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
     {
         "key": "visible_vision_models",
@@ -42,6 +57,17 @@ SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
         "options": [dict(opt) for opt in VISION_MODEL_OPTIONS],
         "min_selected": 1,
         "default": list(ALL_VISION_MODEL_VALUES),
+    },
+    {
+        "key": "visible_tour_steps",
+        "type": "multi_select",
+        "group": "onboarding_tour",
+        "group_label": "新手引导教程",
+        "label": "新手引导中包含的步骤（11 选多）",
+        "description": "自由勾选首次访问高亮实操引导要包含的步骤（至少保留 1 个）；未勾选的步骤会在引导中自动跳过，步骤序号与进度圆点按实际展示步骤重新编号。适合在封闭评审或演示中隐藏内部工作台等特定模块。",
+        "options": [dict(opt) for opt in TOUR_STEP_OPTIONS],
+        "min_selected": 1,
+        "default": list(ALL_TOUR_STEP_VALUES),
     },
     {
         "key": "show_gt_comparison",
