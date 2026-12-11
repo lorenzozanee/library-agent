@@ -97,6 +97,9 @@
     fbRecords: [],
     loadingData: false,
     loadSeq: 0,
+    siteSettingsLoaded: false,
+    showEvolutionReportsEntry: true,
+    siteSettingsPollTimer: null,
     draftGuidance: new Map(), // key: `${channel}:${id}` -> unsaved textarea text
     savingKeys: new Set(), // key: `${channel}:${id}`
     statusModalCtx: null, // { channel, id, targetStatus, triggerEl }
@@ -240,6 +243,7 @@
     const toggleBtn = $("btnToggleViewMode");
     const logoutBtn = $("btnLogout");
     const settingLink = $("linkGlobalSetting");
+    const evoReportsLink = $("linkEvolutionReports");
     const trustFilterEl = $("trustFilter");
     const visFilterEl = $("visibilityFilter");
     const kpiGrid = $("kpiGrid");
@@ -258,6 +262,10 @@
     }
     if (logoutBtn) logoutBtn.classList.toggle("hidden", !editMode);
     if (settingLink) settingLink.classList.toggle("hidden", !editMode);
+    if (evoReportsLink) {
+      evoReportsLink.classList.toggle("hidden", !state.siteSettingsLoaded || !state.showEvolutionReportsEntry);
+      evoReportsLink.setAttribute("href", previewMode ? "/evolution?view=readonly" : "/evolution");
+    }
     if (kpiGuidanceCard) kpiGuidanceCard.classList.toggle("hidden", !editMode);
     if (kpiGrid) kpiGrid.classList.toggle("readonly-mode", !editMode);
     if (searchInput) {
@@ -531,16 +539,26 @@
     const mediaHtml = renderMediaStrip(rec, isFp);
 
     let resolutionHtml = "";
-    if (rec.evolution_resolution || rec.evolution_updated_at) {
+    if (rec.evolution_resolution || rec.evolution_updated_at || rec.evolution_report_file) {
       const updTime = formatTime(rec.evolution_updated_at);
-      const repFile = rec.evolution_report_file
-        ? `<span class="meta-pill mono" title="${escapeHtml(rec.evolution_report_file)}">${escapeHtml(rec.evolution_report_file)}</span>`
-        : "";
+      const rawRepFile = typeof rec.evolution_report_file === "string" ? rec.evolution_report_file.trim() : "";
+      const isSafeRepFile = /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.html$/.test(rawRepFile) && !rawRepFile.includes("..");
+      let repFile = "";
+      if (rawRepFile) {
+        if (state.showEvolutionReportsEntry && isSafeRepFile) {
+          const roQuery = isReadonlyPreviewMode() ? "?view=readonly" : "";
+          repFile =
+            `<a class="report-jump-btn" href="/evolution/${encodeURIComponent(rawRepFile)}${roQuery}" ` +
+            `target="_blank" rel="noopener noreferrer" title="${escapeHtml(rawRepFile)}">📄 查看自进化报告 →</a>`;
+        } else {
+          repFile = `<span class="meta-pill mono" title="${escapeHtml(rawRepFile)}">${escapeHtml(rawRepFile)}</span>`;
+        }
+      }
       resolutionHtml =
         `<div class="resolution-box status-box-${escapeHtml(status)}">` +
           `<div class="resolution-head">` +
             `<span>历史处理记录（${escapeHtml(stMeta.label)}）</span>` +
-            `<span>${updTime ? escapeHtml(updTime) : ""} ${repFile}</span>` +
+            `<span class="resolution-head-right">${updTime ? escapeHtml(updTime) : ""} ${repFile}</span>` +
           `</div>` +
           `<div class="resolution-text">${escapeHtml(rec.evolution_resolution || "无附加处理说明")}</div>` +
         `</div>`;
@@ -1411,10 +1429,41 @@
     });
   }
 
+  async function syncSiteSettings({ rerenderIfChanged = true } = {}) {
+    try {
+      const resp = await fetch("/api/settings/public", {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const s = data?.settings || {};
+      const nextShow = s.show_evolution_reports_entry !== false;
+      const changed = nextShow !== state.showEvolutionReportsEntry;
+      state.showEvolutionReportsEntry = nextShow;
+      state.siteSettingsLoaded = true;
+      const evoReportsLink = $("linkEvolutionReports");
+      if (evoReportsLink) {
+        evoReportsLink.classList.toggle("hidden", !state.showEvolutionReportsEntry);
+        evoReportsLink.setAttribute("href", isReadonlyPreviewMode() ? "/evolution?view=readonly" : "/evolution");
+      }
+      if (changed && rerenderIfChanged) {
+        renderRecords();
+      }
+    } catch {
+      state.siteSettingsLoaded = true;
+      const evoReportsLink = $("linkEvolutionReports");
+      if (evoReportsLink) {
+        evoReportsLink.classList.toggle("hidden", !state.showEvolutionReportsEntry);
+      }
+    }
+  }
+
   async function bootstrap() {
     initThemeToggle();
     bindEvents();
     syncAuthUi();
+    await syncSiteSettings({ rerenderIfChanged: false });
     try {
       const st = await apiJson("/api/our/auth/status");
       state.configured = Boolean(st?.configured);
@@ -1429,6 +1478,13 @@
       syncAuthUi();
     }
     await loadAllData();
+    if (!state.siteSettingsPollTimer) {
+      state.siteSettingsPollTimer = window.setInterval(() => {
+        if (!document.hidden) {
+          void syncSiteSettings({ rerenderIfChanged: true });
+        }
+      }, 2500);
+    }
   }
 
   bootstrap();

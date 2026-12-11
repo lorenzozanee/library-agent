@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>自进化内部工作台 (/our) · SJTU ZAGENT</title>
   <script src="/theme-init.js?v=1"></script>
-  <link rel="stylesheet" href="/our.css?v=6" />
+  <link rel="stylesheet" href="/our.css?v=7" />
 </head>
 <body>
   <!-- Workbench (Directly accessible in read-only mode; inline token input unlocks operations) -->
@@ -48,6 +48,7 @@
             title="在内部编辑模式与只读预览模式间自由切换（无需重新输入口令）"
           >👁 切换只读</button>
           <a href="/staff" class="ghost-btn">← 馆员工作台</a>
+          <a href="/evolution" class="ghost-btn hidden" id="linkEvolutionReports">📄 自进化报告 (/evolution)</a>
           <a href="/setting" class="ghost-btn hidden" id="linkGlobalSetting">全局设置 (/setting)</a>
           <button type="button" class="ghost-btn" id="btnRefreshAll">↻ 刷新</button>
           <button type="button" class="ghost-btn danger-ghost hidden" id="btnLogout">退出登录</button>
@@ -224,6 +225,6 @@
   <!-- Toast Notification -->
   <div class="toast-banner hidden" id="ourToast" role="status" aria-live="polite"></div>
 
-  <script src="/our.js?v=9"></script>
+  <script src="/our.js?v=11"></script>
 </body>
 </html>
