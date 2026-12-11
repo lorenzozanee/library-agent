@@ -107,13 +107,13 @@
 
   function syncThemeButtons(theme) {
     const isDark = theme === "dark";
+    const label = isDark ? "当前为夜间模式，点击切换日间模式" : "当前为日间模式，点击切换夜间模式";
     document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
       btn.setAttribute("aria-pressed", isDark ? "true" : "false");
-      btn.setAttribute("title", isDark ? "当前为夜间模式，点击切换日间模式" : "当前为日间模式，点击切换夜间模式");
+      btn.setAttribute("aria-label", label);
+      btn.setAttribute("title", label);
       const ico = btn.querySelector(".theme-toggle-ico");
-      const lbl = btn.querySelector(".theme-toggle-label");
       if (ico) ico.textContent = isDark ? "☀️" : "🌙";
-      if (lbl) lbl.textContent = isDark ? "日间" : "夜间";
     });
   }
 
@@ -132,7 +132,18 @@
       }
     }
     syncThemeButtons(normalized);
+    if (state.bookingMapCtx && !$("bookingMapModal")?.classList.contains("hidden")) {
+      renderJwbBookingMapModal();
+    }
     return normalized;
+  }
+
+  function syncModalScrollLock() {
+    const anyOpen = ["seatModal", "bookingMapModal", "fpRejectModal", "userFeedbackModal"].some((id) => {
+      const el = $(id);
+      return el && !el.classList.contains("hidden");
+    });
+    document.body.classList.toggle("modal-open", anyOpen);
   }
 
   function initThemeToggle() {
@@ -551,9 +562,10 @@
     if (sw.dataset.renderedModels !== key) {
       sw.dataset.renderedModels = key;
       sw.innerHTML = ordered
-        .map((m) => {
+        .map((m, idx) => {
           const isFt = m.endsWith("_ft");
-          return `<button class="seg-btn${isFt ? " is-ft" : ""}" data-model="${escapeHtml(m)}">${escapeHtml(MODEL_SHORT[m] || m)}</button>`;
+          const shortLbl = MODEL_SHORT[m] || (isFt ? `ft${idx + 1}` : `v${idx + 1}`);
+          return `<button class="seg-btn${isFt ? " is-ft" : ""}" data-model="${escapeHtml(m)}">${escapeHtml(shortLbl)}</button>`;
         })
         .join("");
       sw.querySelectorAll(".seg-btn").forEach((btn) => {
@@ -637,27 +649,46 @@
 
     renderThresholdControls();
 
-    // Render multi-model accuracy comparison strip (5 baselines + fine-tuned models side-by-side)
+    // Render multi-model accuracy comparison strip (cached signature avoids 4x playback flicker)
     const bench = $("modelBenchStrip");
     if (bench && snap.all_models_accuracy) {
-      bench.innerHTML = getVisibleModels(snap.available_models)
-        .map((m) => {
+      const visible = getVisibleModels(snap.available_models);
+      const benchSig = JSON.stringify([
+        snap.active_image_source || "clean",
+        visible.map((m) => {
           const info = snap.all_models_accuracy[m] || {};
-          const accText = typeof info.accuracy === "number" ? `${(info.accuracy * 100).toFixed(1)}%` : "--";
-          const valText = typeof info.val_accuracy === "number" ? `留出${(info.val_accuracy * 100).toFixed(0)}%` : "";
-          const coreText = typeof info.core_accuracy === "number" ? `核心${(info.core_accuracy * 100).toFixed(0)}%` : "";
-          const subTag = valText || coreText;
-          const msText = info.avg_ms_per_frame ? `${info.avg_ms_per_frame}ms` : "--";
-          const isFt = m.endsWith("_ft");
-          const disp = MODEL_DISPLAY[m] || "视觉模型";
-          return `<button class="bench-pill ${m === snap.active_model ? "active" : ""} ${isFt ? "is-ft" : ""}" data-switch-model="${escapeHtml(m)}">
-            <strong>${escapeHtml(disp)} · ${escapeHtml(accText)}</strong>
-            <span>${subTag ? escapeHtml(subTag) + " · " : ""}${escapeHtml(msText)}</span>
-          </button>`;
-        })
-        .join("");
+          return [m, info.accuracy, info.val_accuracy, info.core_accuracy, info.avg_ms_per_frame];
+        }),
+      ]);
+      if (bench.dataset.benchSig !== benchSig) {
+        bench.dataset.benchSig = benchSig;
+        bench.innerHTML = visible
+          .map((m) => {
+            const info = snap.all_models_accuracy[m] || {};
+            const accText = typeof info.accuracy === "number" ? `${(info.accuracy * 100).toFixed(1)}%` : "--";
+            const valText = typeof info.val_accuracy === "number" ? `留出${(info.val_accuracy * 100).toFixed(0)}%` : "";
+            const coreText = typeof info.core_accuracy === "number" ? `核心${(info.core_accuracy * 100).toFixed(0)}%` : "";
+            const subTag = valText || coreText;
+            const msText = info.avg_ms_per_frame ? `${info.avg_ms_per_frame}ms` : "--";
+            const isFt = m.endsWith("_ft");
+            const disp = MODEL_DISPLAY[m] || "视觉模型";
+            return `<button type="button" class="bench-pill${isFt ? " is-ft" : ""}" data-switch-model="${escapeHtml(m)}">
+              <div class="bench-pill-head">
+                <strong>${escapeHtml(disp)} · ${escapeHtml(accText)}</strong>
+                ${isFt ? '<em class="bench-ft-tag">微调</em>' : ""}
+              </div>
+              <span>${subTag ? escapeHtml(subTag) + " · " : ""}${escapeHtml(msText)}</span>
+            </button>`;
+          })
+          .join("");
+        bench.querySelectorAll("button[data-switch-model]").forEach((btn) => {
+          btn.addEventListener("click", () => switchVisionModel(btn.dataset.switchModel));
+        });
+      }
       bench.querySelectorAll("button[data-switch-model]").forEach((btn) => {
-        btn.addEventListener("click", () => switchVisionModel(btn.dataset.switchModel));
+        const isActive = btn.dataset.switchModel === snap.active_model;
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-pressed", isActive ? "true" : "false");
       });
     }
 
@@ -1156,6 +1187,12 @@
     if (!snap || !state.meta) return;
 
     const canvas = $("cameraCanvas");
+    const targetW = Number(state.meta.roi_config?.image_width) || 1280;
+    const targetH = Number(state.meta.roi_config?.image_height) || 720;
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
@@ -1297,6 +1334,11 @@
     const targetSrc = snap.image_url;
     if (!img.src.endsWith(targetSrc)) {
       img.onload = () => {
+        if (state.snap && state.snap.image_url === targetSrc) {
+          drawCameraOverlay();
+        }
+      };
+      img.onerror = () => {
         if (state.snap && state.snap.image_url === targetSrc) {
           drawCameraOverlay();
         }
@@ -1660,7 +1702,7 @@
     const ws = document.querySelector(".workspace");
     if (state.pageMode === "reader") {
       navigatePortalMode("staff", { push: true, mobileTab: "camera" });
-    } else if (ws && ws.dataset.mobileTab !== "camera" && window.innerWidth <= 1080) {
+    } else if (ws && ws.dataset.mobileTab !== "camera" && window.innerWidth < 1024) {
       applyPageMode(state.pageMode, "camera");
     }
 
@@ -1725,7 +1767,16 @@
     }, 6000);
   }
 
-  function submitTicketReview(tid, ep, dec, note, siblingBtns = [], attachments = [], internalToken = "") {
+  function submitTicketReview(
+    tid,
+    ep,
+    dec,
+    note,
+    siblingBtns = [],
+    attachments = [],
+    internalToken = "",
+    { silentError = false } = {}
+  ) {
     siblingBtns.forEach((b) => (b.disabled = true));
     state.submittingReview = true;
     const seq = ++state.reqSeq;
@@ -1766,7 +1817,7 @@
         return resp;
       } catch (err) {
         console.error("Ticket review failed:", err);
-        showToast(`提交审单失败：${err.message}`);
+        if (!silentError) showToast(`提交审单失败：${err.message}`);
         siblingBtns.forEach((b) => (b.disabled = false));
         throw err;
       } finally {
@@ -2054,16 +2105,18 @@
   });
 
   function closeFpRejectModal(force = false) {
-    if (!force && state.submittingReview) return;
+    if (!force && state.submittingReview) return false;
     state.fpRejectCtx = null;
     fpUploader.clear();
     clearInternalTokenDom("fpInternalTokenInput", "fpInternalTokenBox");
     $("fpRejectModal")?.classList.add("hidden");
+    syncModalScrollLock();
     const errEl = $("fpFormError");
     if (errEl) {
       errEl.textContent = "";
       errEl.classList.add("hidden");
     }
+    return true;
   }
 
   function openFpRejectModal(tk) {
@@ -2117,6 +2170,7 @@
       errEl.classList.add("hidden");
     }
     $("fpRejectModal")?.classList.remove("hidden");
+    syncModalScrollLock();
     setTimeout(() => inp?.focus(), 40);
   }
 
@@ -2353,6 +2407,7 @@
     }
     syncFeedbackDraftUi();
     $("userFeedbackModal")?.classList.remove("hidden");
+    syncModalScrollLock();
     setTimeout(() => {
       if (!descEl) return;
       descEl.focus();
@@ -2374,6 +2429,7 @@
     }
     clearInternalTokenDom("fbInternalTokenInput", "fbInternalTokenBox");
     $("userFeedbackModal")?.classList.add("hidden");
+    syncModalScrollLock();
     const errEl = $("fbFormError");
     if (errEl) {
       errEl.textContent = "";
@@ -2473,12 +2529,16 @@
       }));
       const internalToken = ($("fbInternalTokenInput")?.value || "").trim();
       const rememberToken = Boolean($("fbRememberToken")?.checked);
+      const closeBtn = $("btnCloseFeedbackModal");
+      const clearBtn = $("btnClearFeedbackDraft");
       state.submittingFeedback = true;
       if (submitBtn) {
         submitBtn.disabled = true;
         submitBtn.textContent = "提交中...";
       }
       if (cancelBtn) cancelBtn.disabled = true;
+      if (closeBtn) closeBtn.disabled = true;
+      if (clearBtn) clearBtn.disabled = true;
       try {
         const ctx = getActiveFeedbackContext();
         const resp = await apiJson("/api/evolution/feedback", {
@@ -2522,6 +2582,8 @@
           submitBtn.textContent = origLabel;
         }
         if (cancelBtn) cancelBtn.disabled = false;
+        if (closeBtn) closeBtn.disabled = false;
+        if (clearBtn) clearBtn.disabled = false;
       }
     });
 
@@ -2620,12 +2682,13 @@
           t.episode_id === state.fpRejectCtx.ticket.episode_id
       );
       if (ctxSwitched || !liveTk || !["PENDING_VERIFY", "IN_GRACE"].includes(liveTk.status)) {
-        closeFpRejectModal();
-        showToast(
-          ctxSwitched
-            ? "画面版本或识别模型已切换，已关闭原误报驳回窗口"
-            : "该工单状态已变更或已自动消警，已关闭驳回窗口"
-        );
+        if (closeFpRejectModal()) {
+          showToast(
+            ctxSwitched
+              ? "画面版本或识别模型已切换，已关闭原误报驳回窗口"
+              : "该工单状态已变更或已自动消警，已关闭驳回窗口"
+          );
+        }
       }
     }
   }
@@ -2795,6 +2858,7 @@
   function closeBookingMapModal() {
     state.bookingMapCtx = null;
     $("bookingMapModal")?.classList.add("hidden");
+    syncModalScrollLock();
   }
 
   function openBookingMapModal(rec) {
@@ -2808,6 +2872,7 @@
     };
     renderJwbBookingMapModal();
     $("bookingMapModal")?.classList.remove("hidden");
+    syncModalScrollLock();
   }
 
   function renderJwbBookingMapModal() {
@@ -3072,20 +3137,29 @@
         .join("")}</text>`;
 
     const board = $("jwbMapBoard");
+    const isDarkMap = getActiveTheme() === "dark";
+    const floorBg = isDarkMap ? "#111827" : "#eff0f2";
+    const floorDotA = isDarkMap ? "#1e293b" : "#d8dbe0";
+    const floorDotB = isDarkMap ? "#253247" : "#e1e3e8";
+    const floorDotLight = isDarkMap ? "#334155" : "#ffffff";
+    const aisleTextCol = isDarkMap ? "#94a3b8" : "#9aa0aa";
+    const cueTextCol = isDarkMap ? "#cbd5e1" : "#7c828d";
+    const wallFill = isDarkMap ? "#334155" : "#aeb2b8";
+    const wallStroke = isDarkMap ? "#64748b" : "#4d5259";
     const focusedSid = document.activeElement?.closest?.("#jwbMapBoard [data-jwb-seat]")?.getAttribute("data-jwb-seat");
     board.innerHTML = `
       <svg class="jwb-map-svg" width="422" height="622" viewBox="0 0 422 622" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg" role="group" aria-label="主馆 C200 东区 108 座实时选座平面图">
         <defs>
           <pattern id="jwbFloorGrain" width="24" height="24" patternUnits="userSpaceOnUse">
-            <rect width="24" height="24" fill="#eff0f2" />
-            <circle cx="3" cy="5" r="0.8" fill="#d8dbe0" />
-            <circle cx="15" cy="3" r="0.7" fill="#e1e3e8" />
-            <circle cx="9" cy="13" r="0.85" fill="#dadce2" />
-            <circle cx="21" cy="11" r="0.7" fill="#e3e5ea" />
-            <circle cx="4" cy="20" r="0.75" fill="#dcdfe4" />
-            <circle cx="17" cy="21" r="0.85" fill="#d7dae0" />
-            <circle cx="12" cy="7" r="0.6" fill="#ffffff" fill-opacity="0.7" />
-            <circle cx="20" cy="18" r="0.65" fill="#ffffff" fill-opacity="0.65" />
+            <rect width="24" height="24" fill="${floorBg}" />
+            <circle cx="3" cy="5" r="0.8" fill="${floorDotA}" />
+            <circle cx="15" cy="3" r="0.7" fill="${floorDotB}" />
+            <circle cx="9" cy="13" r="0.85" fill="${floorDotA}" />
+            <circle cx="21" cy="11" r="0.7" fill="${floorDotB}" />
+            <circle cx="4" cy="20" r="0.75" fill="${floorDotA}" />
+            <circle cx="17" cy="21" r="0.85" fill="${floorDotB}" />
+            <circle cx="12" cy="7" r="0.6" fill="${floorDotLight}" fill-opacity="${isDarkMap ? "0.45" : "0.7"}" />
+            <circle cx="20" cy="18" r="0.65" fill="${floorDotLight}" fill-opacity="${isDarkMap ? "0.4" : "0.65"}" />
           </pattern>
           <linearGradient id="jwbWoodA" x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stop-color="#c39c72" />
@@ -3127,11 +3201,11 @@
         <rect x="-240" y="0" width="902" height="622" fill="url(#jwbFloorGrain)" />
 
         <!-- Subtle Spatial Orientation Cues -->
-        ${renderVerticalChars(["中", "央", "主", "过", "道"], 276, 276, 15, "#9aa0aa", 10.5, 600)}
-        <text x="276" y="611" text-anchor="middle" fill="#7c828d" font-size="10" font-weight="600" font-family="system-ui, -apple-system, sans-serif">↑ 摄像头视角 · 南入口</text>
+        ${renderVerticalChars(["中", "央", "主", "过", "道"], 276, 276, 15, aisleTextCol, 10.5, 600)}
+        <text x="276" y="611" text-anchor="middle" fill="${cueTextCol}" font-size="10" font-weight="600" font-family="system-ui, -apple-system, sans-serif">↑ 摄像头视角 · 南入口</text>
 
         <!-- Right East-Window Architectural Wall Bar -->
-        <rect x="386" y="16" width="16" height="578" rx="1.5" fill="#aeb2b8" stroke="#4d5259" stroke-width="1.35" />
+        <rect x="386" y="16" width="16" height="578" rx="1.5" fill="${wallFill}" stroke="${wallStroke}" stroke-width="1.35" />
         ${renderVerticalChars(["东", "侧", "落", "地", "窗"], 394, 194, 13, "#2e3238", 9.5, 700)}
 
         <!-- Structural Pillars -->
@@ -3182,6 +3256,7 @@
     state.modalOpen = false;
     state.modalReqSeq++;
     $("seatModal").classList.add("hidden");
+    syncModalScrollLock();
     if (state.highlightedSeat !== null) {
       state.highlightedSeat = null;
       drawCameraOverlay();
@@ -3204,6 +3279,7 @@
         $("modalSeatSub").textContent = "查询受限";
         $("modalBody").innerHTML = `<div class="panel-meta">${escapeHtml(detail.error || "暂无座位详情")}</div>`;
         $("seatModal").classList.remove("hidden");
+        syncModalScrollLock();
         return;
       }
       const p = detail.profile;
@@ -3315,6 +3391,7 @@
         </div>
       `;
       $("seatModal").classList.remove("hidden");
+      syncModalScrollLock();
     } catch (err) {
       console.error("openSeatModal failed:", err);
       if (reqSeq === state.modalReqSeq) closeSeatModal();
@@ -3433,14 +3510,21 @@
 
       const handleChunk = (chunk) => {
         if (state.chatSeq[role] !== seq) return;
-        const line = chunk.trim();
-        if (!line.startsWith("data:")) return;
+        const dataLines = [];
+        for (const rawLine of chunk.split(/\r?\n/)) {
+          const trimmed = rawLine.trim();
+          if (trimmed.startsWith("data:")) {
+            dataLines.push(trimmed.slice(5).trim());
+          }
+        }
+        if (!dataLines.length) return;
         let evt;
         try {
-          evt = JSON.parse(line.slice(5).trim());
+          evt = JSON.parse(dataLines.join("\n"));
         } catch {
           return;
         }
+        const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight <= 56;
         if (evt.type === "intent") {
           const toolsList = (evt.data.allowed_tools || []).join(", ");
           traceEl.insertAdjacentHTML(
@@ -3553,7 +3637,9 @@
             `<div class="trace-step"><span class="trace-badge tb-res">DONE</span><span>耗时 ${escapeHtml(evt.data.elapsed_ms)} ms · ${escapeHtml(evt.data.model || "")}${evt.data.used_fallback ? " (确定性兜底)" : ""}</span></div>`
           );
         }
-        feed.scrollTop = feed.scrollHeight;
+        if (nearBottom) {
+          feed.scrollTop = feed.scrollHeight;
+        }
       };
 
       while (true) {
@@ -3895,6 +3981,18 @@
     });
     $("btnPrev").addEventListener("click", () => jumpTo(Math.max(0, state.snap.pos - 1)));
     $("btnNext").addEventListener("click", () => jumpTo(Math.min(state.snap.total_frames - 1, state.snap.pos + 1)));
+    $("frameSlider").addEventListener("input", (e) => {
+      const pos = Number(e.target.value);
+      const total = state.meta?.total_frames || state.snap?.total_frames || 175;
+      if ($("frameTag")) {
+        $("frameTag").textContent = `#${String(pos + 1).padStart(3, "0")}/${total}`;
+      }
+      const matchedHl = (state.meta?.highlights || []).find((h) => Number(h.pos) === pos);
+      if (matchedHl && $("clockText") && state.snap?.timestamp) {
+        const hm = matchedHl.label.match(/\d{2}:\d{2}/);
+        if (hm) $("clockText").textContent = `${state.snap.timestamp.slice(0, 10)} ${hm[0]}:00`;
+      }
+    });
     $("frameSlider").addEventListener("change", (e) => jumpTo(Number(e.target.value)));
 
     $("chkRoi").addEventListener("change", renderCamera);
@@ -4041,9 +4139,7 @@
 
     // Modal close handlers
     $("btnCloseModal").addEventListener("click", closeSeatModal);
-    $("seatModal").addEventListener("click", (e) => {
-      if (e.target === $("seatModal")) closeSeatModal();
-    });
+    bindBackdropClose("seatModal", closeSeatModal);
 
     $("btnCloseJwbModal")?.addEventListener("click", closeBookingMapModal);
     $("btnRealEnvAssumption")?.addEventListener("click", () => {
@@ -4053,17 +4149,17 @@
     });
     $("btnCloseRealEnv")?.addEventListener("click", closeRealEnvOverlay);
     let realEnvResizeRaf = 0;
-    window.addEventListener("resize", () => {
+    const scheduleRealEnvReposition = () => {
       if ($("realEnvFloat")?.classList.contains("hidden")) return;
       if (realEnvResizeRaf) cancelAnimationFrame(realEnvResizeRaf);
       realEnvResizeRaf = requestAnimationFrame(() => {
         realEnvResizeRaf = 0;
         positionRealEnvFloat();
       });
-    });
-    $("bookingMapModal")?.addEventListener("click", (e) => {
-      if (e.target === $("bookingMapModal")) closeBookingMapModal();
-    });
+    };
+    window.addEventListener("resize", scheduleRealEnvReposition);
+    window.addEventListener("scroll", scheduleRealEnvReposition, { passive: true });
+    bindBackdropClose("bookingMapModal", closeBookingMapModal);
     const selectJwbSeatFromEvent = (target) => {
       const seatEl = target?.closest?.("[data-jwb-seat]");
       if (!seatEl || !state.bookingMapCtx) return;
@@ -4116,6 +4212,7 @@
       if (errEl) errEl.classList.add("hidden");
       const submitBtn = $("btnSubmitFpModal");
       const cancelBtn = $("btnCancelFpModal");
+      const closeBtn = $("btnCloseFpModal");
       const origLabel = submitBtn?.textContent || "确认误报驳回并记录";
       const attachmentsCopy = (state.fpAttachments || []).map((a) => ({
         filename: a.filename || "attachment.png",
@@ -4128,6 +4225,7 @@
         submitBtn.textContent = "提交中...";
       }
       if (cancelBtn) cancelBtn.disabled = true;
+      if (closeBtn) closeBtn.disabled = true;
       try {
         const resp = await submitTicketReview(
           ctx.ticket.ticket_id,
@@ -4136,7 +4234,8 @@
           reason,
           [],
           attachmentsCopy,
-          internalToken
+          internalToken,
+          { silentError: true }
         );
         persistInternalToken(internalToken, rememberToken && resp?.trust_level === "INTERNAL");
         syncSavedTokenTags();
@@ -4152,6 +4251,7 @@
           submitBtn.textContent = origLabel;
         }
         if (cancelBtn) cancelBtn.disabled = false;
+        if (closeBtn) closeBtn.disabled = false;
       }
     });
 
