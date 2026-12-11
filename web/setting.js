@@ -607,7 +607,7 @@
     if (refreshBtn) refreshBtn.disabled = true;
     try {
       const data = await apiJson("/api/settings/admin");
-      if (seq !== state.loadSeq) return;
+      if (seq !== state.loadSeq || !state.authenticated) return;
       state.payload = data;
       renderSettings();
     } catch (err) {
@@ -727,6 +727,7 @@
   }
 
   async function handleLogout() {
+    state.loadSeq += 1;
     try {
       await apiJson("/api/our/auth/logout", { method: "POST", body: "{}" });
     } catch {}

@@ -470,14 +470,12 @@ body.modal-open {
 
 .bench-pill.active {
   border-color: var(--sjtu);
-  border-width: 1.5px;
   background: #fdf2f4;
   box-shadow: 0 0 0 1px var(--sjtu), 0 3px 10px rgba(158, 27, 50, 0.16);
 }
 
 .bench-pill.is-ft.active {
   border-color: #059669;
-  border-width: 1.5px;
   background: #ecfdf5;
   box-shadow: 0 0 0 1px #059669, 0 3px 10px rgba(5, 150, 105, 0.18);
 }
@@ -495,14 +493,42 @@ body.modal-open {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
 }
 
+.bench-name-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.bench-name-wrap b {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--ink-muted);
+  letter-spacing: 0.02em;
+}
+
+.bench-pill.is-ft .bench-name-wrap b {
+  color: #047857;
+}
+
+.bench-pill.active .bench-name-wrap b {
+  color: var(--sjtu);
+}
+
+.bench-pill.is-ft.active .bench-name-wrap b {
+  color: #047857;
+}
+
 .bench-ft-tag {
-  font-size: 9.5px;
+  font-style: normal;
+  font-size: 9px;
   font-weight: 700;
-  padding: 0 4px;
+  padding: 0 3.5px;
   border-radius: 4px;
   background: rgba(5, 150, 105, 0.14);
   color: var(--emerald);
@@ -513,18 +539,17 @@ body.modal-open {
 .bench-pill strong {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11.5px;
+  font-size: 12px;
+  font-weight: 800;
   color: var(--ink);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex-shrink: 0;
 }
 
 .bench-pill.active strong {
   color: var(--sjtu);
 }
 
-.bench-pill span {
+.bench-pill .bench-sub {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--ink-subtle);
@@ -3309,6 +3334,18 @@ html[data-theme="dark"] .bench-pill.active {
   box-shadow: 0 0 0 1px #fb7185, 0 4px 12px rgba(225, 29, 72, 0.28);
 }
 
+html[data-theme="dark"] .bench-pill.is-ft .bench-name-wrap b {
+  color: #34d399;
+}
+
+html[data-theme="dark"] .bench-pill.active .bench-name-wrap b {
+  color: #fda4af;
+}
+
+html[data-theme="dark"] .bench-pill.is-ft.active .bench-name-wrap b {
+  color: #6ee7b7;
+}
+
 html[data-theme="dark"] .bench-pill.active strong {
   color: #fda4af;
 }
@@ -3367,7 +3404,7 @@ html[data-theme="dark"] .hl-chip.active {
 }
 
 html[data-theme="dark"] .icon-btn:hover,
-html[data-theme="dark"] .hl-chip:hover,
+html[data-theme="dark"] .hl-chip:hover:not(.active),
 html[data-theme="dark"] .threshold-toggle-btn:hover,
 html[data-theme="dark"] .prompt-chip:hover,
 html[data-theme="dark"] .act-btn:hover,

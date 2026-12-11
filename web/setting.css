@@ -763,8 +763,9 @@ html[data-theme="dark"] .theme-toggle-btn:hover {
   text-align: center;
 }
 html[data-theme="dark"] .toast-banner {
-  background: #f1f5f9;
-  color: #0f172a;
+  background: #1e293b;
+  color: #f8fafc;
+  border: 1px solid #475569;
 }
 
 @media (max-width: 680px) {

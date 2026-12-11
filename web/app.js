@@ -663,21 +663,22 @@
       if (bench.dataset.benchSig !== benchSig) {
         bench.dataset.benchSig = benchSig;
         bench.innerHTML = visible
-          .map((m) => {
+          .map((m, idx) => {
             const info = snap.all_models_accuracy[m] || {};
             const accText = typeof info.accuracy === "number" ? `${(info.accuracy * 100).toFixed(1)}%` : "--";
             const valText = typeof info.val_accuracy === "number" ? `留出${(info.val_accuracy * 100).toFixed(0)}%` : "";
             const coreText = typeof info.core_accuracy === "number" ? `核心${(info.core_accuracy * 100).toFixed(0)}%` : "";
             const subTag = valText || coreText;
-            const msText = info.avg_ms_per_frame ? `${info.avg_ms_per_frame}ms` : "--";
+            const msText = typeof info.avg_ms_per_frame === "number" ? `${Math.round(info.avg_ms_per_frame)}ms` : "--";
             const isFt = m.endsWith("_ft");
-            const disp = MODEL_DISPLAY[m] || "视觉模型";
-            return `<button type="button" class="bench-pill${isFt ? " is-ft" : ""}" data-switch-model="${escapeHtml(m)}">
+            const shortUp = (MODEL_SHORT[m] || (isFt ? `ft${idx + 1}` : `v${idx + 1}`)).toUpperCase();
+            const dispTitle = MODEL_DISPLAY[m] || `模型 ${shortUp}`;
+            return `<button type="button" class="bench-pill${isFt ? " is-ft" : ""}" data-switch-model="${escapeHtml(m)}" title="${escapeHtml(dispTitle)} · 准确率 ${escapeHtml(accText)} · ${escapeHtml(msText)}/帧">
               <div class="bench-pill-head">
-                <strong>${escapeHtml(disp)} · ${escapeHtml(accText)}</strong>
-                ${isFt ? '<em class="bench-ft-tag">微调</em>' : ""}
+                <span class="bench-name-wrap"><b>${escapeHtml(shortUp)}</b>${isFt ? '<em class="bench-ft-tag">微调</em>' : ""}</span>
+                <strong>${escapeHtml(accText)}</strong>
               </div>
-              <span>${subTag ? escapeHtml(subTag) + " · " : ""}${escapeHtml(msText)}</span>
+              <span class="bench-sub">${subTag ? escapeHtml(subTag) + "·" : ""}${escapeHtml(msText)}</span>
             </button>`;
           })
           .join("");
@@ -3019,6 +3020,8 @@
       collectSeat(base + 2, winCx, southCy, "south", deskMidY);
     }
 
+    const isDarkMap = getActiveTheme() === "dark";
+    const hoverRingStroke = isDarkMap ? "#f8fafc" : "#1e293b";
     const renderSeatGroup = (node, isRec, isSel) => {
       const fill = statusFill(node.av.status);
       const tip = `${node.sid} | ${node.av.label}`;
@@ -3036,7 +3039,7 @@
           <circle cx="${node.cx}" cy="${node.cy}" r="${seatR + 4}" fill="transparent" />
           ${extraRings}
           <circle class="jwb-seat-disc" cx="${node.cx}" cy="${node.cy}" r="${seatR}" fill="${fill}" />
-          <circle class="jwb-seat-hover-ring" cx="${node.cx}" cy="${node.cy}" r="${seatR + 1.4}" fill="none" stroke="#1e293b" stroke-width="1.5" />
+          <circle class="jwb-seat-hover-ring" cx="${node.cx}" cy="${node.cy}" r="${seatR + 1.4}" fill="none" stroke="${hoverRingStroke}" stroke-width="1.5" />
         </g>`;
     };
 
@@ -3137,7 +3140,6 @@
         .join("")}</text>`;
 
     const board = $("jwbMapBoard");
-    const isDarkMap = getActiveTheme() === "dark";
     const floorBg = isDarkMap ? "#111827" : "#eff0f2";
     const floorDotA = isDarkMap ? "#1e293b" : "#d8dbe0";
     const floorDotB = isDarkMap ? "#253247" : "#e1e3e8";
@@ -3146,6 +3148,7 @@
     const cueTextCol = isDarkMap ? "#cbd5e1" : "#7c828d";
     const wallFill = isDarkMap ? "#334155" : "#aeb2b8";
     const wallStroke = isDarkMap ? "#64748b" : "#4d5259";
+    const wallTextCol = isDarkMap ? "#e2e8f0" : "#2e3238";
     const focusedSid = document.activeElement?.closest?.("#jwbMapBoard [data-jwb-seat]")?.getAttribute("data-jwb-seat");
     board.innerHTML = `
       <svg class="jwb-map-svg" width="422" height="622" viewBox="0 0 422 622" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg" role="group" aria-label="主馆 C200 东区 108 座实时选座平面图">
@@ -3206,7 +3209,7 @@
 
         <!-- Right East-Window Architectural Wall Bar -->
         <rect x="386" y="16" width="16" height="578" rx="1.5" fill="${wallFill}" stroke="${wallStroke}" stroke-width="1.35" />
-        ${renderVerticalChars(["东", "侧", "落", "地", "窗"], 394, 194, 13, "#2e3238", 9.5, 700)}
+        ${renderVerticalChars(["东", "侧", "落", "地", "窗"], 394, 194, 13, wallTextCol, 9.5, 700)}
 
         <!-- Structural Pillars -->
         <g aria-hidden="true">${pillarSvg}</g>
@@ -3987,10 +3990,15 @@
       if ($("frameTag")) {
         $("frameTag").textContent = `#${String(pos + 1).padStart(3, "0")}/${total}`;
       }
-      const matchedHl = (state.meta?.highlights || []).find((h) => Number(h.pos) === pos);
-      if (matchedHl && $("clockText") && state.snap?.timestamp) {
-        const hm = matchedHl.label.match(/\d{2}:\d{2}/);
-        if (hm) $("clockText").textContent = `${state.snap.timestamp.slice(0, 10)} ${hm[0]}:00`;
+      if ($("clockText") && state.snap?.timestamp) {
+        if (pos === state.snap.pos) {
+          $("clockText").textContent = state.snap.timestamp.replace("T", " ");
+        } else {
+          const matchedHl = (state.meta?.highlights || []).find((h) => Number(h.pos) === pos);
+          const hm = matchedHl?.label?.match(/\d{2}:\d{2}/);
+          if (hm) $("clockText").textContent = `${state.snap.timestamp.slice(0, 10)} ${hm[0]}:00`;
+          else $("clockText").textContent = state.snap.timestamp.replace("T", " ");
+        }
       }
     });
     $("frameSlider").addEventListener("change", (e) => jumpTo(Number(e.target.value)));

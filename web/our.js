@@ -791,15 +791,15 @@
         apiJson(`/api/evolution/false-positives?status=ALL${vqAmp}`),
         apiJson(`/api/evolution/feedback?status=ALL&category=ALL${vqAmp}`),
       ]);
-      if (seq !== state.loadSeq) return false;
+      if (seq !== state.loadSeq) return "stale";
       state.summary = summary;
       state.fpRecords = fpResp.reports || [];
       state.fbRecords = fbResp.items || [];
       state.loadingData = false;
       renderAll();
-      return true;
+      return "ok";
     } catch (err) {
-      if (seq !== state.loadSeq) return false;
+      if (seq !== state.loadSeq) return "stale";
       state.loadingData = false;
       showToast(err.message || "加载自进化数据失败");
       if (!state.summary) {
@@ -808,7 +808,7 @@
           feed.innerHTML = `<div class="empty-state"><strong>加载失败</strong>${escapeHtml(err.message || "请点击右上角刷新重试")}</div>`;
         }
       }
-      return false;
+      return "error";
     }
   }
 
@@ -865,8 +865,10 @@
       renderAll();
     }
     try {
-      const ok = await loadAllData({ silent: true });
-      if (!ok) {
+      const status = await loadAllData({ silent: true });
+      if (status === "stale") return;
+      if (status !== "ok") {
+        if (!state.authenticated) return;
         state.previewReadonly = prev;
         persistPreviewReadonly(prev);
         syncAuthUi();
@@ -1200,8 +1202,8 @@
         } catch {
           // Keep current auth UI if status check fails transiently
         }
-        const ok = await loadAllData({ silent: true });
-        if (ok) {
+        const status = await loadAllData({ silent: true });
+        if (status === "ok") {
           showToast("已刷新最新自进化队列数据");
         }
       } finally {
