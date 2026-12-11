@@ -774,7 +774,7 @@ def build_c200_roi_config() -> dict[str, Any]:
         "zone": "C200-东区（E）",
         "image_width": 1280,
         "image_height": 720,
-        "roi_version": "v8_evo_calibrated_103seats",
+        "roi_version": "v9_evo_calibrated_103seats",
         "summary": {
             "total_zone_seats": 108,
             "monitored_seats": len(seats),
