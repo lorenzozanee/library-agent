@@ -233,6 +233,26 @@ def run_rsync_and_restart(
         print(f"→ 同步文件 {rel_file} ...")
         subprocess.run(cmd, check=True)
 
+    # Sync archived self-evolution HTML reports safely (never --delete; reports/ remains gitignored)
+    local_reports_dir = repo_root / "reports" / "evolution"
+    if local_reports_dir.exists() and local_reports_dir.is_dir():
+        subprocess.run(
+            ["ssh", host, f"mkdir -p {shlex.quote(remote_dir)}/reports/evolution"],
+            check=True,
+        )
+        cmd = [
+            "rsync",
+            "-avz",
+            "--no-links",
+            "--exclude=*/",
+            "--include=*.html",
+            "--exclude=*",
+            f"{local_reports_dir}/",
+            f"{host}:{remote_dir}/reports/evolution/",
+        ]
+        print("→ 同步自进化报告归档 reports/evolution/*.html（非覆盖删除）...")
+        subprocess.run(cmd, check=True)
+
     if apply_infra:
         q_dir = shlex.quote(remote_dir)
         infra_cmd = (
@@ -272,6 +292,8 @@ def run_rsync_and_restart(
         f"systemctl is-active {service} && "
         "curl -fsS http://127.0.0.1:8000/api/health && echo '' && "
         "OUR_CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/our) && "
+        "EVO_CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/evolution) && "
+        "EVO_API_CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/api/evolution/reports) && "
         "SETTING_CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/setting) && "
         "READ_CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/api/evolution/summary) && "
         "WRITE_CODE=$(curl -sS -o /dev/null -w '%{http_code}' -X PUT "
@@ -285,10 +307,10 @@ def run_rsync_and_restart(
         "HDRS=$(curl -sS -D - -o /dev/null http://127.0.0.1:8000/staff) && "
         "echo \"$HDRS\" | grep -qi '^x-frame-options: *DENY' && "
         "echo \"$HDRS\" | grep -qi '^content-security-policy:.*script-src' && "
-        "echo \"our_code=${OUR_CODE} setting_code=${SETTING_CODE} readonly_summary_code=${READ_CODE} "
+        "echo \"our_code=${OUR_CODE} evo_code=${EVO_CODE} evo_api_code=${EVO_API_CODE} setting_code=${SETTING_CODE} readonly_summary_code=${READ_CODE} "
         "unauth_write_code=${WRITE_CODE} unauth_setting_admin_code=${SETTING_ADMIN_CODE} "
         "openapi_code=${OPENAPI_CODE} robots_code=${ROBOTS_CODE} csrf_code=${CSRF_CODE}\" && "
-        "test \"${OUR_CODE}\" = '200' && test \"${SETTING_CODE}\" = '200' && "
+        "test \"${OUR_CODE}\" = '200' && test \"${EVO_CODE}\" = '200' && test \"${EVO_API_CODE}\" = '200' && test \"${SETTING_CODE}\" = '200' && "
         "test \"${READ_CODE}\" = '200' && test \"${WRITE_CODE}\" = '401' && "
         "test \"${SETTING_ADMIN_CODE}\" = '401' && test \"${OPENAPI_CODE}\" = '404' && "
         "test \"${ROBOTS_CODE}\" = '200' && test \"${CSRF_CODE}\" = '403'"
