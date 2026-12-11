@@ -4029,13 +4029,16 @@
     });
 
     // Librarian sub-tabs
-    document.querySelectorAll("#librarianTabs .mini-tab").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll("#librarianTabs .mini-tab").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        $("ltabTickets").classList.toggle("active", btn.dataset.ltab === "tickets");
-        $("ltabOps").classList.toggle("active", btn.dataset.ltab === "ops");
+    const setLibrarianTab = (tabName) => {
+      const target = tabName === "ops" ? "ops" : "tickets";
+      document.querySelectorAll("#librarianTabs .mini-tab").forEach((b) => {
+        b.classList.toggle("active", b.dataset.ltab === target);
       });
+      $("ltabTickets")?.classList.toggle("active", target === "tickets");
+      $("ltabOps")?.classList.toggle("active", target === "ops");
+    };
+    document.querySelectorAll("#librarianTabs .mini-tab").forEach((btn) => {
+      btn.addEventListener("click", () => setLibrarianTab(btn.dataset.ltab));
     });
 
     // Ticket filters
@@ -4272,7 +4275,45 @@
         else if (!$("bookingMapModal")?.classList.contains("hidden")) closeBookingMapModal();
         else if (state.modalOpen) closeSeatModal();
         else if (state.cameraZoom.active) resetCameraZoom();
+        else if (window.ZagentTour?.isOpen?.()) window.ZagentTour.close("skipped");
       }
+    });
+
+    const closeTourSubOverlays = () => {
+      stopPlay();
+      closeRealEnvOverlay();
+      if (state.cameraZoom.active) resetCameraZoom();
+      if (state.modalOpen) closeSeatModal();
+      if (!$("bookingMapModal")?.classList.contains("hidden")) closeBookingMapModal();
+      if (!$("fpRejectModal")?.classList.contains("hidden")) closeFpRejectModal();
+      if (!$("userFeedbackModal")?.classList.contains("hidden")) closeUserFeedbackModal();
+    };
+
+    const isAnyOverlayOpen = () =>
+      ["seatModal", "bookingMapModal", "fpRejectModal", "userFeedbackModal", "realEnvFloat"].some((id) => {
+        const el = $(id);
+        return el && !el.classList.contains("hidden");
+      });
+
+    // Interactive hands-on first-visit onboarding tutorial
+    window.ZagentTour?.init?.({
+      getPageMode: () => state.pageMode,
+      getMobileTab: () => document.querySelector(".workspace")?.dataset.mobileTab || "reader",
+      getLibrarianTab: () => ($("ltabOps")?.classList.contains("active") ? "ops" : "tickets"),
+      getSiteSetting: (key, fallback = true) => getSiteSetting(key, fallback),
+      isAnyBlockingModalOpen: isAnyOverlayOpen,
+      prepareForTour: closeTourSubOverlays,
+      cleanupStepOverlays: closeTourSubOverlays,
+      switchView: ({ mode, mobileTab, librarianTab } = {}) => {
+        if (mode) {
+          applyPageMode(mode, mobileTab || null);
+          if (state.snap) renderAll();
+        }
+        if (librarianTab) {
+          setLibrarianTab(librarianTab);
+        }
+      },
+      showToast: (msg, ms) => showToast(msg, ms),
     });
   }
 

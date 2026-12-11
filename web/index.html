@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>交大主馆 C200 东区 · 自习座位智能感知与协同调度智能体</title>
   <script src="/theme-init.js?v=1"></script>
-  <link rel="stylesheet" href="/styles.css?v=26" />
+  <link rel="stylesheet" href="/styles.css?v=29" />
 </head>
 <body>
   <!-- Top Global Causal Replay Header -->
@@ -41,30 +41,43 @@
           <button class="view-btn" data-view="reader">读者找座与信息中心</button>
         </nav>
 
-        <button
-          type="button"
-          class="theme-toggle-btn"
-          id="btnThemeToggle"
-          data-theme-toggle
-          aria-pressed="false"
-          aria-label="切换夜间或日间模式"
-          title="切换日间 / 夜间模式"
-        >
-          <span class="theme-toggle-ico" aria-hidden="true">🌙</span>
-        </button>
+        <div class="top-utility-group" id="topUtilityGroup">
+          <button
+            type="button"
+            class="theme-toggle-btn"
+            id="btnThemeToggle"
+            data-theme-toggle
+            aria-pressed="false"
+            aria-label="切换夜间或日间模式"
+            title="切换日间 / 夜间模式"
+          >
+            <span class="theme-toggle-ico" aria-hidden="true">🌙</span>
+          </button>
 
-        <button
-          type="button"
-          class="feedback-cta-btn"
-          id="btnOpenFeedback"
-          title="提交功能建议或反馈系统 Bug（支持附带截图，纳入系统自进化闭环）"
-        >
-          <svg class="feedback-cta-ico" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <path d="M10 2.5a7.2 7.2 0 0 0-6.25 10.76l-.96 3.27a.6.6 0 0 0 .74.74l3.27-.96A7.2 7.2 0 1 0 10 2.5Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
-            <path d="M10 6.8v3.6M10 13.1h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-          </svg>
-          <span>提建议 / 报 Bug</span>
-        </button>
+          <button
+            type="button"
+            class="tour-trigger-btn"
+            id="btnStartTour"
+            aria-expanded="false"
+            aria-label="打开全站新手引导教程"
+            title="使用引导教程（重新查看全站功能）"
+          >
+            <span class="tour-trigger-ico" aria-hidden="true">?</span>
+          </button>
+
+          <button
+            type="button"
+            class="feedback-cta-btn"
+            id="btnOpenFeedback"
+            title="提交功能建议或反馈系统 Bug（支持附带截图，纳入系统自进化闭环）"
+          >
+            <svg class="feedback-cta-ico" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M10 2.5a7.2 7.2 0 0 0-6.25 10.76l-.96 3.27a.6.6 0 0 0 .74.74l3.27-.96A7.2 7.2 0 1 0 10 2.5Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+              <path d="M10 6.8v3.6M10 13.1h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+            <span>提建议 / 报 Bug</span>
+          </button>
+        </div>
       </div>
     </div>
 
@@ -573,6 +586,7 @@
   <!-- Transient Toast Feedback -->
   <div class="toast-banner hidden" id="toastBanner" role="status" aria-live="polite"></div>
 
-  <script src="/app.js?v=37"></script>
+  <script src="/tour.js?v=3"></script>
+  <script src="/app.js?v=39"></script>
 </body>
 </html>
