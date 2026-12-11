@@ -433,6 +433,23 @@ class TestLabelingPipelineGuards(unittest.TestCase):
         self.assertTrue(_is_core_seat({"depth_rank": 44}))
         self.assertFalse(_is_core_seat({"depth_rank": 43}))
 
+    def test_filter_ft_detections_thresholds(self) -> None:
+        from adapters.c200_replay.run_yolo_baseline import (
+            FT_MIN_ITEM_CONF,
+            FT_MIN_PERSON_CONF,
+            _filter_ft_detections,
+        )
+
+        raw = [
+            {"category": "person", "label": "person", "conf": FT_MIN_PERSON_CONF - 0.01, "bbox": [0, 0, 10, 10]},
+            {"category": "person", "label": "person", "conf": FT_MIN_PERSON_CONF, "bbox": [0, 0, 10, 10]},
+            {"category": "personal_item", "label": "personal_item", "conf": FT_MIN_ITEM_CONF - 0.01, "bbox": [0, 0, 10, 10]},
+            {"category": "personal_item", "label": "personal_item", "conf": FT_MIN_ITEM_CONF, "bbox": [0, 0, 10, 10]},
+        ]
+        kept = _filter_ft_detections(raw)
+        self.assertEqual(len(kept), 2)
+        self.assertEqual([d["category"] for d in kept], ["person", "personal_item"])
+
 
 if __name__ == "__main__":
     unittest.main()

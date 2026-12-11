@@ -60,6 +60,19 @@ ITEM_CLASS_IDS = {
     73: "book",
 }
 EXCLUDED_ITEM_LABELS = frozenset({"suitcase"})
+# Fine-tuned 2-class detectors output sharper foreground logits than 80-class zero-shot COCO
+# models; filter low-confidence background ghost boxes before ROI mapping & UI box overlay.
+FT_MIN_PERSON_CONF = 0.35
+FT_MIN_ITEM_CONF = 0.24
+
+
+def _filter_ft_detections(dets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        d
+        for d in dets
+        if d.get("conf", 0.0)
+        >= (FT_MIN_PERSON_CONF if d.get("category") == "person" else FT_MIN_ITEM_CONF)
+    ]
 
 # Multi-scale overlapping high-res tiles covering left edge (101/102/104), mid-far Tables 3-6,
 # ultra-far Tables 1-3 (025-054), and right far Clusters 1-5 (003-018) without altering pixels.
@@ -1106,6 +1119,9 @@ def run_model_baseline(
                 dets.extend(_extract_preds(tile_pred, tx1, ty1, is_two_class=is_two_class))
             dets = _merge_detections_nms(dets, iou_thresh=0.50)
 
+        if is_two_class:
+            dets = _filter_ft_detections(dets)
+
         if frame["frame_index"] == 1:
             residual_ctx.register_opening_detections(dets, roi_seats)
         seat_states = map_detections_to_seats(dets, roi_seats)
@@ -1205,15 +1221,21 @@ def remap_existing_model(
     checked_in_total = checked_in_person_detected = 0
     free_total = free_non_person = 0
 
+    is_ft_model = model_name.endswith("_ft")
     residual_ctx._f0_dirty_seats.clear()
     if vis["frames"]:
-        residual_ctx.register_opening_detections(vis["frames"][0]["detections"], roi_seats)
+        f0_dets = [d for d in vis["frames"][0]["detections"] if d.get("label") not in EXCLUDED_ITEM_LABELS]
+        if is_ft_model:
+            f0_dets = _filter_ft_detections(f0_dets)
+        residual_ctx.register_opening_detections(f0_dets, roi_seats)
 
     for frame in vis["frames"]:
         cf = Path(frame["clean_file"])
         img_path = cf if cf.is_absolute() else (repo_root / cf)
         img_bgr = cv2.imread(str(img_path))
         dets = [d for d in frame["detections"] if d.get("label") not in EXCLUDED_ITEM_LABELS]
+        if is_ft_model:
+            dets = _filter_ft_detections(dets)
         frame["detections"] = dets
         seat_states = map_detections_to_seats(dets, roi_seats)
         if use_residual and img_bgr is not None:
