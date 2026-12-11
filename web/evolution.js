@@ -38,12 +38,13 @@
 
   function syncThemeButtons(theme) {
     const isDark = theme === "dark";
+    const label = isDark ? "当前为夜间模式，点击切换日间模式" : "当前为日间模式，点击切换夜间模式";
     document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
       btn.setAttribute("aria-pressed", isDark ? "true" : "false");
+      btn.setAttribute("aria-label", label);
+      btn.setAttribute("title", label);
       const ico = btn.querySelector(".theme-toggle-ico");
-      const lbl = btn.querySelector(".theme-toggle-label");
       if (ico) ico.textContent = isDark ? "☀️" : "🌙";
-      if (lbl) lbl.textContent = isDark ? "日间" : "夜间";
     });
   }
 
@@ -64,7 +65,7 @@
       });
     });
     window.addEventListener("storage", (e) => {
-      if (e.key === THEME_STORAGE_KEY) {
+      if (e.key === THEME_STORAGE_KEY || e.key === null) {
         const next = e.newValue === "dark" ? "dark" : "light";
         if (next === "dark") document.documentElement.dataset.theme = "dark";
         else delete document.documentElement.dataset.theme;
@@ -197,8 +198,15 @@
     state.query = e.target.value || "";
     renderList();
   });
-  $("btnRefreshReports")?.addEventListener("click", () => {
-    void loadReports();
+  $("btnRefreshReports")?.addEventListener("click", async () => {
+    const btn = $("btnRefreshReports");
+    if (btn?.disabled || state.loading) return;
+    if (btn) btn.disabled = true;
+    try {
+      await loadReports();
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   });
   void loadReports();
 })();

@@ -8,6 +8,7 @@
     payload: null,
     savingKeys: new Set(),
     toastTimer: null,
+    loadSeq: 0,
   };
 
   function escapeHtml(s) {
@@ -36,12 +37,13 @@
 
   function syncThemeButtons(theme) {
     const isDark = theme === "dark";
+    const label = isDark ? "当前为夜间模式，点击切换日间模式" : "当前为日间模式，点击切换夜间模式";
     document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
       btn.setAttribute("aria-pressed", isDark ? "true" : "false");
+      btn.setAttribute("aria-label", label);
+      btn.setAttribute("title", label);
       const ico = btn.querySelector(".theme-toggle-ico");
-      const lbl = btn.querySelector(".theme-toggle-label");
       if (ico) ico.textContent = isDark ? "☀️" : "🌙";
-      if (lbl) lbl.textContent = isDark ? "日间" : "夜间";
     });
   }
 
@@ -62,7 +64,7 @@
       });
     });
     window.addEventListener("storage", (e) => {
-      if (e.key === THEME_STORAGE_KEY) {
+      if (e.key === THEME_STORAGE_KEY || e.key === null) {
         const next = e.newValue === "dark" ? "dark" : "light";
         if (next === "dark") document.documentElement.dataset.theme = "dark";
         else delete document.documentElement.dataset.theme;
@@ -348,28 +350,32 @@
       const minHi = Number(minInp?.max ?? 6.0);
       const maxLo = Number(maxInp?.min ?? 3.0);
       const maxHi = Number(maxInp?.max ?? 12.0);
+      const saveBtn = groupsContainer.querySelector(`button[data-save-num-group="${CSS.escape(gk)}"]`);
+      const lockKey = `group:${gk}`;
+      let invalidMsg = "";
       if (!Number.isFinite(vMin) || !Number.isFinite(vMax)) {
-        if (hintEl) {
-          hintEl.textContent = "请输入有效的放大倍数数值";
-          hintEl.classList.add("is-err");
-        }
-        return;
+        invalidMsg = "请输入有效的放大倍数数值";
+      } else if (vMin < minLo || vMin > minHi) {
+        invalidMsg = `近端最小放大倍数下限必须在 ${minLo}× ~ ${minHi}× 之间`;
+      } else if (vMax < maxLo || vMax > maxHi) {
+        invalidMsg = `远端最大放大倍数上限必须在 ${maxLo}× ~ ${maxHi}× 之间`;
+      } else if (vMin > vMax) {
+        invalidMsg = "近端最小放大倍数下限不能大于远端最大放大倍数上限";
       }
-      if (badgeEl) badgeEl.textContent = `预览范围 ${vMin.toFixed(1)}× ~ ${vMax.toFixed(1)}×`;
+      if (!invalidMsg && badgeEl) {
+        badgeEl.textContent = `预览范围 ${vMin.toFixed(1)}× ~ ${vMax.toFixed(1)}×`;
+      }
       if (hintEl) {
-        if (vMin < minLo || vMin > minHi) {
-          hintEl.textContent = `近端最小放大倍数下限必须在 ${minLo}× ~ ${minHi}× 之间`;
-          hintEl.classList.add("is-err");
-        } else if (vMax < maxLo || vMax > maxHi) {
-          hintEl.textContent = `远端最大放大倍数上限必须在 ${maxLo}× ~ ${maxHi}× 之间`;
-          hintEl.classList.add("is-err");
-        } else if (vMin > vMax) {
-          hintEl.textContent = "近端最小放大倍数下限不能大于远端最大放大倍数上限";
+        if (invalidMsg) {
+          hintEl.textContent = invalidMsg;
           hintEl.classList.add("is-err");
         } else {
           hintEl.textContent = "混合透视+局部ROI自适应算法：近端贴近下限、远端贴近上限；修改后点击保存立即全局生效";
           hintEl.classList.remove("is-err");
         }
+      }
+      if (saveBtn) {
+        saveBtn.disabled = Boolean(invalidMsg) || state.savingKeys.has(lockKey);
       }
     };
 
@@ -596,11 +602,16 @@
   }
 
   async function loadAdminSettings() {
+    const seq = ++state.loadSeq;
+    const refreshBtn = $("btnRefreshSettings");
+    if (refreshBtn) refreshBtn.disabled = true;
     try {
       const data = await apiJson("/api/settings/admin");
+      if (seq !== state.loadSeq) return;
       state.payload = data;
       renderSettings();
     } catch (err) {
+      if (seq !== state.loadSeq) return;
       if (err.status === 401 || err.status === 503) {
         state.authenticated = false;
         state.payload = null;
@@ -609,6 +620,10 @@
         return;
       }
       showToast(`加载全局设置失败：${err.message}`);
+    } finally {
+      if (seq === state.loadSeq && refreshBtn) {
+        refreshBtn.disabled = false;
+      }
     }
   }
 
@@ -678,7 +693,11 @@
       return;
     }
     if (errEl) errEl.classList.add("hidden");
-    if (submitBtn) submitBtn.disabled = true;
+    const origSubmitText = submitBtn?.textContent || "验证并进入设置";
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "验证中...";
+    }
     try {
       await apiJson("/api/our/auth/login", {
         method: "POST",
@@ -691,13 +710,19 @@
       showToast("口令验证通过，本设备已持久解锁全局设置");
     } catch (err) {
       if (errEl) {
-        errEl.textContent = err.message || "操作口令不正确，请核对后重试";
+        errEl.textContent =
+          err.status === 503
+            ? "服务器尚未配置内部操作口令，暂无法解锁全局设置"
+            : err.message || "操作口令不正确，请核对后重试";
         errEl.classList.remove("hidden");
       }
       input?.focus();
       input?.select();
     } finally {
-      if (submitBtn) submitBtn.disabled = false;
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = origSubmitText;
+      }
     }
   }
 
@@ -707,6 +732,16 @@
     } catch {}
     state.authenticated = false;
     state.payload = null;
+    const tokInp = $("tokenInput");
+    const eyeBtn = $("btnToggleTokenVis");
+    if (tokInp) {
+      tokInp.value = "";
+      tokInp.type = "password";
+    }
+    if (eyeBtn) {
+      eyeBtn.textContent = "显示";
+      eyeBtn.setAttribute("aria-pressed", "false");
+    }
     renderAuthView();
     showToast("已退出授权并锁定全局设置");
   }

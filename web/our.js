@@ -849,10 +849,13 @@
   }
 
   async function setReadonlyPreviewMode(enablePreview) {
-    if (!state.authenticated) return;
+    if (!state.authenticated || state.switchingViewMode) return;
     const prev = state.previewReadonly;
     const next = Boolean(enablePreview);
     if (prev === next) return;
+    state.switchingViewMode = true;
+    const toggleBtn = $("btnToggleViewMode");
+    if (toggleBtn) toggleBtn.disabled = true;
     closeStatusModal(true);
     state.previewReadonly = next;
     persistPreviewReadonly(next);
@@ -861,20 +864,25 @@
     if (next && state.summary) {
       renderAll();
     }
-    const ok = await loadAllData({ silent: true });
-    if (!ok) {
-      state.previewReadonly = prev;
-      persistPreviewReadonly(prev);
-      syncAuthUi();
-      renderAll();
-      showToast("切换视图失败，已恢复先前模式，请稍后重试");
-      return;
+    try {
+      const ok = await loadAllData({ silent: true });
+      if (!ok) {
+        state.previewReadonly = prev;
+        persistPreviewReadonly(prev);
+        syncAuthUi();
+        renderAll();
+        showToast("切换视图失败，已恢复先前模式，请稍后重试");
+        return;
+      }
+      showToast(
+        next
+          ? "已切换至只读预览模式（已保持登录，点击「切回编辑」无需重新输入口令）"
+          : "已免密切回内部编辑模式"
+      );
+    } finally {
+      state.switchingViewMode = false;
+      if (toggleBtn) toggleBtn.disabled = false;
     }
-    showToast(
-      next
-        ? "已切换至只读预览模式（已保持登录，点击「切回编辑」无需重新输入口令）"
-        : "已免密切回内部编辑模式"
-    );
   }
 
   async function saveGuidance(channel, id, guidanceText) {
@@ -1012,7 +1020,7 @@
     state.statusModalSubmitting = true;
     state.loadSeq += 1;
     state.savingKeys.add(key);
-    setCardBusyState(channel, id, true);
+    setCardBusyState(channel, id, true, { mode: "status" });
     if (btn) btn.disabled = true;
     if (cancelBtn) cancelBtn.disabled = true;
     if (closeBtn) closeBtn.disabled = true;
@@ -1046,7 +1054,7 @@
     } finally {
       state.statusModalSubmitting = false;
       state.savingKeys.delete(key);
-      setCardBusyState(channel, id, false);
+      setCardBusyState(channel, id, false, { mode: "status" });
       if (btn) btn.disabled = false;
       if (cancelBtn) cancelBtn.disabled = false;
       if (closeBtn) closeBtn.disabled = false;
@@ -1071,7 +1079,7 @@
     if (!lb || lb.classList.contains("hidden")) return;
     lb.classList.add("hidden");
     const img = $("lightboxImg");
-    if (img) img.src = "";
+    if (img) img.removeAttribute("src");
     const prev = state.lightboxTriggerEl;
     state.lightboxTriggerEl = null;
     if (prev && typeof prev.focus === "function" && prev.isConnected) {
@@ -1175,22 +1183,29 @@
     });
 
     $("btnRefreshAll")?.addEventListener("click", async () => {
+      const btn = $("btnRefreshAll");
+      if (btn?.disabled) return;
+      if (btn) btn.disabled = true;
       try {
-        const st = await apiJson("/api/our/auth/status");
-        state.configured = Boolean(st?.configured);
-        state.authenticated = Boolean(st?.authenticated);
-        if (!state.authenticated) {
-          state.previewReadonly = false;
-          persistPreviewReadonly(false);
-          state.draftGuidance.clear();
+        try {
+          const st = await apiJson("/api/our/auth/status");
+          state.configured = Boolean(st?.configured);
+          state.authenticated = Boolean(st?.authenticated);
+          if (!state.authenticated) {
+            state.previewReadonly = false;
+            persistPreviewReadonly(false);
+            state.draftGuidance.clear();
+          }
+          syncAuthUi();
+        } catch {
+          // Keep current auth UI if status check fails transiently
         }
-        syncAuthUi();
-      } catch {
-        // Keep current auth UI if status check fails transiently
-      }
-      const ok = await loadAllData({ silent: true });
-      if (ok) {
-        showToast("已刷新最新自进化队列数据");
+        const ok = await loadAllData({ silent: true });
+        if (ok) {
+          showToast("已刷新最新自进化队列数据");
+        }
+      } finally {
+        if (btn) btn.disabled = false;
       }
     });
     $("btnLogout")?.addEventListener("click", handleLogout);
@@ -1342,8 +1357,13 @@
     $("statusModalForm")?.addEventListener("submit", submitStatusModal);
     $("btnCloseStatusModal")?.addEventListener("click", () => closeStatusModal());
     $("btnCancelStatusModal")?.addEventListener("click", () => closeStatusModal());
+    let statusBackdropDown = false;
+    $("statusModal")?.addEventListener("mousedown", (evt) => {
+      statusBackdropDown = evt.target === $("statusModal");
+    });
     $("statusModal")?.addEventListener("click", (evt) => {
-      if (evt.target === $("statusModal")) closeStatusModal();
+      if (statusBackdropDown && evt.target === $("statusModal")) closeStatusModal();
+      statusBackdropDown = false;
     });
 
     $("btnCloseLightbox")?.addEventListener("click", closeLightbox);
@@ -1375,13 +1395,13 @@
 
   function syncThemeButtons(theme) {
     const isDark = theme === "dark";
+    const label = isDark ? "当前为夜间模式，点击切换日间模式" : "当前为日间模式，点击切换夜间模式";
     document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
       btn.setAttribute("aria-pressed", isDark ? "true" : "false");
-      btn.setAttribute("title", isDark ? "当前为夜间模式，点击切换日间模式" : "当前为日间模式，点击切换夜间模式");
+      btn.setAttribute("aria-label", label);
+      btn.setAttribute("title", label);
       const ico = btn.querySelector(".theme-toggle-ico");
-      const lbl = btn.querySelector(".theme-toggle-label");
       if (ico) ico.textContent = isDark ? "☀️" : "🌙";
-      if (lbl) lbl.textContent = isDark ? "日间" : "夜间";
     });
   }
 
@@ -1455,6 +1475,7 @@
       const evoReportsLink = $("linkEvolutionReports");
       if (evoReportsLink) {
         evoReportsLink.classList.toggle("hidden", !state.showEvolutionReportsEntry);
+        evoReportsLink.setAttribute("href", isReadonlyPreviewMode() ? "/evolution?view=readonly" : "/evolution");
       }
     }
   }
