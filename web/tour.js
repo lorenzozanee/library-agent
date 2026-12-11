@@ -1,5 +1,6 @@
 (() => {
   const TOUR_STORAGE_KEY = "zagent_onboarding_tour_v1";
+  const TOUR_PROGRESS_KEY = "zagent_onboarding_tour_v1_progress";
   const POPOVER_MARGIN = 12;
   const SPOTLIGHT_PAD = 7;
 
@@ -82,6 +83,54 @@
       return sp.get("tour") === "1";
     } catch {
       return false;
+    }
+  }
+
+  // In-progress snapshot: lets a user leave the page (e.g. open /our) and resume
+  // exactly where they were instead of restarting the whole tour from step 1.
+  function saveProgress() {
+    if (!active || !steps.length) return;
+    try {
+      window.localStorage?.setItem(
+        TOUR_PROGRESS_KEY,
+        JSON.stringify({
+          idx: currentIdx,
+          done: Array.from(completedStepIds),
+          total: steps.length,
+          saved_at: Date.now(),
+        })
+      );
+    } catch {
+      // Ignore private mode / quota errors
+    }
+  }
+
+  function readProgress() {
+    try {
+      const raw = window.localStorage?.getItem(TOUR_PROGRESS_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed.idx !== "number") return null;
+      const ageMs = Date.now() - Number(parsed.saved_at || 0);
+      // Stale snapshots (>12h) are ignored so the tour does not resurrect days later
+      if (!Number.isFinite(ageMs) || ageMs > 12 * 60 * 60 * 1000) {
+        clearProgress();
+        return null;
+      }
+      return {
+        idx: Math.max(0, Number(parsed.idx) || 0),
+        done: Array.isArray(parsed.done) ? parsed.done.map(String) : [],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function clearProgress() {
+    try {
+      window.localStorage?.removeItem(TOUR_PROGRESS_KEY);
+    } catch {
+      // Ignore storage errors
     }
   }
 
@@ -553,7 +602,8 @@
         view: { mode: "staff", mobileTab: "librarian", librarianTab: "tickets" },
         prefer: "top",
         targetTag: "👆 这里是自进化闭环入口",
-        actionPrompt: "馆员工作台底栏提供「内部自进化工作台 (/our)」低调入口，普通读者端不展示",
+        actionPrompt:
+          "馆员工作台底栏提供「内部自进化工作台 (/our)」低调入口，普通读者端不展示；引导期间点击会在新标签页打开，不影响当前进度",
         doneText: "已了解自进化闭环入口！点击「下一步 →」继续",
         autoAdvanceMs: 0,
         items: [
@@ -577,9 +627,13 @@
           foot.addEventListener(
             "click",
             (e) => {
-              if (e.target?.closest?.("#btnOpenOurPortal")) {
-                onDone("已看到内部自进化工作台入口（演示中不自动跳转）！");
-              }
+              const link = e.target?.closest?.("#btnOpenOurPortal");
+              if (!link) return;
+              // Open the workbench in a new tab so the guided tour keeps its progress
+              e.preventDefault();
+              const href = link.getAttribute("href") || "/our";
+              window.open(href, "_blank", "noopener");
+              onDone("已在「新标签页」打开内部自进化工作台，本页引导进度保持不变！");
             },
             { signal }
           );
@@ -870,6 +924,14 @@
     if (autoAdvanceTimer) {
       clearTimeout(autoAdvanceTimer);
       autoAdvanceTimer = null;
+    }
+    const prevStep = steps[currentIdx];
+    if (prevStep && typeof prevStep.onExit === "function") {
+      try {
+        prevStep.onExit();
+      } catch {
+        // Ignore cleanup errors from a step
+      }
     }
     unduck({ silent: true });
   }
@@ -1281,6 +1343,7 @@
       const firstTimeForStep = !completedStepIds.has(step.id);
       completedStepIds.add(step.id);
       updateActionBanner(step, customMsg || step.doneText);
+      saveProgress();
 
       const dot = rootEl.querySelector(`button[data-tour-idx="${idx}"]`);
       if (dot) dot.classList.add("is-done");
@@ -1336,6 +1399,7 @@
     }
 
     bindCurrentStepAction(step, currentIdx);
+    saveProgress();
 
     requestAnimationFrame(() => {
       if (!active) return;
@@ -1378,6 +1442,12 @@
     if (!resizeScrollBound) {
       window.addEventListener("resize", scheduleReposition);
       window.addEventListener("scroll", scheduleReposition, { passive: true });
+      // Leaving the page mid-tour (typing a URL, closing the tab, same-tab navigation)
+      // must not lose progress: snapshot the current step so a return resumes it.
+      window.addEventListener("pagehide", saveProgress);
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") saveProgress();
+      });
       resizeScrollBound = true;
     }
     if (!duckListenAbort) {
@@ -1433,12 +1503,27 @@
     completedStepIds = new Set();
     if (!steps.length) return false;
 
+    // Resume from a saved snapshot (e.g. the user opened /our in the same tab and came back).
+    // Progress is cleared on completion/skip, so a fresh run always starts at step 1.
+    const resume = readProgress();
+    let startIdx = 0;
+    if (resume) {
+      startIdx = Math.min(resume.idx, steps.length - 1);
+      resume.done.forEach((id) => {
+        if (steps.some((s) => s.id === id)) completedStepIds.add(id);
+      });
+    }
+
     active = true;
-    currentIdx = 0;
+    currentIdx = startIdx;
     rootEl.classList.remove("hidden");
     if (triggerBtnEl) triggerBtnEl.setAttribute("aria-expanded", "true");
 
-    goTo(0);
+    goTo(startIdx);
+    saveProgress();
+    if (startIdx > 0 && typeof bridge?.showToast === "function") {
+      bridge.showToast(`已为你恢复到第 ${startIdx + 1} 步，继续上次的引导进度`, 3000);
+    }
     popoverEl?.focus?.({ preventScroll: true });
     return true;
   }
@@ -1464,6 +1549,7 @@
 
     bridge?.cleanupStepOverlays?.();
     writeTourStorage(reason === "completed" ? "completed" : "skipped");
+    clearProgress();
     rootEl?.classList.add("hidden");
     spotlightEl?.classList.add("hidden");
     scrimFullEl?.classList.add("hidden");
@@ -1525,6 +1611,9 @@
     getStepCount: () => steps.length,
     getCurrentIndex: () => currentIdx,
     isStepDone: (id) => completedStepIds.has(id),
+    hasProgress: () => Boolean(readProgress()),
+    clearProgress,
     STORAGE_KEY: TOUR_STORAGE_KEY,
+    PROGRESS_KEY: TOUR_PROGRESS_KEY,
   };
 })();
