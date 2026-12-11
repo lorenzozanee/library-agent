@@ -72,6 +72,33 @@ HIGHRES_TILES = (
 )
 
 
+def _opt_float(spec: dict[str, Any], key: str, default: float) -> float:
+    val = spec.get(key)
+    return default if val is None else float(val)
+
+
+def _opt_bool(spec: dict[str, Any], key: str, default: bool) -> bool:
+    val = spec.get(key)
+    return default if val is None else bool(val)
+
+
+def _as_poly_array(poly: Any) -> np.ndarray | None:
+    if not isinstance(poly, (list, tuple)) or len(poly) < 3:
+        return None
+    arr = np.asarray(poly, dtype=np.int32)
+    if arr.ndim != 2 or arr.shape[1] != 2:
+        return None
+    return arr
+
+
+def _seat_person_polys(spec: dict[str, Any]) -> list[Any]:
+    polys = spec.get("person_polys")
+    if polys:
+        return list(polys)
+    sp = spec.get("seat_poly")
+    return [sp] if sp else []
+
+
 def _point_in_any_poly(x: float, y: float, polys: list[np.ndarray]) -> bool:
     pt = (float(x), float(y))
     return any(cv2.pointPolygonTest(poly, pt, False) >= 0 for poly in polys)
@@ -161,24 +188,26 @@ def map_detections_to_seats(
         key=lambda s: (-int(s["depth_rank"]), s["seat_id"]),
     )
     person_poly_map = {
-        s["seat_id"]: [np.array(p, dtype=np.int32) for p in s.get("person_polys", [s["seat_poly"]])]
+        s["seat_id"]: [
+            arr for p in _seat_person_polys(s) if (arr := _as_poly_array(p)) is not None
+        ]
         for s in seat_order
     }
     desk_poly_map = {
         s["seat_id"]: [
-            np.array(p, dtype=np.int32)
+            arr
             for p in (s.get("desk_polys") or ([s["desk_poly"]] if s.get("desk_poly") else []))
+            if (arr := _as_poly_array(p)) is not None
         ]
         for s in seat_order
     }
 
-    persons = [d for d in detections if d["category"] == "person" and d["conf"] >= min(person_conf, far_person_conf)]
+    persons = [d for d in detections if d["category"] == "person"]
     items = [
         d
         for d in detections
         if d["category"] == "personal_item"
         and d.get("label") not in EXCLUDED_ITEM_LABELS
-        and d["conf"] >= item_conf
     ]
 
     assigned_person_per_seat: dict[str, list[dict[str, Any]]] = {s["seat_id"]: [] for s in seat_order}
@@ -197,28 +226,52 @@ def map_detections_to_seats(
 
         for s in seat_order:
             sid = s["seat_id"]
-            min_conf = far_person_conf if int(s["depth_rank"]) <= 38 else person_conf
+            if "min_person_conf" in s and s["min_person_conf"] is not None:
+                min_conf = float(s["min_person_conf"])
+            else:
+                min_conf = far_person_conf if int(s["depth_rank"]) <= 38 else person_conf
             if p["conf"] < min_conf:
                 continue
+            max_bh = s.get("person_max_bbox_h")
+            if max_bh is not None and bh > float(max_bh):
+                continue
+            min_bh = s.get("person_min_bbox_h")
+            if min_bh is not None and bh < float(min_bh):
+                continue
             polys = person_poly_map[sid]
-            mode = s.get("anchor_mode", "center")
-
-            if mode == "upper":
-                primary_hit = _point_in_any_poly(cx, upper_y, polys)
-                secondary_hit = _point_in_any_poly(cx, mid_y, polys)
-            elif mode == "lower":
-                primary_hit = _point_in_any_poly(cx, torso_y, polys)
-                secondary_hit = _point_in_any_poly(cx, lower_y, polys)
+            if not polys:
+                continue
+            custom_fracs = s.get("person_anchor_y_fracs")
+            if isinstance(custom_fracs, (list, tuple)) and len(custom_fracs) >= 1:
+                primary_hit = _point_in_any_poly(cx, y1 + float(custom_fracs[0]) * bh, polys)
+                secondary_hit = any(
+                    _point_in_any_poly(cx, y1 + float(fr) * bh, polys) for fr in custom_fracs[1:]
+                )
             else:
-                primary_hit = _point_in_any_poly(cx, mid_y, polys)
-                secondary_hit = _point_in_any_poly(cx, torso_y, polys) or _point_in_any_poly(cx, upper_y, polys)
+                mode = s.get("anchor_mode", "center")
+                if mode == "upper":
+                    primary_hit = _point_in_any_poly(cx, upper_y, polys)
+                    secondary_hit = _point_in_any_poly(cx, mid_y, polys)
+                elif mode == "lower":
+                    primary_hit = _point_in_any_poly(cx, torso_y, polys)
+                    secondary_hit = _point_in_any_poly(cx, lower_y, polys)
+                else:
+                    primary_hit = _point_in_any_poly(cx, mid_y, polys)
+                    secondary_hit = _point_in_any_poly(cx, torso_y, polys) or _point_in_any_poly(cx, upper_y, polys)
 
             overlap = _bbox_polys_overlap_ratio(p["bbox"], polys)
-            if not primary_hit and not (secondary_hit and overlap >= 0.22) and overlap < 0.45:
+            sec_ov_min = _opt_float(s, "person_secondary_overlap_min", 0.22)
+            ov_min = _opt_float(s, "person_overlap_min", 0.45)
+            if not primary_hit and not (secondary_hit and overlap >= sec_ov_min) and overlap < ov_min:
                 continue
 
-            score = (1.25 if primary_hit else 0.0) + (0.4 if secondary_hit else 0.0) + overlap
-            if score > best_score:
+            score = (
+                (1.25 if primary_hit else 0.0)
+                + (0.4 if secondary_hit else 0.0)
+                + overlap
+                + _opt_float(s, "person_score_bias", 0.0)
+            )
+            if best_seat_id is None or score > best_score:
                 best_score = score
                 best_seat_id = sid
 
@@ -236,7 +289,6 @@ def map_detections_to_seats(
     for it in items:
         x1, y1, x2, y2 = it["bbox"]
         cx = 0.5 * (x1 + x2)
-        ay = y1 + item_y_frac * (y2 - y1)
         best_sid: str | None = None
         best_score = 0.0
         for s in seat_order:
@@ -244,17 +296,29 @@ def map_detections_to_seats(
             dpolys = desk_poly_map[sid]
             if s["person_only"] or not dpolys:
                 continue
+            s_item_conf = _opt_float(s, "min_item_conf", item_conf)
+            if it["conf"] < s_item_conf:
+                continue
+            s_y_frac = _opt_float(s, "item_y_frac", item_y_frac)
+            s_ov_fb = _opt_float(s, "item_overlap_fallback", item_overlap_fallback)
+            ay = y1 + s_y_frac * (y2 - y1)
             in_desk = _point_in_any_poly(cx, ay, dpolys)
             ov = _bbox_polys_overlap_ratio(it["bbox"], dpolys)
-            if in_desk or ov >= item_overlap_fallback:
-                score = (1.2 if in_desk else 0.0) + ov
-                if score > best_score:
+            if in_desk or ov >= s_ov_fb:
+                score = (1.2 if in_desk else 0.0) + ov + _opt_float(s, "item_score_bias", 0.0)
+                if best_sid is None or score > best_score:
                     best_score = score
                     best_sid = sid
         if best_sid is not None:
-            if neighbor_person_veto_ov > 0.0 and not assigned_person_per_seat[best_sid]:
+            s_spec = roi_seats[best_sid]
+            veto_ov = (
+                _opt_float(s_spec, "neighbor_person_veto_ov", neighbor_person_veto_ov)
+                if neighbor_person_veto_ov > 0.0
+                else 0.0
+            )
+            if veto_ov > 0.0 and not assigned_person_per_seat[best_sid]:
                 if any(
-                    osid != best_sid and _box_inter_over_a(it["bbox"], pbox) >= neighbor_person_veto_ov
+                    osid != best_sid and _box_inter_over_a(it["bbox"], pbox) >= veto_ov
                     for osid, pbox in occupied_person_boxes
                 ):
                     continue
@@ -342,26 +406,45 @@ class FixedCameraResidualContext:
         if f0_detections is not None:
             self.register_opening_detections(f0_detections, roi_seats)
 
-        self._head_specs: dict[str, tuple[np.ndarray, np.ndarray, float, float]] = {}
-        self._far_head_specs: dict[str, tuple[np.ndarray, np.ndarray, float | None, float, float, bool, str]] = {}
-        self._desk_specs: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
+        self._head_specs: dict[str, dict[str, Any]] = {}
+        self._far_head_specs: dict[str, dict[str, Any]] = {}
+        self._desk_specs: dict[str, dict[str, Any]] = {}
+        self._person_veto_specs: dict[str, dict[str, Any]] = {}
 
         for sid, spec in roi_seats.items():
-            # 1) Pillar-backed high-partition & far-field / mid-far head-crown masks
-            if (
-                (spec.get("person_only") or spec.get("head_mode") == "mid_far_fg_head")
-                and spec.get("head_poly")
+            # 1) Pillar-backed high-partition & far-field / mid-far / core head-crown masks
+            head_polys_raw = spec.get("head_polys") or ([spec["head_poly"]] if spec.get("head_poly") else [])
+            head_mode = str(spec.get("head_mode") or "")
+            head_enabled = bool(
+                head_polys_raw
                 and spec.get("head_ref_poly")
                 and self._bg_night_gray is not None
-            ):
+                and (
+                    spec.get("person_only")
+                    or head_mode in ("mid_far_fg_head", "far_dark_head", "pillar_head")
+                    or spec.get("head_rescue_from_items")
+                )
+            )
+            if head_enabled:
                 hm = np.zeros((self._img_h, self._img_w), dtype=np.uint8)
+                h_bools: list[np.ndarray] = []
+                for hp in head_polys_raw:
+                    arr_hp = _as_poly_array(hp)
+                    if arr_hp is None:
+                        continue
+                    cv2.fillPoly(hm, [arr_hp], 255)
+                    sub_m = np.zeros((self._img_h, self._img_w), dtype=np.uint8)
+                    cv2.fillPoly(sub_m, [arr_hp], 255)
+                    if (sub_m > 0).any():
+                        h_bools.append(sub_m > 0)
                 rm = np.zeros((self._img_h, self._img_w), dtype=np.uint8)
-                cv2.fillPoly(hm, [np.array(spec["head_poly"], dtype=np.int32)], 255)
-                cv2.fillPoly(rm, [np.array(spec["head_ref_poly"], dtype=np.int32)], 255)
+                arr_ref = _as_poly_array(spec.get("head_ref_poly"))
+                if arr_ref is not None:
+                    cv2.fillPoly(rm, [arr_ref], 255)
                 h_bool, r_bool = hm > 0, rm > 0
+                head_agg = str(spec.get("head_poly_agg") or "union")
                 if h_bool.any() and r_bool.any():
                     bg_ref_l = float(np.median(self._bg_night_gray[r_bool]))
-                    head_mode = str(spec.get("head_mode") or "")
                     if head_mode in ("far_dark_head", "mid_far_fg_head"):
                         bg0_ref_l = (
                             float(np.median(self._bg0_gray[r_bool]))
@@ -370,7 +453,9 @@ class FixedCameraResidualContext:
                         )
                         zg = str(spec.get("zone_group", ""))
                         is_right_far = zg.startswith("right_")
-                        if head_mode == "mid_far_fg_head":
+                        if spec.get("head_thr") is not None:
+                            thr = float(spec["head_thr"])
+                        elif head_mode == "mid_far_fg_head":
                             thr = 0.54
                         elif zg == "right_cluster_1_front":
                             thr = 0.15
@@ -382,37 +467,142 @@ class FixedCameraResidualContext:
                             thr = 0.23
                         else:
                             thr = 0.24
-                        self._far_head_specs[sid] = (
-                            h_bool,
-                            r_bool,
-                            bg0_ref_l,
-                            bg_ref_l,
-                            thr,
-                            is_right_far,
-                            head_mode,
-                        )
+                        self._far_head_specs[sid] = {
+                            "h_bool": h_bool,
+                            "h_bools": h_bools if head_agg == "max" and len(h_bools) > 1 else [h_bool],
+                            "r_bool": r_bool,
+                            "bg0_ref_l": bg0_ref_l,
+                            "bgn_ref_l": bg_ref_l,
+                            "thr": thr,
+                            "is_right_far": is_right_far,
+                            "head_mode": head_mode,
+                            "lum_thr": _opt_float(spec, "head_lum_thr", 42.0 if head_mode == "mid_far_fg_head" else 35.0),
+                            "chroma_thr": _opt_float(spec, "head_chroma_thr", 18.0 if head_mode == "mid_far_fg_head" else 24.0),
+                            "rescue_from_items": _opt_bool(spec, "head_rescue_from_items", False),
+                            "use_bg0": _opt_bool(spec, "head_use_bg0", True),
+                            "mask_persons": _opt_bool(spec, "head_mask_persons", True),
+                        }
                     else:
-                        thr = 0.11 if int(spec.get("depth_rank", 0)) < 60 else 0.36
-                        self._head_specs[sid] = (h_bool, r_bool, bg_ref_l, thr)
+                        if spec.get("head_thr") is not None:
+                            thr = float(spec["head_thr"])
+                        else:
+                            thr = 0.11 if int(spec.get("depth_rank", 0)) < 60 else 0.36
+                        self._head_specs[sid] = {
+                            "h_bool": h_bool,
+                            "h_bools": h_bools if head_agg == "max" and len(h_bools) > 1 else [h_bool],
+                            "r_bool": r_bool,
+                            "bg_ref_l": bg_ref_l,
+                            "thr": thr,
+                            "lum_thr": _opt_float(spec, "head_lum_thr", 42.0),
+                            "rescue_from_items": _opt_bool(spec, "head_rescue_from_items", False),
+                            "mask_persons": _opt_bool(spec, "head_mask_persons", False),
+                            "use_bg0": _opt_bool(spec, "head_use_bg0", False),
+                            "bg0_ref_l": (
+                                float(np.median(self._bg0_gray[r_bool]))
+                                if self._bg0_gray is not None
+                                else None
+                            ),
+                        }
 
-            # 2) Exposed lower-anchor inner desktop + chair/torso masks (FULL, depth_rank >= 50)
-            if (
+            # 1b) Optional empty-seat weak-person veto (mirror of empty-desk weak-item veto)
+            if _opt_float(spec, "person_veto_conf", 0.0) > 0.0 and self._bg_night_lab is not None:
+                p_polys_fallback = _seat_person_polys(spec)
+                h_polys_fallback = spec.get("head_polys") or []
+                vpoly = (
+                    spec.get("person_veto_poly")
+                    or (h_polys_fallback[0] if h_polys_fallback else None)
+                    or spec.get("head_poly")
+                    or (p_polys_fallback[0] if p_polys_fallback else None)
+                )
+                arr_vp = _as_poly_array(vpoly)
+                if arr_vp is not None:
+                    vm = np.zeros((self._img_h, self._img_w), dtype=np.uint8)
+                    cv2.fillPoly(vm, [arr_vp], 255)
+                    if (vm > 0).any():
+                        self._person_veto_specs[sid] = {
+                            "v_bool": vm > 0,
+                            "veto_conf": _opt_float(spec, "person_veto_conf", 0.0),
+                            "veto_fg": _opt_float(spec, "person_veto_fg", 0.10),
+                            "lum_thr": _opt_float(spec, "person_veto_lum_thr", 38.0),
+                            "chroma_thr": _opt_float(spec, "person_veto_chroma_thr", 20.0),
+                            "use_bg0": _opt_bool(spec, "person_veto_use_bg0", True),
+                            "person_only": bool(spec.get("person_only", False)),
+                        }
+
+            # 2) Exposed inner desktop + chair/torso masks (explicit `desk_residual` or legacy lower & rank >= 50)
+            explicit_dr = spec.get("desk_residual")
+            dr_polys_raw = spec.get("desk_residual_polys") or (
+                [spec["desk_residual_poly"]] if spec.get("desk_residual_poly") else None
+            )
+            legacy_desk_ok = (
                 not spec.get("person_only")
                 and spec.get("anchor_mode") == "lower"
                 and int(spec.get("depth_rank", 0)) >= 50
-                and spec.get("desk_polys")
-            ):
+                and bool(spec.get("desk_polys"))
+            )
+            desk_enabled = (
+                (not spec.get("person_only"))
+                and bool(dr_polys_raw or spec.get("desk_polys"))
+                and (bool(explicit_dr) if explicit_dr is not None else legacy_desk_ok)
+            )
+            if desk_enabled:
                 dm = np.zeros((self._img_h, self._img_w), dtype=np.uint8)
-                cv2.fillPoly(dm, [np.array(spec["desk_polys"][0], dtype=np.int32)], 255)
-                ys, _ = np.where(dm > 0)
-                if len(ys) > 0:
-                    k = max(3, min(9, int((ys.max() - ys.min()) * 0.20) | 1))
-                    inner = cv2.erode(dm, np.ones((k, k), np.uint8), iterations=1)
-                    inner_bool = (inner > 0) if inner.sum() >= 25 * 255 else (dm > 0)
+                inner_bools: list[np.ndarray] = []
+                if dr_polys_raw:
+                    for dp in dr_polys_raw:
+                        arr_dp = _as_poly_array(dp)
+                        if arr_dp is None:
+                            continue
+                        cv2.fillPoly(dm, [arr_dp], 255)
+                        sub_d = np.zeros((self._img_h, self._img_w), dtype=np.uint8)
+                        cv2.fillPoly(sub_d, [arr_dp], 255)
+                        if (sub_d > 0).any():
+                            inner_bools.append(sub_d > 0)
+                    inner_bool = dm > 0
+                else:
+                    arr_d0 = _as_poly_array(spec["desk_polys"][0]) if spec.get("desk_polys") else None
+                    if arr_d0 is not None:
+                        cv2.fillPoly(dm, [arr_d0], 255)
+                    ys, _ = np.where(dm > 0)
+                    if len(ys) > 0:
+                        k = max(3, min(9, int((ys.max() - ys.min()) * 0.20) | 1))
+                        inner = cv2.erode(dm, np.ones((k, k), np.uint8), iterations=1)
+                        inner_bool = (inner > 0) if inner.sum() >= 25 * 255 else (dm > 0)
+                    else:
+                        inner_bool = np.zeros((self._img_h, self._img_w), dtype=bool)
+                    if inner_bool.any():
+                        inner_bools.append(inner_bool)
+                desk_agg = str(spec.get("desk_poly_agg") or "union")
+                if inner_bool.any():
                     pm = np.zeros((self._img_h, self._img_w), dtype=np.uint8)
-                    cv2.fillPoly(pm, [np.array(spec["person_polys"][0], dtype=np.int32)], 255)
+                    for pp in _seat_person_polys(spec):
+                        arr_pp = _as_poly_array(pp)
+                        if arr_pp is not None:
+                            cv2.fillPoly(pm, [arr_pp], 255)
                     torso_bool = (pm > 0) & (dm == 0)
-                    self._desk_specs[sid] = (inner_bool, torso_bool if int(torso_bool.sum()) >= 50 else None)
+                    dref_bool = None
+                    arr_dref = _as_poly_array(spec.get("desk_ref_poly"))
+                    if arr_dref is not None:
+                        drm = np.zeros((self._img_h, self._img_w), dtype=np.uint8)
+                        cv2.fillPoly(drm, [arr_dref], 255)
+                        if (drm > 0).any():
+                            dref_bool = drm > 0
+                    self._desk_specs[sid] = {
+                        "inner_bool": inner_bool,
+                        "inner_bools": inner_bools if desk_agg == "max" and len(inner_bools) > 1 else [inner_bool],
+                        "torso_bool": torso_bool if int(torso_bool.sum()) >= 50 else None,
+                        "ref_bool": dref_bool,
+                        "res_thr": _opt_float(spec, "desk_residual_thr", 0.24),
+                        "encroach_thr": _opt_float(spec, "desk_encroach_thr", 0.30),
+                        "lum_thr": _opt_float(spec, "desk_lum_thr", 38.0),
+                        "chroma_thr": _opt_float(spec, "desk_chroma_thr", 22.0),
+                        "sym_lum": _opt_bool(spec, "desk_sym_lum", False),
+                        "torso_veto_thr": _opt_float(spec, "desk_torso_veto_thr", 0.36),
+                        "use_bg0": _opt_bool(spec, "desk_use_bg0", True),
+                        "veto_conf": _opt_float(spec, "desk_veto_conf", 0.36),
+                        "veto_fg": _opt_float(spec, "desk_veto_fg", 0.08),
+                        "mask_exact_person": _opt_bool(spec, "desk_mask_exact_person", False),
+                    }
 
     def register_opening_detections(
         self, f0_detections: list[dict[str, Any]], roi_seats: dict[str, dict[str, Any]]
@@ -436,19 +626,21 @@ class FixedCameraResidualContext:
         bg_ref_l: float,
         is_right_far: bool,
         head_mode: str = "far_dark_head",
+        lum_thr: float = 42.0,
+        chroma_thr: float = 18.0,
     ) -> float:
         gain = min(1.25, max(0.75, cur_ref_l / max(1.0, bg_ref_l)))
         ref_px = bg_gray[clean_mask] * gain
         if head_mode == "mid_far_fg_head":
-            lum_diff = np.abs(np.clip(ref_px, 0.0, 255.0) - cur_gray_px) > 42.0
+            lum_diff = np.abs(np.clip(ref_px, 0.0, 255.0) - cur_gray_px) > lum_thr
             if bg_lab is not None:
                 c_diff = np.hypot(
                     cur_lab[:, :, 1][clean_mask] - bg_lab[:, :, 1][clean_mask],
                     cur_lab[:, :, 2][clean_mask] - bg_lab[:, :, 2][clean_mask],
                 )
-                return float(np.mean(lum_diff | (c_diff > 18.0)))
+                return float(np.mean(lum_diff | (c_diff > chroma_thr)))
             return float(np.mean(lum_diff))
-        dark_hit = ((ref_px - cur_gray_px) > 35.0) & (cur_gray_px < 95.0)
+        dark_hit = ((ref_px - cur_gray_px) > lum_thr) & (cur_gray_px < 95.0)
         if is_right_far and bg_lab is not None:
             # Dark-on-dark jet-black clothing/hair rescue against dark cubicle backdrop (e.g. 003)
             jet_black_hit = (cur_gray_px < 14.0) & ((ref_px - cur_gray_px) > 8.0)
@@ -456,7 +648,7 @@ class FixedCameraResidualContext:
                 cur_lab[:, :, 1][clean_mask] - bg_lab[:, :, 1][clean_mask],
                 cur_lab[:, :, 2][clean_mask] - bg_lab[:, :, 2][clean_mask],
             )
-            fg = dark_hit | jet_black_hit | (c_diff > 24.0)
+            fg = dark_hit | jet_black_hit | (c_diff > chroma_thr)
             bright = ref_px >= 80.0
             if int(bright.sum()) >= 20:
                 return max(float(np.mean(fg)), float(np.mean(dark_hit[bright])))
@@ -464,16 +656,31 @@ class FixedCameraResidualContext:
         return float(np.mean(dark_hit))
 
     @staticmethod
-    def _lab_fg_ratio(cur_lab: np.ndarray, bg_lab: np.ndarray, mask: np.ndarray) -> float:
+    def _lab_fg_ratio(
+        cur_lab: np.ndarray,
+        bg_lab: np.ndarray,
+        mask: np.ndarray,
+        lum_thr: float = 38.0,
+        chroma_thr: float = 22.0,
+        sym_lum: bool = False,
+        ref_mask: np.ndarray | None = None,
+    ) -> float:
         l_cur = cur_lab[:, :, 0][mask]
         l_bg = bg_lab[:, :, 0][mask]
-        shift = float(np.percentile(l_cur, 85) - np.percentile(l_bg, 85))
+        if ref_mask is not None:
+            shift = float(np.median(cur_lab[:, :, 0][ref_mask]) - np.median(bg_lab[:, :, 0][ref_mask]))
+            da = float(np.median(cur_lab[:, :, 1][ref_mask]) - np.median(bg_lab[:, :, 1][ref_mask]))
+            db = float(np.median(cur_lab[:, :, 2][ref_mask]) - np.median(bg_lab[:, :, 2][ref_mask]))
+        else:
+            shift = float(np.percentile(l_cur, 85) - np.percentile(l_bg, 85))
+            da, db = 0.0, 0.0
         dark_drop = (l_bg + shift) - l_cur
+        lum_hit = (np.abs(dark_drop) > lum_thr) if sym_lum else (dark_drop > lum_thr)
         c_diff = np.hypot(
-            cur_lab[:, :, 1][mask] - bg_lab[:, :, 1][mask],
-            cur_lab[:, :, 2][mask] - bg_lab[:, :, 2][mask],
+            (cur_lab[:, :, 1][mask] - da) - bg_lab[:, :, 1][mask],
+            (cur_lab[:, :, 2][mask] - db) - bg_lab[:, :, 2][mask],
         )
-        return float(np.mean((dark_drop > 38.0) | (c_diff > 22.0)))
+        return float(np.mean(lum_hit | (c_diff > chroma_thr)))
 
     def refine_seat_states(
         self,
@@ -488,27 +695,21 @@ class FixedCameraResidualContext:
 
         gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
         lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        return self.refine_seat_states_from_gray_lab(gray, lab, detections, seat_states)
 
-        # (A) Pillar-backed head-crown presence rescue (0 -> 1) with clamped illumination gain
-        for sid, (h_bool, r_bool, bg_ref_l, thr) in self._head_specs.items():
-            st = seat_states.get(sid)
-            if not st or st["vision_state"] != VisionState.EMPTY.value:
-                continue
-            raw_gain = float(np.median(gray[r_bool])) / max(1.0, bg_ref_l)
-            gain = min(1.22, max(0.80, raw_gain))
-            drop = (self._bg_night_gray[h_bool] * gain) - gray[h_bool]
-            frac = float(np.mean(drop > 42.0))
-            if frac >= thr:
-                conf = round(min(0.88, 0.55 + (frac - thr) * 1.2), 4)
-                seat_states[sid] = {
-                    "vision_state": VisionState.OCCUPIED.value,
-                    "confidence": conf,
-                    "person_count": 1,
-                    "item_labels": ["head_crown_residual"],
-                }
+    def refine_seat_states_from_gray_lab(
+        self,
+        gray: np.ndarray | None,
+        lab: np.ndarray | None,
+        detections: list[dict[str, Any]],
+        seat_states: dict[str, dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        if gray is None or lab is None or self._bg_night_lab is None or self._bg_night_gray is None:
+            return seat_states
+        if gray.shape[:2] != (self._img_h, self._img_w) or lab.shape[:2] != (self._img_h, self._img_w):
+            return seat_states
 
-        # (B) Person-masked exposed-desk residual fusion (empty-desk FP veto + non-COCO item rescue)
-        #     and (B2) far-field dark-head-crown presence rescue (0 -> 1) on blurry distant seats
+        # Build person masks upfront so all head & desk residual stages can mask out neighboring persons
         pmask = np.zeros((self._img_h, self._img_w), dtype=np.uint8)
         far_pmask = np.zeros((self._img_h, self._img_w), dtype=np.uint8)
         for d in detections:
@@ -529,63 +730,215 @@ class FixedCameraResidualContext:
                     -1,
                 )
 
-        # (B2) Far-field head-only rescue (exact person-masked so closer readers don't bleed behind)
-        for sid, (h_bool, r_bool, bg0_ref_l, bgn_ref_l, thr, is_right_far, head_mode) in self._far_head_specs.items():
+        # (0) Optional empty-seat weak-person veto (mirror of empty-desk weak-item veto)
+        vetoed_person_seats: set[str] = set()
+        for sid, pvs in self._person_veto_specs.items():
             st = seat_states.get(sid)
-            if not st or st["vision_state"] != VisionState.EMPTY.value:
+            if not st or st["vision_state"] != VisionState.OCCUPIED.value:
                 continue
-            clean_h = h_bool & (far_pmask == 0)
-            if int(clean_h.sum()) < 12:
+            if st["confidence"] >= pvs["veto_conf"]:
                 continue
-            cur_ref_l = float(np.median(gray[r_bool]))
-            c_px = gray[clean_h]
-            frac = self._far_head_score(
-                c_px, lab, clean_h, self._bg_night_gray, self._bg_night_lab, cur_ref_l, bgn_ref_l, is_right_far, head_mode
+            v_bool = pvs["v_bool"]
+            bgs = [self._bg_night_lab]
+            if pvs["use_bg0"] and self._bg0_lab is not None and sid not in self._f0_dirty_seats:
+                bgs.append(self._bg0_lab)
+            best_fg = min(
+                self._lab_fg_ratio(lab, bg, v_bool, lum_thr=pvs["lum_thr"], chroma_thr=pvs["chroma_thr"])
+                for bg in bgs
             )
-            if (
-                self._bg0_gray is not None
-                and bg0_ref_l is not None
-                and sid not in self._f0_dirty_seats
-            ):
-                frac = min(
-                    frac,
-                    self._far_head_score(
-                        c_px, lab, clean_h, self._bg0_gray, self._bg0_lab, cur_ref_l, bg0_ref_l, is_right_far, head_mode
-                    ),
+            if best_fg < pvs["veto_fg"]:
+                vetoed_person_seats.add(sid)
+                real_items = [lbl for lbl in (st.get("item_labels") or []) if not str(lbl).endswith("_residual")]
+                if (not pvs["person_only"]) and real_items:
+                    seat_states[sid] = {
+                        "vision_state": VisionState.ITEMS_ONLY.value,
+                        "confidence": 0.60,
+                        "person_count": 0,
+                        "item_labels": real_items,
+                    }
+                else:
+                    seat_states[sid] = {
+                        "vision_state": VisionState.EMPTY.value,
+                        "confidence": 1.0,
+                        "person_count": 0,
+                        "item_labels": [],
+                    }
+
+        # (A) Pillar-backed head-crown presence rescue (0 [or 2 when opted in] -> 1) with clamped illumination gain
+        for sid, hs in self._head_specs.items():
+            if sid in vetoed_person_seats:
+                continue
+            st = seat_states.get(sid)
+            if not st:
+                continue
+            allowed = (
+                (VisionState.EMPTY.value, VisionState.ITEMS_ONLY.value)
+                if hs["rescue_from_items"]
+                else (VisionState.EMPTY.value,)
+            )
+            if st["vision_state"] not in allowed:
+                continue
+            r_bool = hs["r_bool"]
+            cur_ref_l = float(np.median(gray[r_bool]))
+            gain = min(1.22, max(0.80, cur_ref_l / max(1.0, hs["bg_ref_l"])))
+            g0 = (
+                min(1.22, max(0.80, cur_ref_l / max(1.0, hs["bg0_ref_l"])))
+                if hs["bg0_ref_l"] is not None
+                else None
+            )
+            best_frac = -1.0
+            for sub_hb in hs["h_bools"]:
+                h_bool = (sub_hb & (far_pmask == 0)) if hs["mask_persons"] else sub_hb
+                if hs["mask_persons"] and int(h_bool.sum()) < 12:
+                    continue
+                if not h_bool.any():
+                    continue
+                drop = (self._bg_night_gray[h_bool] * gain) - gray[h_bool]
+                frac = float(np.mean(drop > hs["lum_thr"]))
+                if (
+                    hs["use_bg0"]
+                    and self._bg0_gray is not None
+                    and g0 is not None
+                    and sid not in self._f0_dirty_seats
+                ):
+                    drop0 = (self._bg0_gray[h_bool] * g0) - gray[h_bool]
+                    frac = min(frac, float(np.mean(drop0 > hs["lum_thr"])))
+                if frac > best_frac:
+                    best_frac = frac
+            if best_frac >= 0.0 and best_frac >= hs["thr"]:
+                conf = round(min(0.88, 0.55 + (best_frac - hs["thr"]) * 1.2), 4)
+                seat_states[sid] = {
+                    "vision_state": VisionState.OCCUPIED.value,
+                    "confidence": conf,
+                    "person_count": 1,
+                    "item_labels": ["head_crown_residual"],
+                }
+
+        # (B2) Far-field / mid-far / core head-only rescue (exact person-masked so closer readers don't bleed behind)
+        for sid, fhs in self._far_head_specs.items():
+            if sid in vetoed_person_seats:
+                continue
+            st = seat_states.get(sid)
+            if not st:
+                continue
+            allowed = (
+                (VisionState.EMPTY.value, VisionState.ITEMS_ONLY.value)
+                if fhs["rescue_from_items"]
+                else (VisionState.EMPTY.value,)
+            )
+            if st["vision_state"] not in allowed:
+                continue
+            cur_ref_l = float(np.median(gray[fhs["r_bool"]]))
+            best_frac = -1.0
+            for sub_hb in fhs["h_bools"]:
+                clean_h = (sub_hb & (far_pmask == 0)) if fhs["mask_persons"] else sub_hb
+                if int(clean_h.sum()) < 12:
+                    continue
+                c_px = gray[clean_h]
+                frac = self._far_head_score(
+                    c_px,
+                    lab,
+                    clean_h,
+                    self._bg_night_gray,
+                    self._bg_night_lab,
+                    cur_ref_l,
+                    fhs["bgn_ref_l"],
+                    fhs["is_right_far"],
+                    fhs["head_mode"],
+                    lum_thr=fhs["lum_thr"],
+                    chroma_thr=fhs["chroma_thr"],
                 )
-            if frac >= thr:
-                conf = round(min(0.84, 0.52 + (frac - thr) * 1.1), 4)
+                if (
+                    fhs["use_bg0"]
+                    and self._bg0_gray is not None
+                    and fhs["bg0_ref_l"] is not None
+                    and sid not in self._f0_dirty_seats
+                ):
+                    frac = min(
+                        frac,
+                        self._far_head_score(
+                            c_px,
+                            lab,
+                            clean_h,
+                            self._bg0_gray,
+                            self._bg0_lab,
+                            cur_ref_l,
+                            fhs["bg0_ref_l"],
+                            fhs["is_right_far"],
+                            fhs["head_mode"],
+                            lum_thr=fhs["lum_thr"],
+                            chroma_thr=fhs["chroma_thr"],
+                        ),
+                    )
+                if frac > best_frac:
+                    best_frac = frac
+            if best_frac >= 0.0 and best_frac >= fhs["thr"]:
+                conf = round(min(0.84, 0.52 + (best_frac - fhs["thr"]) * 1.1), 4)
                 seat_states[sid] = {
                     "vision_state": VisionState.OCCUPIED.value,
                     "confidence": conf,
                     "person_count": 1,
                     "item_labels": [
                         "mid_far_fg_head_residual"
-                        if head_mode == "mid_far_fg_head"
+                        if fhs["head_mode"] == "mid_far_fg_head"
                         else "far_head_crown_residual"
                     ],
                 }
 
-        for sid, (inner_bool, torso_bool) in self._desk_specs.items():
+        # (B) Person-masked exposed-desk residual fusion (empty-desk FP veto + non-COCO item rescue)
+        for sid, ds in self._desk_specs.items():
             st = seat_states.get(sid)
             if not st:
                 continue
-            clean_mask = inner_bool & (pmask == 0)
-            inner_area = max(1, int(inner_bool.sum()))
-            clean_area = int(clean_mask.sum())
-            if clean_area < 25:
-                continue
+            torso_bool = ds["torso_bool"]
+            active_pmask = far_pmask if ds["mask_exact_person"] else pmask
             bgs = [self._bg_night_lab]
-            if self._bg0_lab is not None and sid not in self._f0_dirty_seats:
+            if ds["use_bg0"] and self._bg0_lab is not None and sid not in self._f0_dirty_seats:
                 bgs.append(self._bg0_lab)
-            best_fg = min(self._lab_fg_ratio(lab, bg, clean_mask) for bg in bgs)
+
+            # Evaluate each sub-polygon: track max raw fg for empty-desk veto AND max margin (fg - sub_thr) for rescue
+            max_fg = -1.0
+            best_margin = -1e9
+            best_rescue_fg = -1.0
+            best_rescue_thr = ds["res_thr"]
+            skipped_by_person = False
+            for sub_ib in ds["inner_bools"]:
+                clean_mask = sub_ib & (active_pmask == 0)
+                clean_area = int(clean_mask.sum())
+                if clean_area < 25:
+                    skipped_by_person = True
+                    continue
+                fg_val = min(
+                    self._lab_fg_ratio(
+                        lab,
+                        bg,
+                        clean_mask,
+                        lum_thr=ds["lum_thr"],
+                        chroma_thr=ds["chroma_thr"],
+                        sym_lum=ds["sym_lum"],
+                        ref_mask=ds["ref_bool"],
+                    )
+                    for bg in bgs
+                )
+                if fg_val > max_fg:
+                    max_fg = fg_val
+                sub_encroach = 1.0 - (clean_area / max(1, int(sub_ib.sum())))
+                sub_thr = ds["encroach_thr"] if sub_encroach >= 0.25 else ds["res_thr"]
+                margin = fg_val - sub_thr
+                if margin > best_margin:
+                    best_margin = margin
+                    best_rescue_fg = fg_val
+                    best_rescue_thr = sub_thr
+            if max_fg < 0.0:
+                continue
 
             # Empty-desk veto: suppress weak single-item FP when desk inner shows bare wood
             if (
-                st["vision_state"] == VisionState.ITEMS_ONLY.value
+                not skipped_by_person
+                and st["vision_state"] == VisionState.ITEMS_ONLY.value
                 and len(st.get("item_labels", [])) == 1
-                and st["confidence"] < 0.36
-                and best_fg < 0.08
+                and st["confidence"] < ds["veto_conf"]
+                and max_fg < ds["veto_fg"]
             ):
                 seat_states[sid] = {
                     "vision_state": VisionState.EMPTY.value,
@@ -597,19 +950,15 @@ class FixedCameraResidualContext:
 
             if st["vision_state"] != VisionState.EMPTY.value:
                 continue
-            # Raise residual bar when a seated neighbor's person bbox already encroaches >=25%
-            # into this desk's inner mask (blocks neighbor arm/shadow edge bleed such as LC2-E-093).
-            neighbor_encroach = 1.0 - (clean_area / inner_area)
-            res_thr = 0.30 if neighbor_encroach >= 0.25 else 0.24
-            if best_fg >= res_thr:
+            if best_margin >= 0.0:
                 # Guard against converting a missed seated reader into ITEMS_ONLY
-                if torso_bool is not None:
-                    tc = torso_bool & (pmask == 0)
+                if torso_bool is not None and ds["torso_veto_thr"] < 1.0:
+                    tc = torso_bool & (active_pmask == 0)
                     if int(tc.sum()) >= 40:
                         torso_fg = min(self._lab_fg_ratio(lab, bg, tc) for bg in bgs)
-                        if torso_fg > 0.36:
+                        if torso_fg > ds["torso_veto_thr"]:
                             continue
-                conf = round(min(0.86, 0.58 + (best_fg - res_thr) * 1.1), 4)
+                conf = round(min(0.86, 0.58 + (best_rescue_fg - best_rescue_thr) * 1.1), 4)
                 seat_states[sid] = {
                     "vision_state": VisionState.ITEMS_ONLY.value,
                     "confidence": conf,

@@ -1833,6 +1833,111 @@ class TestCoreDebouncerAndStateMachine(unittest.TestCase):
         # Defensive check for None summary/occupancy_rate
         self.assertIn("当前预约率 0.0%", orch._summarize_tool_result("query_zone_analytics", {"summary": {"occupancy_rate": None}}))
 
+    def test_fixed_camera_v9_per_seat_residual_and_edge_cases(self) -> None:
+        """Verify head_poly_agg='max', desk_poly_agg='max', person_veto non-reversal, person_max_bbox_h, and None/malformed polygon safety."""
+        import tempfile
+        import cv2
+        import numpy as np
+        from adapters.c200_replay.run_yolo_baseline import (
+            FixedCameraResidualContext,
+            map_detections_to_seats,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            bg = np.full((120, 120, 3), 200, dtype=np.uint8)
+            bg_path = td_path / "bg.jpg"
+            cv2.imwrite(str(bg_path), bg)
+
+            # 1) head_poly_agg='max' detects localized dark head in 1 of 3 sub-windows without union dilution
+            cur_head = bg.copy()
+            cur_head[20:40, 20:40] = 30
+            manifest = {"frames": [{"clean_file": str(bg_path)}, {"clean_file": str(bg_path)}]}
+            roi_seats = {
+                "S_MAX_HEAD": {
+                    "seat_id": "S_MAX_HEAD",
+                    "person_only": False,
+                    "zone_group": "left_table_6_north",
+                    "depth_rank": 64,
+                    "anchor_mode": "upper",
+                    "head_mode": "mid_far_fg_head",
+                    "head_polys": [
+                        [[20, 20], [40, 20], [40, 40], [20, 40]],
+                        [[45, 20], [65, 20], [65, 40], [45, 40]],
+                        [[70, 20], [90, 20], [90, 40], [70, 40]],
+                        [],  # malformed polygon must be ignored without cv2.error
+                    ],
+                    "head_poly_agg": "max",
+                    "head_ref_poly": [[2, 2], [15, 2], [15, 15], [2, 15]],
+                    "head_thr": 0.70,
+                    "head_rescue_from_items": True,
+                    "head_use_bg0": None,  # explicit None must fall back to True cleanly
+                    "person_polys": [[[15, 15], [95, 15], [95, 95], [15, 95]]],
+                    "desk_polys": [[[15, 60], [95, 60], [95, 95], [15, 95]]],
+                    "desk_residual": True,
+                    "desk_residual_polys": [
+                        [[20, 65], [50, 65], [50, 90], [20, 90]],
+                        [[60, 65], [90, 65], [90, 90], [60, 90]],
+                    ],
+                    "desk_poly_agg": "max",
+                    "desk_residual_thr": 0.40,
+                    "desk_use_bg0": None,
+                    "person_overlap_min": None,
+                },
+                "S_VETO": {
+                    "seat_id": "S_VETO",
+                    "person_only": False,
+                    "zone_group": "left_table_5_south",
+                    "depth_rank": 50,
+                    "anchor_mode": "lower",
+                    "person_polys": [[[10, 10], [50, 10], [50, 50], [10, 50]]],
+                    "desk_polys": [[[10, 35], [50, 35], [50, 50], [10, 50]]],
+                    "person_max_bbox_h": 60.0,
+                    "person_veto_conf": 0.40,
+                    "person_veto_fg": 0.15,
+                    "person_veto_poly": [[12, 12], [48, 12], [48, 34], [12, 34]],
+                    "head_mode": "mid_far_fg_head",
+                    "head_poly": [[12, 12], [48, 12], [48, 34], [12, 34]],
+                    "head_ref_poly": [[2, 2], [10, 2], [10, 10], [2, 10]],
+                    "head_thr": 0.0,  # would re-rescue if Stage (0) vetoed_person_seats guard were missing
+                },
+            }
+            ctx = FixedCameraResidualContext(manifest, roi_seats, td_path)
+
+            # head_poly_agg='max' rescues ITEMS_ONLY -> OCCUPIED when 1/3 sub-window has dark head
+            st1 = {"S_MAX_HEAD": {"vision_state": 2, "confidence": 0.8, "person_count": 0, "item_labels": ["laptop"]}}
+            ctx.refine_seat_states(cur_head, [], st1)
+            self.assertEqual(st1["S_MAX_HEAD"]["vision_state"], 1)
+
+            # desk_poly_agg='max' rescues EMPTY -> ITEMS_ONLY when only 1 of 2 desk sub-windows has an item
+            cur_item = bg.copy()
+            cur_item[68:88, 64:86] = 20
+            st2 = {"S_MAX_HEAD": {"vision_state": 0, "confidence": 1.0, "person_count": 0, "item_labels": []}}
+            ctx.refine_seat_states(cur_item, [], st2)
+            self.assertEqual(st2["S_MAX_HEAD"]["vision_state"], 2)
+
+            # person_veto demotes weak person on bare background & is NOT undone by Stage B2 in same frame;
+            # synthetic *_residual labels are stripped instead of promoting to ITEMS_ONLY
+            st_veto = {
+                "S_VETO": {
+                    "vision_state": 1,
+                    "confidence": 0.25,
+                    "person_count": 1,
+                    "item_labels": ["head_crown_residual"],
+                }
+            }
+            ctx.refine_seat_states(bg, [], st_veto)
+            self.assertEqual(st_veto["S_VETO"]["vision_state"], 0)
+            self.assertEqual(st_veto["S_VETO"]["item_labels"], [])
+
+            # person_max_bbox_h filters out tall walking passerby while keeping normal seated person
+            tall_walker = [{"category": "person", "label": "person", "conf": 0.9, "bbox": [15, 5, 45, 95]}]
+            m_tall = map_detections_to_seats(tall_walker, {"S_VETO": roi_seats["S_VETO"]})
+            self.assertEqual(m_tall["S_VETO"]["vision_state"], 0)
+            seated = [{"category": "person", "label": "person", "conf": 0.9, "bbox": [15, 10, 45, 50]}]
+            m_seated = map_detections_to_seats(seated, {"S_VETO": roi_seats["S_VETO"]})
+            self.assertEqual(m_seated["S_VETO"]["vision_state"], 1)
+
     def test_false_positive_review_suppresses_next_frame_retrigger_and_honors_revoke(self) -> None:
         """Dismissing an EP34 ticket as FALSE_POSITIVE must not re-trigger on subsequent frames
         even after <0.35 flicker eff_start drift or brief 1-frame flickers in the same CHECKED_IN session,
