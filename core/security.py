@@ -53,6 +53,7 @@ STRICT_CSP_HEADER = (
     "script-src 'self'; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; "
+    "media-src 'self' blob:; "
     "connect-src 'self'; "
     "font-src 'self' data:; "
     "object-src 'none'; "
@@ -426,6 +427,8 @@ def classify_api_rate_tier(method: str, path: str) -> str | None:
     if path.startswith("/api/evidence/"):
         return "evidence"
     if m in ("POST", "PUT", "PATCH", "DELETE"):
+        if path.startswith("/api/records/sessions/") and path.endswith("/chunk"):
+            return "record_chunk"
         if path in (
             "/api/replay/model",
             "/api/replay/image-source",

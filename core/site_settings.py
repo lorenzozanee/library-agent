@@ -185,6 +185,42 @@ SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
         "description": "控制自进化工作台 (/our) 顶栏「自进化报告 (/evolution)」入口按钮，以及每条已结案记录上的「查看自进化报告」直达按钮显示（关闭后仅隐藏入口按钮，仍可直接通过 URL 访问 /evolution）。",
         "default": True,
     },
+    {
+        "key": "show_presentation_timer_recorder",
+        "type": "bool",
+        "group": "presentation_rehearsal",
+        "group_label": "答辩演示与录屏排练 (/presentation)",
+        "label": "答辩页右上角计时器与录制总开关",
+        "description": "总开关：控制 /presentation 右上角排练计时器及右下角翻页箭头左侧开关是否显示（单次最长 10 分钟自动终止）。关闭后界面完全隐藏且绝不触发任何浏览器录屏/权限/HTTP 提示弹窗，服务端同步禁止新建录制会话。",
+        "default": True,
+    },
+    {
+        "key": "enable_presentation_screen_recording",
+        "type": "bool",
+        "group": "presentation_rehearsal",
+        "group_label": "答辩演示与录屏排练 (/presentation)",
+        "label": "同步开启设备屏幕录制",
+        "description": "开启后，在 /presentation 点击计时开关将同步采集设备屏幕画面并归档至 /record；若屏幕、声音与摄像头录制均关闭，点击开关仅运行纯计时器，不弹出任何浏览器权限或提示窗。",
+        "default": True,
+    },
+    {
+        "key": "enable_presentation_audio_recording",
+        "type": "bool",
+        "group": "presentation_rehearsal",
+        "group_label": "答辩演示与录屏排练 (/presentation)",
+        "label": "同步开启设备声音录制（麦克风 / 系统音）",
+        "description": "开启后，在 /presentation 录制排练时同步录制麦克风语音（及共享标签页/系统音频）；关闭后不再请求麦克风权限。",
+        "default": True,
+    },
+    {
+        "key": "enable_presentation_camera_recording",
+        "type": "bool",
+        "group": "presentation_rehearsal",
+        "group_label": "答辩演示与录屏排练 (/presentation)",
+        "label": "同步开启摄像头双视角录制",
+        "description": "开启后，在 /presentation 启动录制将同步采集本机摄像头画面；与屏幕录制同开时独立保存双路视频，在 /record 回放支持画中画 / 分屏及一键自由切换主视角（类似交大在线课堂双流播放器）。",
+        "default": True,
+    },
 )
 
 def _clone_setting_value(val: SettingValue) -> SettingValue:

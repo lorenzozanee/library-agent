@@ -1,0 +1,982 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ZAGENT · 图书馆自习座位智能感知与协同调度智能体</title>
+  <link rel="stylesheet" href="/presentation.css?v=7" />
+</head>
+<body>
+  <div class="deck-shell" id="deckShell">
+    <!-- Top-Right Rehearsal Timer HUD (controlled by /setting) -->
+    <div class="rehearsal-timer is-setting-hidden" id="rehearsalTimer" aria-live="off">
+      <span class="rt-dot" id="timerDot" aria-hidden="true"></span>
+      <span class="rt-clock" id="timerClock">00:00</span>
+      <span class="rt-limit">/ 10:00</span>
+      <span class="rt-badge" id="timerBadge">待机</span>
+      <a href="/record" target="_blank" rel="noopener" class="rt-lib-link" id="timerRecordLink" title="查看已保存的排练录制列表 (/record)">录像库 ↗</a>
+    </div>
+
+    <main class="slides-stage" id="slidesStage" aria-live="polite">
+
+      <!-- ================================================================
+           SLIDE 01 · HERO COVER
+      ================================================================= -->
+      <section class="slide slide-hero is-active" data-slide="1" data-note="各位评委好，我们是 ZAGENT 团队，汇报《图书馆自习座位智能感知与协同调度智能体》。高峰期“线上满座、线下留包空座”，本质是预约与物理空间脱节。立项之初我们就定下原则：做能落进交大真实环境的系统，绝不只为 C200 东区造比赛盆景。">
+        <div class="hero-media">
+          <img src="/presentation/assets/hero_library.jpg" alt="现代图书馆阅览大厅" class="hero-bg-img" />
+          <div class="hero-scrim"></div>
+        </div>
+        <div class="hero-content">
+          <div class="hero-badge-row">
+            <span class="brand-pill">SJTU · ZAGENT</span>
+            <span class="meta-pill">交我创智能体大赛 · 决赛答辩</span>
+          </div>
+          <h1 class="hero-title">
+            图书馆自习座位<br />
+            <span class="accent-ink">智能感知与协同调度</span>智能体
+          </h1>
+          <p class="hero-sub">为全馆真实落地而生，绝不只为 C200 东区造比赛盆景</p>
+          <div class="hero-metrics">
+            <div class="hero-metric">
+              <span class="hm-val">103<small>/108</small></span>
+              <span class="hm-lbl">画内可见座全覆盖</span>
+            </div>
+            <div class="hero-metric">
+              <span class="hm-val">94.7<small>%</small></span>
+              <span class="hm-lbl">18,025 样本人工真值精度</span>
+            </div>
+            <div class="hero-metric">
+              <span class="hm-val">0<small> 幻觉</small></span>
+              <span class="hm-lbl">确定性状态机与人工终审</span>
+            </div>
+            <div class="hero-metric">
+              <span class="hm-val">1<small> × A100</small></span>
+              <span class="hm-lbl">单卡撑起全馆 25 预约空间</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================
+           SLIDE 02 · ARCHITECTURE (5 LAYERS + PLUGGABLE ADAPTER)
+      ================================================================= -->
+      <section class="slide" data-slide="2" data-note="我们设计了五层松耦合架构、七大模块与四表分层存储：通用设施全沉底层，C200 东区仅以可插拔 Adapter 接入；未来扩至全馆，只需新增 Adapter，底层零重写。">
+        <div class="slide-head">
+          <div class="eyebrow">01 / ARCHITECTURE</div>
+          <h2 class="slide-title">五层松耦合架构：<span class="accent-ink">全馆通用底座</span> + 可插拔 Adapter</h2>
+        </div>
+
+        <div class="arch-grid">
+          <div class="arch-diagram-wrap" id="archDiagramWrap">
+            <div class="arch-live-bar">
+              <span class="alb-title"><i class="live-pulse-dot"></i>实时并发流模拟 · 点击任意虚线层级切换右侧详情</span>
+              <div class="alb-legend">
+                <span><i class="lg-dot c-red"></i>视觉感知与预警</span>
+                <span><i class="lg-dot c-blue"></i>读者找座与报修</span>
+                <span><i class="lg-dot c-green"></i>交我办同步 / 馆员运维</span>
+              </div>
+            </div>
+            <svg viewBox="0 0 820 620" class="arch-svg" id="archSvg" aria-label="五层松耦合动态系统架构图">
+              <defs>
+                <marker id="arr-muted" viewBox="0 0 8 8" refX="6.5" refY="4" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+                  <path d="M1,1.2 L7,4 L1,6.8 Z" fill="#94A3B8" />
+                </marker>
+                <filter id="pkt-glow" x="-60%" y="-60%" width="220%" height="220%">
+                  <feGaussianBlur stdDeviation="2.2" result="blur" />
+                  <feMerge>
+                    <feMergeNode in="blur" />
+                    <feMergeNode in="SourceGraphic" />
+                  </feMerge>
+                </filter>
+              </defs>
+
+              <!-- Layer Dashed Frames (Clickable to switch right-bottom detail) -->
+              <g class="arch-layer-group" data-layer="1" role="button" tabindex="0" aria-label="L1 感知采集层">
+                <rect x="8" y="6" width="804" height="88" rx="12" class="layer-frame" />
+                <text x="20" y="23" class="layer-title">L1 · 感知采集层</text>
+              </g>
+              <g class="arch-layer-group" data-layer="2" role="button" tabindex="0" aria-label="L2 数据与状态融合层">
+                <rect x="8" y="106" width="804" height="132" rx="12" class="layer-frame" />
+                <text x="20" y="123" class="layer-title">L2 · 数据与状态融合层（四表分层存储）</text>
+              </g>
+              <g class="arch-layer-group" data-layer="3" role="button" tabindex="0" aria-label="L3 确定性状态机与角色隔离工具层">
+                <rect x="8" y="250" width="804" height="176" rx="12" class="layer-frame" />
+                <text x="20" y="267" class="layer-title">L3 · 确定性状态机与角色隔离工具层</text>
+                <!-- Subtle tool-set sub-frames -->
+                <rect x="22" y="340" width="212" height="76" rx="8" class="sub-frame sub-sys" />
+                <text x="30" y="354" class="sub-title">系统执行工具（仅状态机）</text>
+                <rect x="244" y="340" width="330" height="76" rx="8" class="sub-frame sub-reader" />
+                <text x="252" y="354" class="sub-title">读者交互工具集（只读找座 + 受控报修）</text>
+                <rect x="584" y="340" width="218" height="76" rx="8" class="sub-frame sub-lib" />
+                <text x="592" y="354" class="sub-title">馆员只读工具集（复用 T1/T3）</text>
+              </g>
+              <g class="arch-layer-group" data-layer="4" role="button" tabindex="0" aria-label="L4 智能体规划与中台审核层">
+                <rect x="8" y="438" width="804" height="78" rx="12" class="layer-frame" />
+                <text x="20" y="455" class="layer-title">L4 · 智能体规划与中台审核层（致远一号校内大模型）</text>
+              </g>
+              <g class="arch-layer-group is-selected" data-layer="5" role="button" tabindex="0" aria-label="L5 交互与人工核验层">
+                <rect x="8" y="528" width="804" height="84" rx="12" class="layer-frame" />
+                <text x="20" y="545" class="layer-title">L5 · 交互与人工核验层</text>
+              </g>
+
+              <!-- Edges Layer (populated & animated via presentation.js so paths match exact anchors) -->
+              <g id="archEdgesLayer"></g>
+
+              <!-- Nodes Layer -->
+              <g id="archNodesLayer">
+                <!-- L1 -->
+                <g class="arch-node" data-id="CAM" data-layer="1">
+                  <rect x="28" y="38" width="166" height="42" rx="8" />
+                  <text x="111" y="56" class="n-main">既有监控 NVR / 视频流</text>
+                  <text x="111" y="71" class="n-sub">全馆既有摄像头</text>
+                </g>
+                <g class="arch-node is-mod-m" data-id="CAP" data-mod="M1" data-layer="1">
+                  <rect x="234" y="38" width="176" height="42" rx="8" />
+                  <text x="322" y="56" class="n-main">M1 · 抓拍与按需裁剪器</text>
+                  <text x="322" y="71" class="n-sub">Vision Collector</text>
+                </g>
+                <g class="arch-node is-mod-m" data-id="DET" data-mod="M2" data-layer="1">
+                  <rect x="452" y="38" width="184" height="42" rx="8" />
+                  <text x="544" y="56" class="n-main">M2 · 轻量视觉识别引擎</text>
+                  <text x="544" y="71" class="n-sub">Seat Vision Model</text>
+                </g>
+                <g class="arch-node is-db" data-id="IMG" data-layer="1">
+                  <rect x="676" y="38" width="122" height="42" rx="14" />
+                  <text x="737" y="56" class="n-main">临时证据图缓存</text>
+                  <text x="737" y="71" class="n-sub">单座局部原图</text>
+                </g>
+
+                <!-- L2 -->
+                <g class="arch-node" data-id="JWB" data-layer="2">
+                  <rect x="28" y="134" width="144" height="40" rx="8" />
+                  <text x="100" y="151" class="n-main">交我办预约接口</text>
+                  <text x="100" y="165" class="n-sub">实时推送 / 轮询兜底</text>
+                </g>
+                <g class="arch-node is-mod-m" data-id="SYNC" data-mod="M4" data-layer="2">
+                  <rect x="196" y="134" width="144" height="40" rx="8" />
+                  <text x="268" y="151" class="n-main">M4 · 预约状态同步器</text>
+                  <text x="268" y="165" class="n-sub">Booking Syncer</text>
+                </g>
+                <g class="arch-node is-db is-key" data-id="CUR" data-layer="2">
+                  <rect x="374" y="134" width="152" height="40" rx="14" />
+                  <text x="450" y="151" class="n-main">② 实时状态快照库</text>
+                  <text x="450" y="165" class="n-sub">字段级分权更新</text>
+                </g>
+                <g class="arch-node is-mod-m" data-id="AGG" data-mod="M3" data-layer="2">
+                  <rect x="550" y="134" width="128" height="40" rx="8" />
+                  <text x="614" y="151" class="n-main">M3 · 防抖聚合器</text>
+                  <text x="614" y="165" class="n-sub">State Aggregator</text>
+                </g>
+                <g class="arch-node is-db" data-id="HIS" data-layer="2">
+                  <rect x="698" y="134" width="102" height="40" rx="14" />
+                  <text x="749" y="151" class="n-main">① 历史时序库</text>
+                  <text x="749" y="165" class="n-sub">30 天分区</text>
+                </g>
+                <g class="arch-node is-db" data-id="ENV" data-layer="2">
+                  <rect x="278" y="188" width="156" height="38" rx="14" />
+                  <text x="356" y="205" class="n-main">③ 静态标签与馆规库</text>
+                  <text x="356" y="219" class="n-sub">108 座环境属性</text>
+                </g>
+                <g class="arch-node is-db" data-id="WTH" data-layer="2">
+                  <rect x="464" y="188" width="166" height="38" rx="14" />
+                  <text x="547" y="205" class="n-main">气象与日照定时缓存</text>
+                  <text x="547" y="219" class="n-sub">Redis / 试点内存</text>
+                </g>
+
+                <!-- L3 -->
+                <g class="arch-node is-key is-mod-m" data-id="RULE" data-mod="M5" data-layer="3">
+                  <rect x="28" y="278" width="234" height="42" rx="8" />
+                  <text x="145" y="296" class="n-main">M5 · 异常规则状态机 + 聚类</text>
+                  <text x="145" y="311" class="n-sub">Anomaly Detector · 0 幻觉</text>
+                </g>
+                <g class="arch-node is-db" data-id="LOG" data-layer="3">
+                  <rect x="536" y="278" width="262" height="42" rx="14" />
+                  <text x="667" y="296" class="n-main">④ 物理隔离双工单库</text>
+                  <text x="667" y="311" class="n-sub">视觉核验工单 / 学生报修工单</text>
+                </g>
+                <!-- L3 Tool boxes -->
+                <g class="arch-node is-tool is-mod-m" data-id="T4" data-mod="M6" data-layer="3">
+                  <rect x="30" y="364" width="94" height="42" rx="7" />
+                  <text x="77" y="381" class="n-main">M6 · T4 提醒</text>
+                  <text x="77" y="396" class="n-sub">Notifier 网关</text>
+                </g>
+                <g class="arch-node is-tool" data-id="T5" data-layer="3">
+                  <rect x="132" y="364" width="94" height="42" rx="7" />
+                  <text x="179" y="381" class="n-main">T5 核验工单</text>
+                  <text x="179" y="396" class="n-sub">附单座证据图</text>
+                </g>
+                <g class="arch-node is-tool" data-id="T1" data-layer="3">
+                  <rect x="252" y="364" width="98" height="42" rx="7" />
+                  <text x="301" y="381" class="n-main">T1 可用座位</text>
+                  <text x="301" y="396" class="n-sub">标签 + 排期</text>
+                </g>
+                <g class="arch-node is-tool" data-id="T3" data-layer="3">
+                  <rect x="358" y="364" width="96" height="42" rx="7" />
+                  <text x="406" y="381" class="n-main">T3 气象日照</text>
+                  <text x="406" y="396" class="n-sub">读缓存算西晒</text>
+                </g>
+                <g class="arch-node is-tool" data-id="T7" data-layer="3">
+                  <rect x="462" y="364" width="104" height="42" rx="7" />
+                  <text x="514" y="381" class="n-main">T7 异常报修</text>
+                  <text x="514" y="396" class="n-sub">0-Token+审核</text>
+                </g>
+                <g class="arch-node is-tool" data-id="T2" data-layer="3">
+                  <rect x="592" y="364" width="96" height="42" rx="7" />
+                  <text x="640" y="381" class="n-main">T2 单座轨迹</text>
+                  <text x="640" y="396" class="n-sub">历史状态追溯</text>
+                </g>
+                <g class="arch-node is-tool" data-id="T6" data-layer="3">
+                  <rect x="696" y="364" width="98" height="42" rx="7" />
+                  <text x="745" y="381" class="n-main">T6 区域统计</text>
+                  <text x="745" y="396" class="n-sub">热点与队列</text>
+                </g>
+
+                <!-- L4 -->
+                <g class="arch-node is-key is-mod-m" data-id="AGENT" data-mod="M7" data-layer="4">
+                  <rect x="148" y="466" width="320" height="40" rx="8" />
+                  <text x="308" y="483" class="n-main">M7 · 核心调度智能体（白名单物理隔离）</text>
+                  <text x="308" y="497" class="n-sub">Orchestrator Agent · 原生 openai SDK</text>
+                </g>
+                <g class="arch-node is-mod-node" data-id="MOD" data-layer="4">
+                  <rect x="506" y="466" width="264" height="40" rx="8" />
+                  <text x="638" y="483" class="n-main">独立中台审核模型</text>
+                  <text x="638" y="497" class="n-sub">无历史 · temperature=0 防越狱</text>
+                </g>
+
+                <!-- L5 -->
+                <g class="arch-node is-user-node" data-id="USER" data-layer="5">
+                  <rect x="34" y="556" width="332" height="44" rx="10" />
+                  <text x="200" y="575" class="n-main">读者端：自然语言找座与报修</text>
+                  <text x="200" y="590" class="n-sub">接收信息中心单向温和提醒与致歉</text>
+                </g>
+                <g class="arch-node is-admin-node" data-id="ADMIN" data-layer="5">
+                  <rect x="444" y="556" width="342" height="44" rx="10" />
+                  <text x="615" y="575" class="n-main">馆员端：工单终审撤回 / 运维问答</text>
+                  <text x="615" y="590" class="n-sub">确认处置 / 忽略 / 误报驳回与撤回</text>
+                </g>
+              </g>
+
+              <!-- Live Animated Packets Layer -->
+              <g id="archPacketsLayer"></g>
+            </svg>
+            <div class="seven-mod-strip" id="sevenModStrip" aria-label="七大核心模块索引">
+              <button type="button" class="sm-pill" data-layer="1" data-node="CAP"><b>M1</b>抓拍裁剪</button>
+              <button type="button" class="sm-pill" data-layer="1" data-node="DET"><b>M2</b>视觉引擎</button>
+              <button type="button" class="sm-pill" data-layer="2" data-node="AGG"><b>M3</b>防抖聚合</button>
+              <button type="button" class="sm-pill" data-layer="2" data-node="SYNC"><b>M4</b>预约同步</button>
+              <button type="button" class="sm-pill" data-layer="3" data-node="RULE"><b>M5</b>异常状态机</button>
+              <button type="button" class="sm-pill" data-layer="3" data-node="T4"><b>M6</b>提醒网关</button>
+              <button type="button" class="sm-pill" data-layer="4" data-node="AGENT"><b>M7</b>调度智能体</button>
+            </div>
+          </div>
+
+          <div class="arch-side">
+            <div class="adapter-card">
+              <div>
+                <div class="card-kicker">核心工程哲学</div>
+                <div class="big-stat-inline"><strong>90%</strong> 业务代码与区域、Agent 框架零耦合</div>
+              </div>
+
+              <!-- Real Repo Code Directory Tree (VS Code style) -->
+              <div class="ide-tree-card" aria-label="adapters 代码目录结构">
+                <div class="ide-tree-head">
+                  <span class="ide-dots"><i></i><i></i><i></i></span>
+                  <span class="ide-path">library-agent / adapters</span>
+                </div>
+                <div class="ide-tree-body">
+                  <div class="ide-row is-dim"><span class="ide-chev">›</span><span class="ide-ic-folder"></span><span>core/</span><em>状态机 · 防抖 · 四表模型（全馆通用）</em></div>
+                  <div class="ide-row is-open"><span class="ide-chev">⌄</span><span class="ide-ic-folder is-open"></span><strong>adapters/</strong><em>可插拔外部依赖与区域适配</em></div>
+                  <div class="ide-row is-l1 is-active"><span class="ide-chev">›</span><span class="ide-ic-folder is-crimson"></span><strong>c200_replay/</strong><em>C200 东区实景 Adapter</em></div>
+                  <div class="ide-row is-l1"><span class="ide-ic-py">py</span><span>__init__.py</span></div>
+                  <div class="ide-row is-l1"><span class="ide-ic-py">py</span><span>base.py</span><em>统一 Booking / Vision 抽象契约</em></div>
+                  <div class="ide-row is-l1"><span class="ide-ic-py">py</span><span>weather_cache.py</span><em>气象日照定时缓存</em></div>
+                  <div class="ide-row is-dim"><span class="ide-chev">›</span><span class="ide-ic-folder"></span><span>tools/ · agent/ · api/</span><em>零区域硬编码</em></div>
+                </div>
+              </div>
+
+              <div class="adapter-visual">
+                <div class="core-box">
+                  <div class="box-title">全馆通用底座</div>
+                  <div class="box-tags"><code>core/</code> <code>tools/</code> <code>agent/</code> <code>api/</code></div>
+                </div>
+                <div class="plug-bridge" aria-hidden="true">
+                  <span class="plug-label">Adapter 接口</span>
+                </div>
+                <div class="plug-targets">
+                  <div class="plug-chip is-live">C200 东区 <em>当前演示</em></div>
+                  <div class="plug-chip">包图 / 理工馆 <em>即插即扩</em></div>
+                  <div class="plug-chip">交我办真实接口 <em>无缝切换</em></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="layer-detail-card" id="archDetailCard">
+              <div class="card-kicker" id="archDetailKicker">L5 · 交互与人工核验</div>
+              <div class="ld-title" id="archDetailTitle">双端人机协同，100% 人工终审权</div>
+              <div class="ld-pills" id="archDetailPills">
+                <span>读者端自然语言找座与报修</span>
+                <span>信息中心单向温和提醒</span>
+                <span>馆员工单可撤回终审与误报致歉</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================
+           SLIDE 03 · LOSSLESS OSD REMOVAL & 103/108 SEAT COVERAGE
+      ================================================================= -->
+      <section class="slide" data-slide="3" data-note="第一项：座位状态视频识别。面对单目斜俯监控，我们不挑近景凑数，而是覆盖画内全部可见座位。先做像素级无损去水印消除字样遮挡；再将 108 座中可见的 103 座分级：43 个 FULL 座判有人、仅物、空座三态，60 个 PARTIAL 座专注判有人或无人，其余 5 座死角如实标盲。">
+        <div class="slide-head">
+          <div class="eyebrow">02 / VISION · PREPROCESSING &amp; COVERAGE</div>
+          <h2 class="slide-title">不挑好拍的凑数：<span class="accent-ink">无损去水印</span>与 103/108 座全覆盖</h2>
+        </div>
+
+        <div class="split-65-35">
+          <div class="compare-panel">
+            <div class="ba-slider" id="osdSlider">
+              <img src="/presentation/assets/frame080_clean.jpg" alt="无损去水印后画面" class="ba-img ba-after" />
+              <div class="ba-before-wrap" id="osdBeforeWrap">
+                <img src="/presentation/assets/frame080_raw.jpg" alt="监控原始带水印画面" class="ba-img ba-before" />
+              </div>
+              <div class="ba-handle" id="osdHandle" role="slider" tabindex="0" aria-label="拖动对比去水印前后" aria-valuemin="5" aria-valuemax="95" aria-valuenow="48">
+                <span class="ba-knob">↔</span>
+              </div>
+              <span class="ba-tag tag-left">原始监控 · 时间戳/位置水印遮挡</span>
+              <span class="ba-tag tag-right">无损块拼接去 OSD · 93.22% 逐比特一致</span>
+            </div>
+
+            <div class="osd-zoom-strip">
+              <div class="zoom-pair">
+                <img src="/presentation/assets/osd_tl_raw.jpg" alt="左上角原始时间戳" />
+                <span class="zoom-lbl is-warn">去前：时间戳直接压住远排座位</span>
+              </div>
+              <div class="zoom-arrow">→</div>
+              <div class="zoom-pair">
+                <img src="/presentation/assets/osd_tl_clean.jpg" alt="左上角无损修复后" />
+                <span class="zoom-lbl is-ok">去后：3×3 字模掩码 + 无损 MCU 拼接，消除汉字假阳性</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="coverage-panel">
+            <div class="donut-card">
+              <svg viewBox="0 0 180 180" class="donut-svg" aria-label="108座覆盖分级环形图">
+                <circle cx="90" cy="90" r="68" fill="none" stroke="#ECEEF2" stroke-width="18" />
+                <!-- 43/108 = 39.8% (170.0), 60/108 = 55.6% (237.4), 5/108 = 4.6% (19.7), C = 427.25 -->
+                <circle cx="90" cy="90" r="68" fill="none" stroke="#0E9F6E" stroke-width="18" stroke-dasharray="170 427.25" stroke-dashoffset="0" transform="rotate(-90 90 90)" />
+                <circle cx="90" cy="90" r="68" fill="none" stroke="#1A56DB" stroke-width="18" stroke-dasharray="237.4 427.25" stroke-dashoffset="-170" transform="rotate(-90 90 90)" />
+                <circle cx="90" cy="90" r="68" fill="none" stroke="#9CA3AF" stroke-width="18" stroke-dasharray="19.8 427.25" stroke-dashoffset="-407.4" transform="rotate(-90 90 90)" />
+                <text x="90" y="84" text-anchor="middle" class="donut-big">103</text>
+                <text x="90" y="106" text-anchor="middle" class="donut-sub">/ 108 座纳入感知</text>
+              </svg>
+              <div class="cov-list">
+                <div class="cov-row">
+                  <span class="cov-dot dot-green"></span>
+                  <strong>43 FULL</strong>
+                  <span>有人 / 仅物 / 空座 三态</span>
+                </div>
+                <div class="cov-row">
+                  <span class="cov-dot dot-blue"></span>
+                  <strong>60 PARTIAL</strong>
+                  <span>高隔板/远景专注判有人/无人</span>
+                </div>
+                <div class="cov-row">
+                  <span class="cov-dot dot-gray"></span>
+                  <strong>5 物理盲区</strong>
+                  <span>如实标盲，绝不硬猜</span>
+                </div>
+              </div>
+            </div>
+            <div class="principle-pill">全 103 监控座统一执行状态机，绝不对远景静默吞告警</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================
+           SLIDE 04 · 4-STEP CASCADE VISION PIPELINE
+      ================================================================= -->
+      <section class="slide" data-slide="4" data-note="感知走四步流水线：一、整图加 4 路高分切片 YOLO11 多尺度检测，切片与全图去重留高置信框，救回远景小目标；二、不对称 ROI 与 3D 重力底点映射，桌面内收零重叠，按物体底座落位，根治前排高物向后排串检；三、固定机位无监督背景残差精修，对比开闭馆空场图扣人框做亮度色差分析，零标注救回低头露头与裸桌小件，净提近 3 个百分点；四、时序防抖，过滤遮挡并精准计时。">
+        <div class="slide-head">
+          <div class="eyebrow">02 / VISION · 4-STEP CASCADE PIPELINE</div>
+          <h2 class="slide-title">四步级联感知：攻克斜俯遮挡、串座与远景小目标</h2>
+        </div>
+
+        <div class="pipe-grid">
+          <!-- Step 1 -->
+          <article class="pipe-card">
+            <div class="pipe-visual pv-slice">
+              <img src="/presentation/assets/frame080_clean.jpg" alt="4路切片示意" />
+              <svg viewBox="0 0 128 72" class="pv-overlay" aria-hidden="true">
+                <rect x="2" y="2" width="124" height="68" fill="none" stroke="rgba(255,255,255,0.65)" stroke-width="0.9" stroke-dasharray="3 2" />
+                <rect x="24" y="2" width="44" height="22" fill="rgba(166,25,46,0.18)" stroke="#A6192E" stroke-width="1.3" />
+                <rect x="14" y="14" width="54" height="28" fill="rgba(26,86,219,0.16)" stroke="#1A56DB" stroke-width="1.3" />
+                <rect x="66" y="4" width="44" height="40" fill="rgba(14,159,110,0.16)" stroke="#0E9F6E" stroke-width="1.3" />
+                <rect x="2" y="30" width="58" height="40" fill="rgba(217,119,6,0.16)" stroke="#D97706" stroke-width="1.3" />
+              </svg>
+            </div>
+            <div class="pipe-body">
+              <div class="pipe-top">
+                <span class="pipe-idx">01</span>
+                <span class="pipe-tag">多尺度检测</span>
+              </div>
+              <h3>整图 + 4 路高分切片</h3>
+              <p class="pipe-desc">YOLO11 整图与 4 路重叠高分切片并行推理，类别感知 NMS 去重保留高置信框，救回远景小目标。</p>
+            </div>
+          </article>
+
+          <!-- Step 2 -->
+          <article class="pipe-card">
+            <div class="pipe-visual pv-gravity">
+              <svg viewBox="0 0 320 176" class="gravity-svg" aria-label="3D重力底点锚定示意">
+                <polygon points="36,20 220,20 234,68 22,68" fill="#F3F4F6" stroke="#CBD5E1" stroke-width="1.5" />
+                <text x="128" y="47" text-anchor="middle" class="g-lbl">后排空桌 ROI（内收零重叠）</text>
+                <polygon points="20,84 236,84 252,152 8,152" fill="#ECFDF5" stroke="#0E9F6E" stroke-width="1.8" />
+                <text x="128" y="136" text-anchor="middle" class="g-lbl is-green">前排桌面 ROI</text>
+                <rect x="88" y="34" width="80" height="74" rx="5" fill="rgba(26,86,219,0.10)" stroke="#1A56DB" stroke-width="2" stroke-dasharray="5 3" />
+                <circle cx="128" cy="71" r="5" fill="#9CA3AF" />
+                <line x1="134" y1="71" x2="212" y2="71" stroke="#9CA3AF" stroke-width="1" stroke-dasharray="2 2" />
+                <text x="216" y="74" class="g-bad">0.50h 中心误串后排</text>
+                <circle cx="128" cy="94" r="6" fill="#A6192E" class="pulse-dot" />
+                <line x1="134" y1="94" x2="212" y2="94" stroke="#A6192E" stroke-width="1.2" />
+                <text x="216" y="98" class="g-good">0.68h 底点精准落位</text>
+              </svg>
+            </div>
+            <div class="pipe-body">
+              <div class="pipe-top">
+                <span class="pipe-idx">02</span>
+                <span class="pipe-tag">防跨排串检</span>
+              </div>
+              <h3>不对称 ROI + 3D 重力底点</h3>
+              <p class="pipe-desc">人区适度重叠保召回，桌面严格内收零重叠，底座锚定叠加邻座人框 ≥40% 重叠否决。</p>
+            </div>
+          </article>
+
+          <!-- Step 3 -->
+          <article class="pipe-card is-highlight">
+            <div class="pipe-visual">
+              <img src="/presentation/assets/residual_heatmap_145.jpg" alt="固定机位无监督背景残差热力图" />
+            </div>
+            <div class="pipe-body">
+              <div class="pipe-top">
+                <span class="pipe-idx">03</span>
+                <span class="pipe-tag accent-bg">零标注 +2.91pp</span>
+              </div>
+              <h3>固定机位背景残差精修</h3>
+              <p class="pipe-desc">对比开闭馆空场图扣掉已知人框做亮度与 LAB 色差分析，零标注救回低头露头与裸桌非标小件。</p>
+            </div>
+          </article>
+
+          <!-- Step 4 -->
+          <article class="pipe-card">
+            <div class="pipe-visual pv-debounce">
+              <svg viewBox="0 0 300 166" class="debounce-svg" aria-label="时序防抖示意">
+                <text x="18" y="34" class="g-lbl">原始单帧序列（含行人瞬间遮挡闪烁）</text>
+                <line x1="18" y1="60" x2="282" y2="60" stroke="#E5E7EB" stroke-width="2" />
+                <g transform="translate(22,46)">
+                  <rect x="0" y="0" width="28" height="26" rx="5" fill="#10B981" /><text x="14" y="17" text-anchor="middle" class="t-w">1</text>
+                  <rect x="36" y="0" width="28" height="26" rx="5" fill="#10B981" /><text x="50" y="17" text-anchor="middle" class="t-w">1</text>
+                  <rect x="72" y="0" width="28" height="26" rx="5" fill="#F59E0B" /><text x="86" y="17" text-anchor="middle" class="t-w">0</text>
+                  <rect x="108" y="0" width="28" height="26" rx="5" fill="#10B981" /><text x="122" y="17" text-anchor="middle" class="t-w">1</text>
+                  <rect x="144" y="0" width="28" height="26" rx="5" fill="#A6192E" /><text x="158" y="17" text-anchor="middle" class="t-w">2</text>
+                  <rect x="180" y="0" width="28" height="26" rx="5" fill="#A6192E" /><text x="194" y="17" text-anchor="middle" class="t-w">2</text>
+                  <rect x="216" y="0" width="28" height="26" rx="5" fill="#A6192E" /><text x="230" y="17" text-anchor="middle" class="t-w">2</text>
+                </g>
+                <text x="18" y="106" class="g-lbl is-green">双向防抖输出（滤除噪声 + 回溯起点）</text>
+                <g transform="translate(22,116)">
+                  <rect x="0" y="0" width="136" height="26" rx="6" fill="#0E9F6E" /><text x="68" y="17" text-anchor="middle" class="t-w">稳定在座 · 计时不清零</text>
+                  <rect x="144" y="0" width="100" height="26" rx="6" fill="#A6192E" /><text x="194" y="17" text-anchor="middle" class="t-w">留物起算</text>
+                </g>
+              </svg>
+            </div>
+            <div class="pipe-body">
+              <div class="pipe-top">
+                <span class="pipe-idx">04</span>
+                <span class="pipe-tag">精准计时</span>
+              </div>
+              <h3>分层双向时序防抖</h3>
+              <p class="pipe-desc">滑窗滤波 + 低置信闪烁保活不误清零，异常 5 支持 15–30s 延迟单点复核，精准记录持续时长。</p>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- ================================================================
+           SLIDE 05 · ROI EVOLUTION v4 -> v9 (SELF-EVOLUTION ENGINEERING DEPTH)
+      ================================================================= -->
+      <section class="slide" data-slide="5" data-note="（工程深度加分页）值得一提的是，在完全不微调视觉模型、固定相同原始检测框的前提下，我们通过 20 份线上自进化报告驱动 ROI 从 v4 粗标一路迭代到 v9 极致精标，86 座经 6 倍像素网格跨排校准：全区 103 座准确率直接从 71.8% 跃升至 92.8%（+21.1 个百分点），核心区错例削减 82.1%，仅物精确率从 50.7% 暴涨到 94.2%。">
+        <div class="slide-head">
+          <div class="eyebrow">02 / ENGINEERING DEPTH · SELF-EVOLUTION REPORT</div>
+          <h2 class="slide-title">不改一行模型权重：ROI 从 v4 到 v9 极致精标 <span class="accent-ink">+21.1pp</span></h2>
+        </div>
+
+        <div class="evo-grid">
+          <div class="evo-photo-col">
+            <div class="evo-stage-tabs" id="roiPhotoTabs">
+              <button type="button" class="stage-tab is-active" data-img="/presentation/assets/roi_v1.jpg" data-cap="早期粗标：仅覆盖近景局部，桌面紧贴无间隙、易跨座串检">v1 初始粗标</button>
+              <button type="button" class="stage-tab" data-img="/presentation/assets/roi_grid_6x.jpg" data-cap="6× 像素坐标网格：逐桌实测双模块立柱非线性透视切分">6× 网格校准</button>
+              <button type="button" class="stage-tab" data-img="/presentation/assets/roi_v9.jpg" data-cap="v9 极致标定：103 座零重叠内收桌面 + 椅包次框 + 远端人头残差区">v9 极致 103 座</button>
+              <button type="button" class="stage-tab" data-img="/presentation/assets/yolo_xft_live.jpg" data-cap="晚高峰实景推理：016/019 精准捕获仅物品占座，全区状态清晰锁定">XFT 实景检出</button>
+            </div>
+            <div class="evo-img-frame">
+              <img id="roiPhotoImg" src="/presentation/assets/roi_v1.jpg" alt="ROI 演进实图" />
+              <div class="evo-img-cap" id="roiPhotoCap">早期粗标：仅覆盖近景局部，桌面紧贴无间隙、易跨座串检</div>
+            </div>
+          </div>
+
+          <div class="evo-chart-col">
+            <div class="evo-kpi-row">
+              <div class="ek-box">
+                <div class="ek-num accent-ink">-82.1%</div>
+                <div class="ek-lbl">核心区错例 1,018 → 182</div>
+              </div>
+              <div class="ek-box">
+                <div class="ek-num">94.2%</div>
+                <div class="ek-lbl">仅物精确率（原 50.7%）</div>
+              </div>
+              <div class="ek-box">
+                <div class="ek-num">20 份</div>
+                <div class="ek-lbl">云端自进化闭环报告</div>
+              </div>
+            </div>
+
+            <div class="chart-card">
+              <div class="chart-header">
+                <span>同口径 18,025 样本 · 零微调五阶段精度攀升（模型 X）</span>
+                <div class="chart-legend">
+                  <span><i class="lg-dot c-red"></i>核心 43 座</span>
+                  <span><i class="lg-dot c-blue"></i>全馆 103 座</span>
+                  <span><i class="lg-dot c-green"></i>仅物精确率</span>
+                </div>
+              </div>
+              <svg viewBox="0 0 560 250" class="climb-svg" id="climbSvg" aria-label="ROI 五阶段精度攀升曲线">
+                <!-- Gridlines 40% to 100% -->
+                <g class="grid-lines">
+                  <line x1="48" y1="24" x2="532" y2="24" /><text x="40" y="28">100%</text>
+                  <line x1="48" y1="84" x2="532" y2="84" /><text x="40" y="88">80%</text>
+                  <line x1="48" y1="144" x2="532" y2="144" /><text x="40" y="148">60%</text>
+                  <line x1="48" y1="204" x2="532" y2="204" /><text x="40" y="208">40%</text>
+                </g>
+                <!-- X labels: x = 76, 184, 292, 400, 508 -->
+                <g class="x-labels">
+                  <text x="76" y="232">v4 粗标</text>
+                  <text x="184" y="232">v6 重力底点</text>
+                  <text x="292" y="232">v7 6×重标</text>
+                  <text x="400" y="232">v8 63座精标</text>
+                  <text x="508" y="232">v9 86座极致</text>
+                </g>
+                <!-- y = 24 + (100 - val) * 3 -->
+                <!-- Core 43: 86.5(64.5), 88.3(59.1), 88.7(57.9), 92.7(45.9), 97.6(31.2) -->
+                <polyline class="climb-line c-red-stroke" points="76,64.5 184,59.1 292,57.9 400,45.9 508,31.2" />
+                <!-- All 103: 71.8(108.6), 73.2(104.4), 82.0(78), 89.1(56.7), 92.8(45.6) -->
+                <polyline class="climb-line c-blue-stroke" points="76,108.6 184,104.4 292,78 400,56.7 508,45.6" />
+                <!-- Items Prec: 50.7(171.9), 63.9(132.3), 63.4(133.8), 73.6(103.2), 94.2(41.4) -->
+                <polyline class="climb-line c-green-stroke" points="76,171.9 184,132.3 292,133.8 400,103.2 508,41.4" />
+
+                <!-- Endpoint callouts -->
+                <circle cx="76" cy="64.5" r="4" fill="#A6192E" /><text x="76" y="55" class="pt-lbl c-red-txt">86.5%</text>
+                <circle cx="508" cy="31.2" r="5.5" fill="#A6192E" /><text x="504" y="20" class="pt-lbl c-red-txt is-bold">97.6%</text>
+
+                <circle cx="76" cy="108.6" r="4" fill="#1A56DB" /><text x="76" y="124" class="pt-lbl c-blue-txt">71.8%</text>
+                <circle cx="508" cy="45.6" r="5" fill="#1A56DB" /><text x="504" y="61" class="pt-lbl c-blue-txt is-bold">92.8%</text>
+
+                <circle cx="76" cy="171.9" r="4" fill="#0E9F6E" /><text x="76" y="188" class="pt-lbl c-green-txt">50.7%</text>
+                <circle cx="508" cy="41.4" r="4.5" fill="#0E9F6E" /><text x="536" y="45" class="pt-lbl c-green-txt is-bold">94.2%</text>
+              </svg>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================
+           SLIDE 06 · 18,025 HUMAN GT 7-MODEL BENCHMARK & SINGLE-GPU BUDGET
+      ================================================================= -->
+      <section class="slide" data-slide="6" data-note="团队耗时 20 余小时手工核验 175 帧、18,025 样本真值，评测 5 档基座与 2 档微调模型：通用模型全区最高近 93%、核心区近 98%；轻量微调 sft 达 93.6%，反超最大基座且提速 4.6 倍；旗舰微调全区 94.7%，FULL 区 97.7%。算笔全馆算力账：25 个预约空间含切片每分钟不到 300 张，异步并行仅需 1 张 5090 或校内 A100 即可覆盖全馆。">
+        <div class="slide-head">
+          <div class="eyebrow">02 / BENCHMARK &amp; CAMPUS SCALE</div>
+          <h2 class="slide-title">18,025 样本真值说话，<span class="accent-ink">单卡 A100</span> 撑起全馆</h2>
+        </div>
+
+        <div class="bench-layout">
+          <div class="bench-left">
+            <div class="bench-controls">
+              <div class="seg-group" id="benchMetricTabs">
+                <button type="button" class="seg-btn is-active" data-metric="all">全馆 103 座</button>
+                <button type="button" class="seg-btn" data-metric="core">核心 43 座</button>
+                <button type="button" class="seg-btn" data-metric="full">FULL 43 座</button>
+                <button type="button" class="seg-btn" data-metric="speed">单帧耗时 (ms)</button>
+              </div>
+              <span class="gt-note">20+ 小时人工逐座核验 · 3 块时间留出零泄漏</span>
+            </div>
+
+            <div class="bars-wrap" id="benchBars">
+              <!-- Rendered & animated by presentation.js -->
+            </div>
+
+            <div class="bench-callouts">
+              <div class="bc-pill is-blue"><strong>sft 轻量微调 93.6%</strong> · 反超零样本最大模型且提速 <strong>4.6×</strong></div>
+              <div class="bc-pill is-red"><strong>xft 旗舰微调 94.7%</strong> · 真实签到检出 <strong>82.4%</strong>（逼近人工真值 83.3%）</div>
+            </div>
+          </div>
+
+          <div class="bench-right">
+            <div class="gpu-card">
+              <div class="gpu-img-wrap">
+                <img src="/presentation/assets/edge_gpu_node.jpg" alt="单卡边缘计算节点" />
+              </div>
+              <div class="gpu-body">
+                <div class="card-kicker">全馆真实部署算力账</div>
+                <div class="gpu-headline"><strong>1 × A100 / 5090</strong> 即可全馆运转</div>
+                <div class="gpu-formula">
+                  <div><span>25</span><small>全馆可预约空间</small></div>
+                  <div class="op">×</div>
+                  <div><span>2–3</span><small>摄像头 / 空间</small></div>
+                  <div class="op">→</div>
+                  <div class="is-accent"><span>&lt;300</span><small>张图 / 分钟（含切片）</small></div>
+                </div>
+                <p class="gpu-foot">异步并行推理 + NVR 定时抓拍，直接复用校内现有 A100 节点</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================
+           SLIDE 07 · CAUSAL FUSION & 5-ANOMALY HUMAN-IN-THE-LOOP ENGINE
+      ================================================================= -->
+      <section class="slide" data-slide="7" data-note="第二项：违规占座监测与智能预警。生产环境直连交我办接口；离线演示中，我们按学工号关联预约与 1.1 万余条闸机记录，用严格因果引擎屏蔽未来信息，实时推演空闲、未签、已签和暂离四态。确定性状态机融合视觉、预约与交集时长，零幻觉识别正常及五大类异常：人占座含新约霸座、物占座、预约未使用、长时间离座，以及离开未暂离与遗留物。处置坚守温和引导、人工终审：超阈值先经信息中心发单次幂等提醒，宽限期回座自动消警；超时才附单座证据原图推馆员终审。绝不自动扣分或强行释座，终审可撤回；判误报自动致歉并回流自进化。">
+        <div class="slide-head">
+          <div class="eyebrow">03 / VIOLATION DETECTION &amp; GOVERNANCE</div>
+          <h2 class="slide-title">严格因果零未来泄漏，<span class="accent-ink">有温度</span>的零幻觉预警</h2>
+        </div>
+
+        <div class="causal-strip">
+          <div class="cs-node">
+            <span class="cs-k">离线严格因果引擎</span>
+            <strong>317 预约 + 11,413 → 719 闸机</strong>
+            <small>按学工号精准关联，t 时刻彻底屏蔽未来</small>
+          </div>
+          <div class="cs-plus">+</div>
+          <div class="cs-node">
+            <span class="cs-k">交集有效时长</span>
+            <code>now - max(unoccupied, booking)</code>
+            <small>彻底杜绝“刚签到 1 分钟即误报”</small>
+          </div>
+          <div class="cs-plus">=</div>
+          <div class="cs-node is-accent">
+            <span class="cs-k">确定性状态机</span>
+            <strong>0 LLM 延迟 · 0 幻觉</strong>
+            <small>馆员端支持阈值热调并实时重算</small>
+          </div>
+        </div>
+
+        <div class="anom-selector" id="anomSelector">
+          <button type="button" class="anom-chip is-active" data-anom="1">
+            <span class="ac-code">异常 1</span>
+            <strong>人占座 / 新约霸座</strong>
+            <small>未约落座 ≥10m 或先占后被约</small>
+          </button>
+          <button type="button" class="anom-chip" data-anom="2">
+            <span class="ac-code">异常 2</span>
+            <strong>物品占座</strong>
+            <small>无约留物 ≥15m</small>
+          </button>
+          <button type="button" class="anom-chip" data-anom="3">
+            <span class="ac-code">异常 3</span>
+            <strong>预约未使用</strong>
+            <small>已签但空座 ≥45m</small>
+          </button>
+          <button type="button" class="anom-chip" data-anom="4">
+            <span class="ac-code">异常 4</span>
+            <strong>长时间离座</strong>
+            <small>已签留物久离 ≥45m</small>
+          </button>
+          <button type="button" class="anom-chip" data-anom="5">
+            <span class="ac-code">异常 5</span>
+            <strong>离开未暂离 / 遗留物</strong>
+            <small>释座/换人后桌面留物</small>
+          </button>
+        </div>
+
+        <div class="hitl-track" id="hitlTrack">
+          <div class="ht-step" data-step="1">
+            <span class="ht-num">01</span>
+            <strong>单次幂等温和提醒</strong>
+            <small>交我办信息中心只读通知，绝不骚扰</small>
+          </div>
+          <div class="ht-arrow">→</div>
+          <div class="ht-step is-green" data-step="2">
+            <span class="ht-num">02</span>
+            <strong>宽限期自动消警</strong>
+            <small>10–15 分钟内回座或点暂离自然闭环</small>
+          </div>
+          <div class="ht-arrow">→</div>
+          <div class="ht-step" data-step="3">
+            <span class="ht-num">03</span>
+            <strong>单座证据原图交棒</strong>
+            <small>超时推送不模糊局部原图与状态轨迹</small>
+          </div>
+          <div class="ht-arrow">→</div>
+          <div class="ht-step is-crimson" data-step="4">
+            <span class="ht-num">04</span>
+            <strong>可撤回终审 + 误报致歉</strong>
+            <small>0 自动扣分 · 0 强制释座 · 误报自动致歉并回流</small>
+          </div>
+        </div>
+        <div class="anom-detail-bar" id="anomDetailBar">
+          当前聚焦：<strong>异常 1 · 人占座与新约霸座冲突</strong> — 无冲突时仅计入态势大屏低优提示不打扰；一旦发生他人新约冲突立即高优推送馆员核验。
+        </div>
+      </section>
+
+      <!-- ================================================================
+           SLIDE 08 · AGENT ORCHESTRATION: 3 ROLES x 7 TOOLS ISOLATION
+      ================================================================= -->
+      <section class="slide" data-slide="8" data-note="第三和第四项：环境标签找座与智能体协同。架构坚持动静分离：高频预警留给状态机，致远一号大模型专注多步规划与问答。我们用原生 openai SDK 轻量自研编排，实现三角色 × 七工具物理白名单隔离：读者端结合 108 座静态标签库、排期快照与气象日照缓存，一句话毫秒级推荐并防撞车、无完全匹配自动折中；学生顺带报修故障，先过无历史独立中台审核模型防越狱再派单。馆员端自然语言随时查上座率、热点与单座轨迹。系统端独占提醒与建单工具，保零幻觉并预留后期文案润色能力。">
+        <div class="slide-head">
+          <div class="eyebrow">04 / AGENT ORCHESTRATION &amp; RECOMMENDATION</div>
+          <h2 class="slide-title">动静分离：<span class="accent-ink">3 角色 × 7 工具</span>物理白名单隔离</h2>
+        </div>
+
+        <div class="agent-matrix-layout" id="agentMatrixLayout">
+          <svg class="role-tool-svg" id="roleToolSvg" aria-hidden="true"></svg>
+
+          <div class="role-col" id="roleSelector">
+            <button type="button" class="role-card is-active" data-role="reader">
+              <div class="rc-top"><span class="rc-dot d-blue"></span><strong>读者端 Agent</strong><span class="rc-badge">只读找座 + 受控报修</span></div>
+              <p>静态环境标签 × 分钟级排期 × 气象避晒；无完全匹配主动折中，并发防撞车</p>
+            </button>
+            <button type="button" class="role-card" data-role="librarian">
+              <div class="rc-top"><span class="rc-dot d-green"></span><strong>馆员端 Agent</strong><span class="rc-badge">全只读运维问答</span></div>
+              <p>自然语言直查全区上座率、占座热点、待核验工单与单座历史轨迹</p>
+            </button>
+            <button type="button" class="role-card" data-role="system">
+              <div class="rc-top"><span class="rc-dot d-red"></span><strong>系统确定性执行端</strong><span class="rc-badge">对话角色物理不可见</span></div>
+              <p>高频强确定性零幻觉执行提醒与建单，保留工具接口供后期文案润色</p>
+            </button>
+          </div>
+
+          <div class="matrix-gap" aria-hidden="true"></div>
+
+          <div class="tools-col" id="toolsGrid">
+            <div class="tool-box is-on" data-tool="T1" data-roles="reader,librarian">
+              <span class="tb-id">T1</span>
+              <div class="tb-info"><strong>query_available_seats</strong><small>108 座静态标签（电源/靠窗/桌型/避柱）+ 实时排期硬过滤</small></div>
+            </div>
+            <div class="tool-box is-on" data-tool="T3" data-roles="reader,librarian">
+              <span class="tb-id">T3</span>
+              <div class="tb-info"><strong>get_weather_sunlight</strong><small>读取逐小时气象日照缓存，计算上午东晒 / 下午西晒</small></div>
+            </div>
+            <div class="tool-box is-on is-mod" data-tool="T7" data-roles="reader">
+              <span class="tb-id">T7</span>
+              <div class="tb-info"><strong>submit_student_anomaly_report</strong><small>0-Token 预筛 → <em>无历史独立中台审核模型 (temp=0)</em> 防越狱派单</small></div>
+            </div>
+            <div class="tool-box" data-tool="T2" data-roles="librarian,system">
+              <span class="tb-id">T2</span>
+              <div class="tb-info"><strong>get_seat_detail_and_history</strong><small>单座连续视觉与预约轨迹 + 历史异常记录只读追溯</small></div>
+            </div>
+            <div class="tool-box" data-tool="T6" data-roles="librarian,system">
+              <span class="tb-id">T6</span>
+              <div class="tb-info"><strong>query_zone_analytics</strong><small>区域上座率、高频占座统计与待核验工单队列聚合</small></div>
+            </div>
+            <div class="tool-box" data-tool="T4" data-roles="system">
+              <span class="tb-id">T4</span>
+              <div class="tb-info"><strong>send_reader_reminder</strong><small>交我办信息中心单向幂等提醒与误报致歉（仅状态机调用）</small></div>
+            </div>
+            <div class="tool-box" data-tool="T5" data-roles="system">
+              <span class="tb-id">T5</span>
+              <div class="tb-info"><strong>create_or_update_verify_ticket</strong><small>创建/刷新视觉核验工单并关联单座局部原图（仅状态机调用）</small></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="engine-foot-bar">
+          <span><strong>致远一号校内大模型</strong> + 原生 <code>openai</code> SDK 轻量编排</span>
+          <span>SSE 实时流式轨迹可视化（意图 → 工具调用 → 折中 → 卡片）</span>
+          <span>0-Token 提示词防提取护栏</span>
+        </div>
+      </section>
+
+      <!-- ================================================================
+           SLIDE 09 · REAL DEPLOYED WEB SYSTEM LIVE SHOWCASE
+      ================================================================= -->
+      <section class="slide" data-slide="9" data-note="下面直接看已部署上线的真实演示网页。动作1：在 /staff 馆员大屏，点高光时刻、切一次视觉档位并开关检测框——顶部 175 帧严格因果时间轴多设备独立，7 档模型、实景与 108 座平面热力图实时联动。动作2：点开待核验工单看单座证据原图，点「定位座位」触发实景透视自适应放大锁座，展示阈值热调、终审撤回与馆员问答。动作3：切 /reader 读者端，发复合找座看流式工具轨迹、Top-3 与仿交我办实时排期选座图，再扫一眼信息中心。动作4：点出顶部提建议/报 Bug 与 /our 自进化闭环。">
+        <div class="slide-head">
+          <div class="eyebrow">05 / LIVE SYSTEM SHOWCASE</div>
+          <h2 class="slide-title">线上实景系统：<span class="accent-ink">馆员全景</span> × 读者找座 × 自进化闭环</h2>
+        </div>
+
+        <div class="live-showcase-grid">
+          <div class="device-mac">
+            <div class="mac-bar"><i></i><i></i><i></i><span>10.116.1.99/staff · 馆员全景与工单核验工作台</span></div>
+            <div class="mac-screen">
+              <img src="/presentation/assets/live_staff_desktop.jpg" alt="真实部署的馆员工作台界面" />
+            </div>
+          </div>
+
+          <div class="device-phone-col">
+            <div class="device-phone">
+              <img src="/presentation/assets/live_reader_mobile.jpg" alt="真实部署的读者移动端找座界面" />
+            </div>
+          </div>
+        </div>
+
+        <div class="live-launch-bar">
+          <div class="demo-cue-pills">
+            <span>① 7 档视觉与因果时间轴</span>
+            <span>② 证据原图 + 透视定位放大</span>
+            <span>③ 流式找座 + 实时排期选座图</span>
+            <span>④ /our 双通道自进化</span>
+          </div>
+          <div class="launch-btns">
+            <a href="/staff" target="_blank" rel="noopener" class="btn-launch is-primary">打开馆员端 /staff ↗</a>
+            <a href="/reader" target="_blank" rel="noopener" class="btn-launch">打开读者端 /reader ↗</a>
+            <a href="/evolution" target="_blank" rel="noopener" class="btn-launch">自进化报告 ↗</a>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================
+           SLIDE 10 · ENDGAME VISION (DARK KEYNOTE CONTRAST + VIDEO)
+      ================================================================= -->
+      <section class="slide slide-dark" data-slide="10" data-note="最后汇报我们对终局形态的思考。交我办约座本就轻快，智能体必须提效——让同学再跳进独立网页反而变重。今天的 Web 端用于全链路验证，真正沉淀的是全馆可复用的底座与标准工具层。因此我们不堆重框架：图书馆找座未来就是交大校园通用智能体的一个 Subagent 或工具包，学校建设统一校园智能体时可直接零改造接入。正如大屏这段演示：在交我办对话框一句话说出需求，智能体返回 Top-K 推荐，一键跳转甚至一步到位约座。">
+        <div class="endgame-grid">
+          <div class="endgame-copy">
+            <div class="eyebrow is-dark">06 / PRODUCT ENDGAME</div>
+            <h2 class="endgame-title">
+              智能体必须提效，<br />
+              而不是多一道<span class="crimson-glow">网页门槛</span>
+            </h2>
+            <p class="endgame-lead">
+              今天的 Web 端是全链路验证载体；真正留给交大的，是零耦合的<strong>标准化工具层</strong>——未来直接作为<strong>校园级通用智能体的 Subagent / Toolset</strong> 零改造接入。
+            </p>
+            <div class="evo-path">
+              <div class="ep-node">
+                <small>竞赛验证</small>
+                <strong>C200 实景 Web</strong>
+              </div>
+              <span class="ep-arr">→</span>
+              <div class="ep-node">
+                <small>核心资产</small>
+                <strong>7 大标准工具层</strong>
+              </div>
+              <span class="ep-arr">→</span>
+              <div class="ep-node is-final">
+                <small>终局形态</small>
+                <strong>交大校园通用智能体</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="endgame-phone-wrap">
+            <div class="keynote-phone">
+              <video id="endgameVideo" class="kp-video" controls playsinline preload="metadata" src="/media/ai_seat_flow_short.mp4"></video>
+            </div>
+            <div class="video-caption">交我办原生对话框 · 一句话直达 Top-K 与一步约座</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================
+           SLIDE 11 · CLOSING / Q&A SCREEN
+      ================================================================= -->
+      <section class="slide slide-closing" data-slide="11" data-note="欢迎评委老师体验我们的线上系统，恳请指正。谢谢！">
+        <div class="closing-wrap">
+          <div class="closing-left">
+            <div class="brand-pill">SJTU · ZAGENT</div>
+            <h2 class="closing-title">感谢聆听，恳请指正</h2>
+            <p class="closing-sub">图书馆自习座位智能感知与协同调度智能体 · 为全馆真实落地而生</p>
+
+            <div class="closing-kpis">
+              <div><strong>94.7%</strong><span>18,025 样本真值精度</span></div>
+              <div><strong>-82.1%</strong><span>ROI 迭代核心错例削减</span></div>
+              <div><strong>3 × 7</strong><span>角色工具物理白名单隔离</span></div>
+              <div><strong>1 × A100</strong><span>单卡支撑全馆 25 空间</span></div>
+            </div>
+
+            <div class="closing-links">
+              <a href="/staff" target="_blank" rel="noopener" class="btn-launch is-primary">体验馆员端 /staff ↗</a>
+              <a href="/reader" target="_blank" rel="noopener" class="btn-launch">体验读者端 /reader ↗</a>
+              <a href="/our" target="_blank" rel="noopener" class="btn-launch">自进化工作台 /our ↗</a>
+            </div>
+          </div>
+
+          <div class="closing-qr-card">
+            <img src="/presentation/assets/demo_qr.svg" alt="线上演示体验二维码" class="qr-svg" />
+            <div class="qr-title">扫码现场体验</div>
+            <div class="qr-url">http://10.116.1.99</div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+
+    <!-- Whisper-quiet Keynote Navigation Dock -->
+    <footer class="deck-dock" id="deckDock">
+      <div class="dock-progress"><div class="dock-progress-fill" id="progressFill"></div></div>
+      <div class="dock-inner">
+        <div class="dock-left">
+          <span class="dock-brand">ZAGENT</span>
+          <span class="dock-sep">·</span>
+          <span class="dock-counter" id="slideCounter">01 / 11</span>
+        </div>
+        <div class="dock-dots" id="slideDots" aria-label="幻灯片页码导航"></div>
+        <div class="dock-controls">
+          <button
+            type="button"
+            class="dock-btn dock-rec-btn is-setting-hidden"
+            id="btnRecordTimer"
+            title="开启计时器并同步录制屏幕与声音（满 10 分钟自动终止）"
+            aria-pressed="false"
+          >
+            <span class="rec-btn-dot" aria-hidden="true"></span>
+            <span id="recBtnText">计时录屏</span>
+          </button>
+          <button type="button" class="dock-btn" id="btnPrev" title="上一页 (←)">←</button>
+          <button type="button" class="dock-btn" id="btnNext" title="下一页 (→ / Space)">→</button>
+          <button type="button" class="dock-btn" id="btnNotes" title="口播提词 (N)">提词</button>
+          <button type="button" class="dock-btn" id="btnFullscreen" title="全屏演示 (F)">全屏</button>
+        </div>
+      </div>
+    </footer>
+
+    <!-- Recording Toast Notification -->
+    <div class="rec-toast" id="recToast" role="status" aria-live="polite"></div>
+
+    <!-- Secure-Context Helper Modal (only shown when browser blocks screen/audio API on plain HTTP IP) -->
+    <div class="rec-guide-backdrop" id="recHttpGuide" aria-hidden="true">
+      <div class="rec-guide-card" role="dialog" aria-modal="true" aria-labelledby="recGuideTitle">
+        <div class="rec-guide-head">
+          <strong id="recGuideTitle">浏览器安全策略拦截了非 HTTPS 页面录屏</strong>
+          <button type="button" class="rec-guide-close" id="btnCloseRecGuide" aria-label="关闭">✕</button>
+        </div>
+        <p class="rec-guide-desc">
+          当前通过纯 HTTP 地址 <code id="recOriginCode"></code> 访问，浏览器默认仅在 HTTPS 或 <code>localhost</code> 下开放屏幕、麦克风与摄像头录制接口。
+        </p>
+        <div class="rec-guide-steps">
+          <div><strong>10 秒一次性开启（推荐，Chrome / Edge）：</strong></div>
+          <ol>
+            <li>新标签页打开 <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code></li>
+            <li>将右侧改为 <strong>Enabled</strong>，在输入框粘贴 <code id="recOriginCopyText"></code> 后点击右下角 <strong>Relaunch</strong></li>
+          </ol>
+        </div>
+        <div class="rec-guide-actions">
+          <button type="button" class="rg-btn is-primary" id="btnCopyOrigin">复制当前地址</button>
+          <button type="button" class="rg-btn" id="btnTimerOnlyFallback">暂不录屏，先仅开启计时器</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toggleable Speaker Notes Drawer (Hidden by default on stage, press N) -->
+    <aside class="notes-drawer" id="notesDrawer" aria-hidden="true">
+      <div class="notes-head">
+        <span id="notesSlideLabel">Slide 01 · 口播提词</span>
+        <button type="button" class="notes-close" id="btnCloseNotes" aria-label="关闭提词">✕</button>
+      </div>
+      <p class="notes-body" id="notesBody"></p>
+    </aside>
+  </div>
+
+  <script src="/presentation.js?v=10"></script>
+</body>
+</html>

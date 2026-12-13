@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -46,6 +47,14 @@ from core.feedback_store import (
     UserFeedbackStore,
     decode_image_data_url,
     detect_image_format,
+)
+from core.recording_store import (
+    MAX_CHUNK_BYTES,
+    MAX_RECORDING_DURATION_SEC,
+    MAX_TITLE_LEN,
+    PresentationRecordingStore,
+    RecordingAuthError,
+    RecordingQuotaError,
 )
 from core.replay_engine import (
     ABSENCE_MIN_BOUNDS,
@@ -589,6 +598,14 @@ _api_rate_limiters: dict[str, SlidingWindowRateLimiter] = {
         window_msg_template="回放控制请求过于频繁，请稍后再试",
         day_msg_template="短时间内回放控制请求过多，请稍后再试",
     ),
+    "record_chunk": SlidingWindowRateLimiter(
+        window_sec=60,
+        max_per_window=180,
+        day_sec=600,
+        max_per_day=1200,
+        window_msg_template="录制分片上传频率过高，请稍后再试",
+        day_msg_template="短时间内录制分片上传次数过多，请稍后再试",
+    ),
     "api_write": SlidingWindowRateLimiter(
         window_sec=60,
         max_per_window=60,
@@ -794,6 +811,7 @@ def _attach_replay_meta_locked(snap: dict[str, Any]) -> dict[str, Any]:
     return out
 _user_feedback_store = UserFeedbackStore(REPO_ROOT / "data/evolution/user_feedback")
 _site_settings = SiteSettingsStore(REPO_ROOT / "data/evolution/site_settings.json")
+_recording_store = PresentationRecordingStore(REPO_ROOT / "data/evolution/recordings")
 with _lock:
     _boot_visible = _site_settings.resolve_visible_models(_engine.available_models)
     if _boot_visible and _engine.active_model not in _boot_visible:
@@ -817,6 +835,14 @@ _our_login_rate_limiter = _FeedbackRateLimiter(
     window_msg_template="口令验证失败次数过多：{win_min} 分钟内最多尝试 {max_per_window} 次，请稍后再试",
     day_msg_template="今日口令验证失败已达上限（{max_per_day} 次/24小时），请明日再试",
 )
+_record_session_rate_limiter = _FeedbackRateLimiter(
+    window_sec=600,
+    max_per_window=10,
+    day_sec=86400,
+    max_per_day=30,
+    window_msg_template="新建录制过于频繁：{win_min} 分钟内最多开启 {max_per_window} 次录制，请稍后再试",
+    day_msg_template="今日新建录制次数已达上限（{max_per_day} 次/24小时），请明日再试",
+)
 
 
 def reset_all_rate_limiters() -> None:
@@ -824,6 +850,7 @@ def reset_all_rate_limiters() -> None:
     _feedback_rate_limiter.reset()
     _fp_report_rate_limiter.reset()
     _our_login_rate_limiter.reset()
+    _record_session_rate_limiter.reset()
     _agent_concurrency_limiter.reset()
     for lim in _api_rate_limiters.values():
         lim.reset()
@@ -2066,6 +2093,273 @@ def site_settings_page() -> FileResponse:
         media_type="text/html",
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.get("/presentation", include_in_schema=False)
+@app.get("/presentation/", include_in_schema=False)
+def presentation_deck_page() -> FileResponse:
+    pres_path = WEB_DIR / "presentation.html"
+    if not pres_path.exists():
+        raise HTTPException(status_code=404, detail="Presentation frontend not found")
+    pub = _site_settings.get_public_values()
+    master_on = bool(pub.get("show_presentation_timer_recorder", True))
+    cam_pol = "camera=(self)" if (master_on and pub.get("enable_presentation_camera_recording", True)) else "camera=()"
+    mic_pol = "microphone=(self)" if (master_on and pub.get("enable_presentation_audio_recording", True)) else "microphone=()"
+    disp_pol = "display-capture=(self)" if (master_on and pub.get("enable_presentation_screen_recording", True)) else "display-capture=()"
+    return FileResponse(
+        str(pres_path),
+        media_type="text/html",
+        headers={
+            "Cache-Control": "no-store",
+            "Permissions-Policy": f"{cam_pol}, {mic_pol}, {disp_pol}, geolocation=(), payment=(), usb=()",
+        },
+    )
+
+
+@app.get("/record", include_in_schema=False)
+@app.get("/record/", include_in_schema=False)
+def record_library_page() -> FileResponse:
+    rec_path = WEB_DIR / "record.html"
+    if not rec_path.exists():
+        raise HTTPException(status_code=404, detail="Record library frontend not found")
+    return FileResponse(
+        str(rec_path),
+        media_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+class RecordSessionCreateRequest(BaseModel):
+    mime_type: str = Field(default="video/webm", max_length=120)
+    camera_mime_type: str | None = Field(default=None, max_length=120)
+    title: str | None = Field(default=None, max_length=MAX_TITLE_LEN)
+    has_audio: bool = Field(default=True)
+    has_camera: bool = Field(default=False)
+
+
+class RecordSessionFinishRequest(BaseModel):
+    duration_sec: float = Field(default=0.0, ge=0.0, le=float(MAX_RECORDING_DURATION_SEC))
+    ended_reason: Literal["manual", "auto_10min", "track_ended"] = Field(default="manual")
+    has_audio: bool | None = Field(default=None)
+    title: str | None = Field(default=None, max_length=MAX_TITLE_LEN)
+    slide_events: list[dict[str, Any]] = Field(default_factory=list, max_length=240)
+
+
+class RecordRenameRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=MAX_TITLE_LEN)
+
+
+@app.get("/api/records")
+def list_presentation_recordings(request: Request) -> JSONResponse:
+    can_manage = _is_owner_request_authenticated(request, enforce_header_rate_limit=True)
+    pub_settings = _site_settings.get_public_values()
+    payload = _recording_store.list_recordings()
+    payload["can_manage"] = can_manage
+    payload["recording_enabled"] = bool(pub_settings.get("show_presentation_timer_recorder", True))
+    payload["screen_recording_enabled"] = bool(
+        pub_settings.get("enable_presentation_screen_recording", True)
+    )
+    payload["audio_recording_enabled"] = bool(
+        pub_settings.get("enable_presentation_audio_recording", True)
+    )
+    payload["camera_recording_enabled"] = bool(
+        pub_settings.get("enable_presentation_camera_recording", True)
+    )
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/records/sessions")
+def create_recording_session(
+    req: RecordSessionCreateRequest, request: Request
+) -> JSONResponse:
+    pub_settings = _site_settings.get_public_values()
+    if not pub_settings.get("show_presentation_timer_recorder", True):
+        raise HTTPException(
+            status_code=403,
+            detail="答辩计时与录屏功能已在 /setting 中关闭，无法新建录制会话",
+        )
+    allow_screen = bool(pub_settings.get("enable_presentation_screen_recording", True))
+    allow_audio = bool(pub_settings.get("enable_presentation_audio_recording", True))
+    allow_camera = bool(pub_settings.get("enable_presentation_camera_recording", True))
+    if not (allow_screen or allow_audio or allow_camera):
+        raise HTTPException(
+            status_code=403,
+            detail="屏幕、声音与摄像头录制均已在 /setting 中关闭，当前仅支持纯计时模式",
+        )
+    effective_has_camera = bool(req.has_camera and allow_camera and allow_screen)
+    effective_has_audio = bool(req.has_audio and allow_audio)
+    client_ip = _extract_client_ip(request)
+    is_owner = _is_owner_request_authenticated(request, enforce_header_rate_limit=False)
+    hit_ts = _record_session_rate_limiter.check_and_record(
+        client_ip, multiplier=4 if is_owner else 1
+    )
+    try:
+        sess = _recording_store.create_session(
+            mime_type=req.mime_type,
+            camera_mime_type=req.camera_mime_type if effective_has_camera else None,
+            title=req.title,
+            has_audio=effective_has_audio,
+            has_camera=effective_has_camera,
+            client_ip=client_ip,
+        )
+    except RecordingQuotaError as exc:
+        _record_session_rate_limiter.unrecord(client_ip, hit_ts)
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except ValueError as exc:
+        _record_session_rate_limiter.unrecord(client_ip, hit_ts)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(sess, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/records/sessions/{record_id}/chunk")
+async def upload_recording_chunk(
+    record_id: str,
+    request: Request,
+    index: int = Query(..., ge=0),
+    track: Literal["screen", "camera"] = Query(default="screen"),
+) -> JSONResponse:
+    upload_token = (request.headers.get("x-record-upload-token") or "").strip()
+    # Validate session & upload token + Content-Length BEFORE buffering chunk body in RAM
+    try:
+        _recording_store.verify_session_token(record_id, upload_token)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RecordingAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    raw_cl = (request.headers.get("content-length") or "").strip()
+    if raw_cl:
+        try:
+            if int(raw_cl) > MAX_CHUNK_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"单个分片不能超过 {MAX_CHUNK_BYTES // (1024 * 1024)} MiB",
+                )
+        except ValueError:
+            pass
+
+    raw = await request.body()
+    try:
+        res = await asyncio.to_thread(
+            _recording_store.append_chunk,
+            record_id,
+            upload_token=upload_token,
+            chunk_index=index,
+            data=raw,
+            track=track,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RecordingAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except RecordingQuotaError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/records/sessions/{record_id}/finish")
+def finish_recording_session(
+    record_id: str,
+    req: RecordSessionFinishRequest,
+    request: Request,
+) -> JSONResponse:
+    upload_token = (request.headers.get("x-record-upload-token") or "").strip()
+    try:
+        rec = _recording_store.finish_session(
+            record_id,
+            upload_token=upload_token,
+            duration_sec=req.duration_sec,
+            ended_reason=req.ended_reason,
+            has_audio=req.has_audio,
+            title=req.title,
+            slide_events=req.slide_events,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RecordingAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except RecordingQuotaError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse({"recording": rec}, headers={"Cache-Control": "no-store"})
+
+
+@app.delete("/api/records/sessions/{record_id}")
+def abort_recording_session(record_id: str, request: Request) -> JSONResponse:
+    upload_token = (request.headers.get("x-record-upload-token") or "").strip()
+    try:
+        _recording_store.abort_session(record_id, upload_token=upload_token)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RecordingAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse({"aborted": True}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/records/{record_id}/video")
+def stream_presentation_recording(
+    record_id: str,
+    download: int = Query(default=0),
+    track: Literal["screen", "camera"] = Query(default="screen"),
+) -> FileResponse:
+    try:
+        meta, vid_path = _recording_store.get_recording_video(record_id, track=track)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail="Recording not found") from exc
+    ext = (meta.get("camera_ext") or meta["ext"]) if track == "camera" else meta["ext"]
+    mime = (
+        (meta.get("camera_mime_type") or meta["mime_type"])
+        if track == "camera"
+        else meta["mime_type"]
+    )
+    suffix = "_cam" if track == "camera" else ""
+    disp = (
+        f'attachment; filename="{meta["record_id"]}{suffix}{ext}"'
+        if download == 1
+        else "inline"
+    )
+    return FileResponse(
+        str(vid_path),
+        media_type=mime,
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": disp,
+        },
+    )
+
+
+@app.patch("/api/records/{record_id}")
+def rename_presentation_recording(
+    record_id: str,
+    req: RecordRenameRequest,
+    request: Request,
+) -> JSONResponse:
+    _require_owner_auth(request)
+    try:
+        rec = _recording_store.rename_recording(record_id, req.title)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Recording not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse({"recording": rec}, headers={"Cache-Control": "no-store"})
+
+
+@app.delete("/api/records/{record_id}")
+def delete_presentation_recording(record_id: str, request: Request) -> JSONResponse:
+    _require_owner_auth(request)
+    try:
+        _recording_store.delete_recording(record_id)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail="Recording not found") from exc
+    return JSONResponse({"deleted": True, "record_id": record_id}, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/media/ai_seat_flow_short.mp4", include_in_schema=False)

@@ -173,7 +173,7 @@ class TestApiAndAgentSecurityIntegration(unittest.TestCase):
         self.assertIn("Disallow: /", robots.text)
         self.assertIn("GPTBot", robots.text)
 
-        for route in ("/staff", "/reader", "/our", "/evolution", "/setting", "/api/health", "/api/meta", "/api/evolution/reports"):
+        for route in ("/staff", "/reader", "/our", "/evolution", "/setting", "/presentation", "/record", "/api/health", "/api/meta", "/api/evolution/reports", "/api/records"):
             resp = client.get(route)
             self.assertEqual(resp.status_code, 200, f"Route failed: {route}")
             self.assertEqual(resp.headers.get("x-frame-options"), "DENY")
