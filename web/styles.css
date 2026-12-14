@@ -4474,38 +4474,40 @@ html[data-theme="dark"] .student-report-thumb {
   line-height: 1.42;
 }
 
-/* Compact top corner bar when user opens a live sub-modal (seat detail, booking map, video, feedback) — never overlaps bottom modal Submit buttons */
+/* Ultra-slim top bar when user opens a live sub-modal (seat detail, booking map, video, feedback) — never overlaps modal top-right '✕' OR bottom Submit buttons */
 .tour-popover.is-modal-compact {
-  width: 360px;
+  width: 390px;
   max-width: calc(100vw - 24px);
-  padding: 9px 12px;
-  gap: 6px;
+  padding: 6px 10px;
+  gap: 0;
+  border-radius: 11px;
+  border-top-width: 2px;
 }
 
+.tour-popover.is-modal-compact .tour-pop-head,
 .tour-popover.is-modal-compact .tour-pop-body,
-.tour-popover.is-modal-compact .tour-dots {
+.tour-popover.is-modal-compact .tour-dots,
+.tour-popover.is-modal-compact .tour-internal-gate,
+.tour-popover.is-modal-compact .tour-pop-foot {
   display: none;
 }
 
-.tour-popover.is-modal-compact .tour-pop-foot {
-  padding-top: 2px;
-  border-top: none;
+.tour-popover.is-modal-compact .tour-action-banner {
+  padding: 5px 8px;
+  font-size: 11.5px;
+  line-height: 1.35;
 }
 
 @media (max-width: 767px) {
   .tour-popover.is-modal-compact {
     width: auto;
     max-width: none;
-    padding: 7px 10px;
-    gap: 5px;
-    border-radius: 12px;
+    padding: 5px 8px;
+    border-radius: 10px;
   }
   .tour-popover.is-modal-compact .tour-action-banner {
-    padding: 5px 8px;
+    padding: 4px 7px;
     font-size: 11px;
-  }
-  .tour-popover.is-modal-compact .tour-pop-foot {
-    padding-top: 0;
   }
 }
 
@@ -5620,6 +5622,56 @@ html[data-theme="dark"] .tour-kpi-cell.is-changed {
   border-color: rgba(251, 113, 133, 0.36);
 }
 
+.tour-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.tour-min-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--surface-alt);
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2.5px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.tour-min-btn:hover {
+  background: var(--sjtu-soft);
+  border-color: rgba(158, 27, 50, 0.35);
+  color: var(--sjtu);
+}
+
+.tour-min-btn.hidden {
+  display: none !important;
+}
+
+.tour-popover.is-ducked.is-duck-ready {
+  border-left-color: var(--emerald);
+}
+
+.tour-popover.is-ducked.is-duck-ready .tour-duck-btn {
+  background: linear-gradient(135deg, #059669 0%, #10b981 100%);
+}
+
+html[data-theme="dark"] .tour-min-btn {
+  background: #1e293b;
+  border-color: #475569;
+  color: #cbd5e1;
+}
+
+html[data-theme="dark"] .tour-min-btn:hover {
+  background: rgba(225, 29, 72, 0.22);
+  border-color: rgba(251, 113, 133, 0.45);
+  color: #fda4af;
+}
+
 .fb-tour-practice-banner {
   padding: 9px 11px;
   border-radius: 10px;
@@ -5634,7 +5686,57 @@ html[data-theme="dark"] .tour-kpi-cell.is-changed {
   display: none;
 }
 
-html[data-theme="dark"] .fb-tour-practice-banner {
+html[data-theme="dark"] .tour-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.tour-min-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--surface-alt);
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2.5px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.tour-min-btn:hover {
+  background: var(--sjtu-soft);
+  border-color: rgba(158, 27, 50, 0.35);
+  color: var(--sjtu);
+}
+
+.tour-min-btn.hidden {
+  display: none !important;
+}
+
+.tour-popover.is-ducked.is-duck-ready {
+  border-left-color: var(--emerald);
+}
+
+.tour-popover.is-ducked.is-duck-ready .tour-duck-btn {
+  background: linear-gradient(135deg, #059669 0%, #10b981 100%);
+}
+
+html[data-theme="dark"] .tour-min-btn {
+  background: #1e293b;
+  border-color: #475569;
+  color: #cbd5e1;
+}
+
+html[data-theme="dark"] .tour-min-btn:hover {
+  background: rgba(225, 29, 72, 0.22);
+  border-color: rgba(251, 113, 133, 0.45);
+  color: #fda4af;
+}
+
+.fb-tour-practice-banner {
   background: rgba(59, 130, 246, 0.16);
   border-color: rgba(96, 165, 250, 0.36);
   color: #bfdbfe;

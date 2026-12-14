@@ -1757,7 +1757,13 @@
                 return;
               }
               ensureTaskBag("utilities").themeToggled = true;
-              syncStepCompletion(steps[currentIdx], currentIdx);
+              const doneNow = syncStepCompletion(steps[currentIdx], currentIdx);
+              const isDark = document.documentElement.dataset.theme === "dark";
+              duck({
+                text: `已切换至${isDark ? "夜间" : "日间"}模式，请预览全站主题视觉效果`,
+                holdMs: 2600,
+                ready: doneNow,
+              });
             },
             { signal }
           );
@@ -1826,7 +1832,10 @@
             <span class="tour-step-badge" id="tourStepBadge">交互式实操引导</span>
             <span class="tour-step-counter mono" id="tourStepCounter">1 / 11</span>
           </div>
-          <button type="button" class="tour-close-btn" id="tourBtnClose" aria-label="关闭新手引导" title="关闭引导 (Esc)">✕</button>
+          <div class="tour-head-actions">
+            <button type="button" class="tour-min-btn hidden" id="tourBtnMinimize" title="缩小至角落小窗，无遮挡观察页面变化">👁 缩小观察</button>
+            <button type="button" class="tour-close-btn" id="tourBtnClose" aria-label="关闭新手引导" title="关闭引导 (Esc)">✕</button>
+          </div>
         </div>
         <div class="tour-action-banner" id="tourActionBanner">
           <span class="tour-action-ico" id="tourActionIco" aria-hidden="true">👆</span>
@@ -1947,6 +1956,12 @@
     rootEl.querySelector("#tourBtnClose").addEventListener("click", () => {
       if (canClose()) close("skipped");
       else nudge();
+    });
+    rootEl.querySelector("#tourBtnMinimize")?.addEventListener("click", () => {
+      duck({
+        text: "已缩小至角落小窗，方便无遮挡观察页面变化 · 观察完点击右侧返回引导",
+        holdMs: 0,
+      });
     });
     rootEl.querySelector("#tourBtnSkip").addEventListener("click", () => {
       if (canClose()) close("skipped");
@@ -2208,7 +2223,7 @@
     }
   }
 
-  function duck({ text = "", holdMs = 0 } = {}) {
+  function duck({ text = "", holdMs = 0, ready = false } = {}) {
     if (!active || !popoverEl) return;
     if (duckTimer) {
       clearTimeout(duckTimer);
@@ -2216,6 +2231,7 @@
     }
     ducked = true;
     popoverEl.classList.add("is-ducked");
+    popoverEl.classList.toggle("is-duck-ready", Boolean(ready));
     popoverEl.style.left = "";
     popoverEl.style.top = "";
     popoverEl.style.right = "";
@@ -2228,6 +2244,10 @@
     clearSubHighlights();
     const textEl = rootEl?.querySelector("#tourDuckText");
     if (textEl && text) textEl.textContent = text;
+    const btnEl = rootEl?.querySelector("#tourBtnUnduck");
+    if (btnEl) {
+      btnEl.textContent = ready ? "观察完成 · 返回引导 →" : "返回引导 →";
+    }
     if (holdMs > 0) {
       duckTimer = setTimeout(() => unduck(), holdMs);
     }
@@ -2240,7 +2260,7 @@
     }
     if (!ducked) return;
     ducked = false;
-    popoverEl?.classList.remove("is-ducked");
+    popoverEl?.classList.remove("is-ducked", "is-duck-ready");
     if (!silent && active) {
       applySubHighlights(steps[currentIdx]);
       applyElevatedElements(steps[currentIdx]);
@@ -2259,14 +2279,14 @@
     if (!subOverlayOpen) {
       scheduleReposition();
     } else {
-      // Dock cleanly at the TOP so bottom modal Submit/Action buttons are NEVER obstructed on PC or 390x844 mobile
+      // Ultra-slim top bar sitting cleanly in the top margin so NEITHER modal top-right '✕' NOR bottom Submit buttons are ever blocked
       popoverEl.classList.remove("is-centered", "is-sheet");
       popoverEl.style.bottom = "auto";
-      popoverEl.style.top = "8px";
+      popoverEl.style.top = "6px";
       popoverEl.style.maxHeight = "";
       if (isNarrowSheetViewport()) {
-        popoverEl.style.left = "10px";
-        popoverEl.style.right = "10px";
+        popoverEl.style.left = "8px";
+        popoverEl.style.right = "8px";
       } else {
         popoverEl.style.left = "";
         popoverEl.style.right = "14px";
@@ -2627,6 +2647,8 @@
     const allowCloseNow = canClose();
     const isLast = idx === steps.length - 1;
     const freeSkipAll = hasEverCompletedTour() || isInternalStaff();
+    const minBtn = rootEl.querySelector("#tourBtnMinimize");
+    if (minBtn) minBtn.classList.toggle("hidden", isWelcome);
     if (closeBtn) closeBtn.classList.toggle("hidden", !allowCloseNow);
     if (skipBtn) {
       skipBtn.classList.toggle("hidden", !allowCloseNow || (isLast && !freeSkipAll));
@@ -2919,7 +2941,17 @@
           if (detail.modelName !== baseModel && !bag.switchedModels.includes(detail.modelName)) {
             bag.switchedModels.push(detail.modelName);
           }
-          syncStepCompletion(step, currentIdx);
+          const doneNow = syncStepCompletion(step, currentIdx);
+          // Auto-duck briefly to corner mini-window so user clearly observes top 4 KPIs & live camera bbox changes
+          if (detail.after) {
+            const a = detail.after;
+            const accStr = a.accuracyPct === null ? "--" : `${a.accuracyPct.toFixed(1)}%`;
+            duck({
+              text: `已切换至模型 ${a.activeModelShort}（精度 ${accStr} · 工单 ${a.pendingTickets}/${a.totalTickets} · 提醒 ${a.remindersSent}），请观察画面检测框与顶部 KPI`,
+              holdMs: 3200,
+              ready: doneNow,
+            });
+          }
         }
       }
       return;
@@ -2981,7 +3013,7 @@
         requestAnimationFrame(() => {
           if (!active || steps[currentIdx]?.id !== "tickets") return;
           applySubHighlights(steps[currentIdx]);
-          syncStepCompletion(
+          const doneNow = syncStepCompletion(
             steps[currentIdx],
             currentIdx,
             bag.thresholdSliceObserved && isUserSliceJump
@@ -2990,6 +3022,15 @@
                 }
               : {}
           );
+          if (bag.thresholdSliceObserved && isUserSliceJump && detail.before && detail.after) {
+            const b = detail.before;
+            const a = detail.after;
+            duck({
+              text: `新阈值下已切至 ${a.timeLabel}(#${a.pos + 1})：工单 ${b.totalTickets}→${a.totalTickets} · 信息中心提醒 ${b.remindersSent}→${a.remindersSent}，请观察变化`,
+              holdMs: 3800,
+              ready: doneNow,
+            });
+          }
         });
         return;
       }
@@ -3047,7 +3088,19 @@
           } else if (detail.source === "highlight") {
             bag.highlightChip = true;
           }
-          syncStepCompletion(step, currentIdx);
+          const doneNow = syncStepCompletion(step, currentIdx);
+          if (
+            (detail.source === "highlight" || detail.source === "slider") &&
+            detail.after &&
+            !liveWatching
+          ) {
+            const a = detail.after;
+            duck({
+              text: `已切至 ${a.timeLabel}(#${a.pos + 1})：预约 ${a.occupancyPct.toFixed(1)}% · 工单 ${a.pendingTickets}/${a.totalTickets} · 提醒 ${a.remindersSent}，请观察画面与 KPI`,
+              holdMs: 3000,
+              ready: doneNow,
+            });
+          }
         }
       }
       return;
@@ -3069,10 +3122,24 @@
             cnt < ZOOM_MIN_SPOTS
               ? `已放大第 ${cnt} / ${ZOOM_MIN_SPOTS} 处！再次点击画面复原后，请再点击另 ${ZOOM_MIN_SPOTS - cnt} 个不同位置`
               : `✓ 已完成 ${ZOOM_MIN_SPOTS} 处实景画面自适应放大！`;
-          syncStepCompletion(step, currentIdx, { customMsg: hint });
+          const doneNow = syncStepCompletion(step, currentIdx, { customMsg: hint });
+          if (isMobileViewport()) {
+            duck({
+              text: `🔍 已放大第 ${Math.min(cnt, ZOOM_MIN_SPOTS)}/${ZOOM_MIN_SPOTS} 处，观察完细节后双击画面复原`,
+              holdMs: 0,
+              ready: doneNow,
+            });
+          }
         } else if (bag.zoomSpots.length < ZOOM_MIN_SPOTS) {
           bridge?.showToast?.("请点击实景画面中另一个不同的位置进行放大（需放大 3 个不同位置）", 2600);
         }
+      }
+      return;
+    }
+
+    if (eventName === "camera_zoom_reset") {
+      if (step.id === "camera" && ducked) {
+        unduck();
       }
       return;
     }
@@ -3147,6 +3214,9 @@
       if (step.id === "ops-qa" && detail.role === "librarian" && complex) {
         opsAgentPending = true;
         updateStepLiveUi(step, currentIdx, "⏳ 馆员运维智能体正在调用工具分析，请等待完整回复结束后再继续...");
+        if (isMobileViewport()) {
+          duck({ text: "⏳ 馆员智能体正在流式回复，已缩至小窗方便阅读轨迹与回答", holdMs: 0 });
+        }
       } else if (step.id === "reader-chat" && detail.role === "reader" && complex) {
         const txt = String(detail.text || "");
         const looksRepair = /报修|故障|坏了|松动|不亮|维修|漏水|反馈给管理员/.test(txt);
@@ -3159,6 +3229,14 @@
             ? "⏳ 正在提交设施报修并等待中台大模型审核回复..."
             : "⏳ 读者智能找座助手正在规划并生成推荐卡片，请等待回复完成..."
         );
+        if (isMobileViewport()) {
+          duck({
+            text: looksRepair
+              ? "⏳ 中台大模型正在审核报修，已缩至小窗方便查看结果"
+              : "⏳ 读者智能找座助手正在推荐座位，已缩至小窗方便查看卡片",
+            holdMs: 0,
+          });
+        }
       }
       return;
     }
@@ -3168,10 +3246,18 @@
         opsAgentPending = false;
         if (detail.completed) {
           ensureTaskBag("ops-qa").replyCompleted = true;
-          syncStepCompletion(step, currentIdx, {
+          const doneNow = syncStepCompletion(step, currentIdx, {
             customMsg: "✓ 馆员智能体已完成回复！浏览完流式回答后即可点击「下一步 →」",
           });
+          if (ducked) {
+            duck({
+              text: "✓ 馆员智能体已回复完毕！阅读后点击右侧返回引导进入下一步",
+              holdMs: 0,
+              ready: doneNow,
+            });
+          }
         } else {
+          if (ducked) unduck();
           updateStepLiveUi(
             step,
             currentIdx,
@@ -3192,17 +3278,34 @@
         if (detail.completed) {
           if (isRepair) {
             bag.repairDone = true;
-            syncStepCompletion(step, currentIdx, {
+            const doneNow = syncStepCompletion(step, currentIdx, {
               customMsg: "✓ 设施异常报修审核回复已完成！",
             });
+            if (ducked) {
+              duck({
+                text: "✓ 设施报修审核回复已完成！查看后点击右侧返回引导",
+                holdMs: 0,
+                ready: doneNow,
+              });
+            }
           } else {
             bag.findSeatDone = true;
             const msg = detail.hasCards
               ? "✓ 找座推荐已生成！请点击卡片上的「前往预约 · 选座图」体验实时选座平面图"
               : "✓ 找座回复已完成！若未出推荐卡片，请再点上方快捷找座按钮以体验选座平面图";
-            syncStepCompletion(step, currentIdx, { customMsg: msg });
+            const doneNow = syncStepCompletion(step, currentIdx, { customMsg: msg });
+            if (ducked) {
+              duck({
+                text: detail.hasCards
+                  ? "✓ 推荐座位卡片已生成！可点「前往预约 · 选座图」或返回引导"
+                  : "✓ 找座回复已完成！点击右侧返回引导继续",
+                holdMs: 0,
+                ready: doneNow,
+              });
+            }
           }
         } else {
+          if (ducked) unduck();
           updateStepLiveUi(step, currentIdx, "请等待读者智能体完整回复结束后继续本步体验");
         }
       }

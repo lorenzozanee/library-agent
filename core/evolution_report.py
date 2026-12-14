@@ -223,7 +223,7 @@ def prepare_online_report_html(
 
     ext_script = (
         '<script src="/evolution-report-lightbox.js?v=1"></script>\n'
-        '<script src="/tour-companion.js?v=3"></script>'
+        '<script src="/tour-companion.js?v=4"></script>'
     )
     body_closes = list(re.finditer(r"</body>", cleaned, flags=re.IGNORECASE))
     if body_closes:

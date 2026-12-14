@@ -683,6 +683,8 @@
       });
       if (changed) {
         reportScrollPct = 100;
+        // Auto-expand if user had collapsed the HUD while reading, so they immediately see the next-step CTA
+        collapsed = false;
         renderHud();
       }
     };

@@ -1116,6 +1116,8 @@
     }
     if (active && source === "manual") {
       notifyTour("camera_zoom", { nx, ny, seatId, scale });
+    } else if (!active) {
+      notifyTour("camera_zoom_reset", {});
     }
   }
 

@@ -489,7 +489,7 @@ class TestApiAndAgentSecurityIntegration(unittest.TestCase):
                     self.assertEqual(r_det_anon.headers.get("cache-control"), "no-store")
                     self.assertIn("script-src 'self'", r_det_anon.headers.get("content-security-policy", ""))
                     self.assertIn('/evolution-report-lightbox.js?v=1', r_det_anon.text)
-                    self.assertIn('/tour-companion.js?v=3', r_det_anon.text)
+                    self.assertIn('/tour-companion.js?v=4', r_det_anon.text)
                     self.assertIn('/tour-companion.css?v=1', r_det_anon.text)
                     self.assertIn('href="/evolution"', r_det_anon.text)
                     self.assertNotIn("alert(1)", r_det_anon.text)
