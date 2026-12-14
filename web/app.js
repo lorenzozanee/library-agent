@@ -274,6 +274,50 @@
     return { minScale, maxScale };
   }
 
+  function extractKpiSnapshot(snap) {
+    if (!snap) return null;
+    const sum = snap.summary || {};
+    const bc = sum.booking_counts || {};
+    const checkedIn = Number(bc.CHECKED_IN) || 0;
+    const tempLeave = Number(bc.TEMP_LEAVE) || 0;
+    const reservedUnchecked = Number(bc.RESERVED_UNCHECKED) || 0;
+    const totalSeats = Number(sum.total_seats) || 108;
+    const totalBooked = checkedIn + tempLeave + reservedUnchecked;
+    const occupancyPct =
+      totalSeats > 0 ? (totalBooked / totalSeats) * 100 : (Number(sum.occupancy_rate) || 0) * 100;
+    const acc =
+      snap.vision_accuracy && typeof snap.vision_accuracy.accuracy === "number"
+        ? snap.vision_accuracy.accuracy * 100
+        : null;
+    const frameAcc =
+      snap.current_frame_accuracy && typeof snap.current_frame_accuracy.accuracy === "number"
+        ? snap.current_frame_accuracy.accuracy * 100
+        : null;
+    return {
+      pos: Number(snap.pos) || 0,
+      totalFrames: Number(snap.total_frames) || 175,
+      timeLabel: fmtTime(snap.timestamp).slice(0, 5),
+      activeModel: snap.active_model || "",
+      activeModelShort: (MODEL_SHORT[snap.active_model] || snap.active_model || "").toUpperCase(),
+      occupancyPct: Math.round(occupancyPct * 10) / 10,
+      accuracyPct: acc === null ? null : Math.round(acc * 10) / 10,
+      frameAccuracyPct: frameAcc === null ? null : Math.round(frameAcc * 10) / 10,
+      pendingTickets: Number(sum.pending_verify_tickets) || 0,
+      graceTickets: Number(sum.in_grace_tickets) || 0,
+      totalTickets: Array.isArray(snap.tickets) ? snap.tickets.length : 0,
+      remindersSent: Number(sum.total_reminders_sent) || 0,
+      thresholds: snap.rule_thresholds ? { ...snap.rule_thresholds } : null,
+    };
+  }
+
+  function notifyTour(eventName, detail = {}) {
+    try {
+      window.ZagentTour?.notifyEvent?.(eventName, detail);
+    } catch {
+      // Never let tour hooks disrupt main UI logic
+    }
+  }
+
   function applySiteSettings() {
     const toggle = (el, visible) => {
       if (!el) return;
@@ -309,6 +353,11 @@
           pointerType: state.cameraZoom.pointerType || "mouse",
         });
       }
+    }
+    try {
+      window.ZagentTour?.onSiteSettingsChanged?.();
+    } catch {
+      // Ignore tour refresh errors
     }
   }
 
@@ -779,6 +828,7 @@
     if (state.updatingRules) return;
     state.updatingRules = true;
     setThresholdControlsDisabled(true);
+    const beforeKpi = extractKpiSnapshot(state.snap);
     const seq = ++state.reqSeq;
     enqueueReplayMutation(async () => {
       try {
@@ -804,6 +854,12 @@
             : `已应用新阈值（${t1Min}/${t2Min}/${absenceMin}分）并重算`,
           "ok"
         );
+        notifyTour("thresholds_applied", {
+          before: beforeKpi,
+          after: extractKpiSnapshot(snap),
+          thresholds: { t1_min: t1Min, t2_min: t2Min, absence_min: absenceMin },
+          isReset,
+        });
       } catch (err) {
         console.error("Rule thresholds update failed:", err);
         if (seq === state.reqSeq) {
@@ -1040,6 +1096,9 @@
         badge.textContent = "";
         badge.classList.add("hidden");
       }
+    }
+    if (active && source === "manual") {
+      notifyTour("camera_zoom", { nx, ny, seatId, scale });
     }
   }
 
@@ -1666,6 +1725,7 @@
             if (seq === state.reqSeq) {
               state.snap = resp.snapshot;
               renderAll();
+              notifyTour("ticket_review_action", { decision: "REVOKE", ticketId: tid });
               const newSt = resp.ticket?.status;
               const delCnt = Number(resp.deleted_false_positive_reports || 0);
               const delHint =
@@ -1821,6 +1881,7 @@
           } else {
             showToast("已忽略该工单（可在「已处置/消警」中撤回）");
           }
+          notifyTour("ticket_review_action", { decision: dec, ticketId: tid });
         }
         return resp;
       } catch (err) {
@@ -2571,6 +2632,11 @@
         syncSavedTokenTags();
         const chTag = isInternal ? "（内部可信通道）" : "";
         closeUserFeedbackModal(true, { clearDraft: true });
+        notifyTour("feedback_submitted", {
+          feedbackId: fid,
+          category: state.fbCategory || "BUG",
+          attachmentsCount: attCnt,
+        });
         showToast(
           attCnt > 0
             ? `已提交至服务器自进化队列${chTag}（附 ${attCnt} 张图片${fid ? ` · ${fid.slice(0, 18)}` : ""}）`
@@ -2861,6 +2927,7 @@
       const played = video.play();
       if (played && typeof played.catch === "function") played.catch(() => {});
     } catch {}
+    notifyTour("real_env_open", {});
   }
 
   function closeBookingMapModal() {
@@ -2881,6 +2948,7 @@
     renderJwbBookingMapModal();
     $("bookingMapModal")?.classList.remove("hidden");
     syncModalScrollLock();
+    notifyTour("booking_map_open", { seatId: rec.seat_id });
   }
 
   function renderJwbBookingMapModal() {
@@ -3277,6 +3345,7 @@
   async function openSeatModal(seatId) {
     state.highlightedSeat = seatId;
     state.modalOpen = true;
+    notifyTour("seat_modal_open", { seatId });
     const reqSeq = ++state.modalReqSeq;
     drawCameraOverlay();
     renderFloorplan();
@@ -3485,6 +3554,12 @@
     let fullAnswer = "";
     let answerStarted = false;
     let turnFailed = false;
+    let turnAborted = false;
+    let gotDoneEvt = false;
+    let hasCards = false;
+    let hasReportTicket = false;
+    let dispatchedReport = false;
+    notifyTour("agent_chat_start", { role, text });
     try {
       const res = await fetch(`/api/agent/${role}/chat/stream`, {
         method: "POST",
@@ -3558,6 +3633,7 @@
           );
         } else if (evt.type === "cards" && Array.isArray(evt.data.seats)) {
           const recSeats = evt.data.seats;
+          if (recSeats.length > 0) hasCards = true;
           cardsEl.className = "seat-cards-row";
           cardsEl.innerHTML = recSeats
             .map(
@@ -3594,7 +3670,9 @@
           });
         } else if (evt.type === "report_ticket" && evt.data) {
           const rep = evt.data;
+          hasReportTicket = true;
           const dispatched = Boolean(rep.dispatched && rep.ticket);
+          if (dispatched) dispatchedReport = true;
           const tk = rep.ticket || {};
           reportEl.className = "report-audit-wrap";
           if (dispatched) {
@@ -3642,6 +3720,7 @@
           if (state.chatTurn[role]) state.chatTurn[role].fullAnswer = fullAnswer;
           ansEl.innerHTML = renderSafeMarkdown(fullAnswer);
         } else if (evt.type === "done") {
+          gotDoneEvt = true;
           traceEl.insertAdjacentHTML(
             "beforeend",
             `<div class="trace-step"><span class="trace-badge tb-res">DONE</span><span>耗时 ${escapeHtml(evt.data.elapsed_ms)} ms · ${escapeHtml(evt.data.model || "")}${evt.data.used_fallback ? " (确定性兜底)" : ""}</span></div>`
@@ -3663,6 +3742,7 @@
       if (buf.trim()) handleChunk(buf);
     } catch (err) {
       if (err && (err.name === "AbortError" || controller.signal.aborted)) {
+        turnAborted = true;
         if (state.chatSeq[role] === seq) {
           if (!answerStarted) ansEl.textContent = "";
           traceEl.insertAdjacentHTML(
@@ -3686,6 +3766,17 @@
           if (fullAnswer) state.chatHistory[role].push({ role: "assistant", content: fullAnswer });
         }
         updateChatComposer(role);
+        notifyTour("agent_chat_done", {
+          role,
+          text,
+          hasCards,
+          hasReportTicket,
+          dispatchedReport,
+          aborted: turnAborted,
+          failed: turnFailed,
+          gotDoneEvt,
+          completed: !turnAborted && !turnFailed && (gotDoneEvt || Boolean(fullAnswer.trim())),
+        });
       }
     }
   }
@@ -3709,6 +3800,7 @@
   }
 
   function stopPlay() {
+    const wasPlaying = state.playing;
     state.playing = false;
     state.playLoopId = (state.playLoopId || 0) + 1;
     if (state.playTimer) {
@@ -3716,6 +3808,9 @@
       state.playTimer = null;
     }
     updatePlayButtonLabel();
+    if (wasPlaying) {
+      notifyTour("playback_state", { playing: false, kpi: extractKpiSnapshot(state.snap) });
+    }
   }
 
   function startPlay() {
@@ -3729,8 +3824,10 @@
     state.playLoopId = (state.playLoopId || 0) + 1;
     const loopId = state.playLoopId;
     updatePlayButtonLabel();
+    notifyTour("playback_state", { playing: true, kpi: extractKpiSnapshot(state.snap) });
 
     if (wasAtEnd) {
+      const beforeKpi = extractKpiSnapshot(state.snap);
       const seq = ++state.reqSeq;
       enqueueReplayMutation(async () => {
         if (!state.playing || loopId !== state.playLoopId) return;
@@ -3743,6 +3840,7 @@
           if (seq === state.reqSeq) {
             state.snap = snap;
             renderAll();
+            notifyTour("frame_change", { before: beforeKpi, after: extractKpiSnapshot(snap), source: "play" });
             if (state.modalOpen && state.highlightedSeat) {
               openSeatModal(state.highlightedSeat);
             }
@@ -3774,6 +3872,7 @@
       stopPlay();
       return;
     }
+    const beforeKpi = extractKpiSnapshot(state.snap);
     const seq = ++state.reqSeq;
     enqueueReplayMutation(async () => {
       if (!state.playing || loopId !== state.playLoopId) return;
@@ -3785,6 +3884,7 @@
         if (!state.playing || loopId !== state.playLoopId) return;
         if (seq === state.reqSeq) {
           state.snap = snap;
+          notifyTour("frame_change", { before: beforeKpi, after: extractKpiSnapshot(snap), source: "play" });
           if (snap.pos >= snap.total_frames - 1) {
             stopPlay();
             renderAll();
@@ -3808,7 +3908,8 @@
     });
   }
 
-  function jumpTo(pos) {
+  function jumpTo(pos, source = "manual") {
+    const beforeKpi = extractKpiSnapshot(state.snap);
     const seq = ++state.reqSeq;
     enqueueReplayMutation(async () => {
       if (seq !== state.reqSeq) return;
@@ -3820,6 +3921,7 @@
         if (seq !== state.reqSeq) return;
         state.snap = snap;
         renderAll();
+        notifyTour("frame_change", { before: beforeKpi, after: extractKpiSnapshot(snap), source });
         if (state.modalOpen && state.highlightedSeat) {
           openSeatModal(state.highlightedSeat);
         }
@@ -3830,6 +3932,7 @@
   }
 
   function switchVisionModel(modelName) {
+    const beforeKpi = extractKpiSnapshot(state.snap);
     const seq = ++state.reqSeq;
     enqueueReplayMutation(async () => {
       if (seq !== state.reqSeq) return;
@@ -3841,6 +3944,11 @@
         if (seq !== state.reqSeq) return;
         state.snap = snap;
         renderAll();
+        notifyTour("model_switch", {
+          modelName: snap.active_model || modelName,
+          before: beforeKpi,
+          after: extractKpiSnapshot(snap),
+        });
         if (state.modalOpen && state.highlightedSeat) {
           openSeatModal(state.highlightedSeat);
         }
@@ -3972,7 +4080,7 @@
       )
       .join("");
     hlStrip.querySelectorAll(".hl-chip").forEach((btn) => {
-      btn.addEventListener("click", () => jumpTo(Number(btn.dataset.pos)));
+      btn.addEventListener("click", () => jumpTo(Number(btn.dataset.pos), "highlight"));
     });
 
     // Read current live server replay state for this device session
@@ -3989,8 +4097,8 @@
         startPlay();
       }
     });
-    $("btnPrev").addEventListener("click", () => jumpTo(Math.max(0, state.snap.pos - 1)));
-    $("btnNext").addEventListener("click", () => jumpTo(Math.min(state.snap.total_frames - 1, state.snap.pos + 1)));
+    $("btnPrev").addEventListener("click", () => jumpTo(Math.max(0, state.snap.pos - 1), "step"));
+    $("btnNext").addEventListener("click", () => jumpTo(Math.min(state.snap.total_frames - 1, state.snap.pos + 1), "step"));
     $("frameSlider").addEventListener("input", (e) => {
       const pos = Number(e.target.value);
       const total = state.meta?.total_frames || state.snap?.total_frames || 175;
@@ -4008,7 +4116,7 @@
         }
       }
     });
-    $("frameSlider").addEventListener("change", (e) => jumpTo(Number(e.target.value)));
+    $("frameSlider").addEventListener("change", (e) => jumpTo(Number(e.target.value), "slider"));
 
     $("chkRoi").addEventListener("change", renderCamera);
     $("chkBbox").addEventListener("change", renderCamera);
@@ -4183,6 +4291,7 @@
       if (!seatEl || !state.bookingMapCtx) return;
       state.bookingMapCtx.selectedSeatId = seatEl.getAttribute("data-jwb-seat");
       renderJwbBookingMapModal();
+      notifyTour("booking_map_seat_select", { seatId: state.bookingMapCtx.selectedSeatId });
     };
     $("jwbMapBoard")?.addEventListener("click", (e) => selectJwbSeatFromEvent(e.target));
     $("jwbMapBoard")?.addEventListener("keydown", (e) => {
@@ -4282,7 +4391,13 @@
         else if (!$("bookingMapModal")?.classList.contains("hidden")) closeBookingMapModal();
         else if (state.modalOpen) closeSeatModal();
         else if (state.cameraZoom.active) resetCameraZoom();
-        else if (window.ZagentTour?.isOpen?.()) window.ZagentTour.close("skipped");
+        else if (window.ZagentTour?.isOpen?.()) {
+          if (window.ZagentTour?.canClose?.() !== false) {
+            window.ZagentTour.close("skipped");
+          } else {
+            window.ZagentTour.nudge?.();
+          }
+        }
       }
     });
 
@@ -4307,6 +4422,10 @@
       getPageMode: () => state.pageMode,
       getMobileTab: () => document.querySelector(".workspace")?.dataset.mobileTab || "reader",
       getLibrarianTab: () => ($("ltabOps")?.classList.contains("active") ? "ops" : "tickets"),
+      getKpiSnapshot: () => extractKpiSnapshot(state.snap),
+      isPlaying: () => Boolean(state.playing),
+      stopPlay: () => stopPlay(),
+      jumpToPos: (pos) => jumpTo(pos, "tour"),
       getSiteSetting: (key, fallback = true) => {
         const raw = getSiteSettingValue(key, undefined);
         if (raw !== undefined) return raw;
