@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ZAGENT · 图书馆自习座位智能感知与协同调度智能体</title>
-  <link rel="stylesheet" href="/presentation.css?v=7" />
+  <link rel="stylesheet" href="/presentation.css?v=9" />
 </head>
 <body>
   <div class="deck-shell" id="deckShell">
@@ -503,12 +503,12 @@
       </section>
 
       <!-- ================================================================
-           SLIDE 05 · ROI EVOLUTION v4 -> v9 (SELF-EVOLUTION ENGINEERING DEPTH)
+           SLIDE 05 · ROI EVOLUTION v1 -> v9 (SELF-EVOLUTION ENGINEERING DEPTH)
       ================================================================= -->
-      <section class="slide" data-slide="5" data-note="（工程深度加分页）值得一提的是，在完全不微调视觉模型、固定相同原始检测框的前提下，我们通过 20 份线上自进化报告驱动 ROI 从 v4 粗标一路迭代到 v9 极致精标，86 座经 6 倍像素网格跨排校准：全区 103 座准确率直接从 71.8% 跃升至 92.8%（+21.1 个百分点），核心区错例削减 82.1%，仅物精确率从 50.7% 暴涨到 94.2%。">
+      <section class="slide" data-slide="5" data-note="（工程深度加分页）值得一提的是，在完全不微调视觉模型、固定相同原始检测框的前提下，我们通过 20 份线上自进化报告驱动 ROI 从 v1 局部 44 座一路迭代到 v9 极致精标 103 座：经 v2–v3 扩覆至 v4 全画幅后，再通过 v5 残差、v6 重力底点、v7 6倍网格重标与 v8–v9 跨排精标，全区 103 座准确率从 v1 的 34.7%、v4 的 71.8% 一路攀升至 92.8%，核心区错例削减 82.1%，仅物精确率从 50.7% 暴涨到 94.2%。">
         <div class="slide-head">
           <div class="eyebrow">02 / ENGINEERING DEPTH · SELF-EVOLUTION REPORT</div>
-          <h2 class="slide-title">不改一行模型权重：ROI 从 v4 到 v9 极致精标 <span class="accent-ink">+21.1pp</span></h2>
+          <h2 class="slide-title">不改一行模型权重：ROI 从 v1 到 v9 全链路精标 <span class="accent-ink">92.8%</span></h2>
         </div>
 
         <div class="evo-grid">
@@ -529,60 +529,128 @@
             <div class="evo-kpi-row">
               <div class="ek-box">
                 <div class="ek-num accent-ink">-82.1%</div>
-                <div class="ek-lbl">核心区错例 1,018 → 182</div>
+                <div class="ek-lbl">核心错例 1,018 → 182</div>
               </div>
               <div class="ek-box">
                 <div class="ek-num">94.2%</div>
                 <div class="ek-lbl">仅物精确率（原 50.7%）</div>
               </div>
               <div class="ek-box">
-                <div class="ek-num">20 份</div>
-                <div class="ek-lbl">云端自进化闭环报告</div>
+                <div class="ek-num">v1 → v9</div>
+                <div class="ek-lbl">44→103座 · 20份进化报告</div>
               </div>
             </div>
 
             <div class="chart-card">
               <div class="chart-header">
-                <span>同口径 18,025 样本 · 零微调五阶段精度攀升（模型 X）</span>
+                <span>同口径 18,025 样本 · 零微调 v1→v9 全程演进（模型 X）</span>
                 <div class="chart-legend">
                   <span><i class="lg-dot c-red"></i>核心 43 座</span>
                   <span><i class="lg-dot c-blue"></i>全馆 103 座</span>
                   <span><i class="lg-dot c-green"></i>仅物精确率</span>
                 </div>
               </div>
-              <svg viewBox="0 0 560 250" class="climb-svg" id="climbSvg" aria-label="ROI 五阶段精度攀升曲线">
-                <!-- Gridlines 40% to 100% -->
+              <svg viewBox="0 0 604 316" class="climb-svg" id="climbSvg" aria-label="ROI v1 至 v9 全过程精度攀升曲线">
+                <!-- Gridlines 20% to 100%: y(v) = 32 + (100 - v) * 2.65 -->
                 <g class="grid-lines">
-                  <line x1="48" y1="24" x2="532" y2="24" /><text x="40" y="28">100%</text>
-                  <line x1="48" y1="84" x2="532" y2="84" /><text x="40" y="88">80%</text>
-                  <line x1="48" y1="144" x2="532" y2="144" /><text x="40" y="148">60%</text>
-                  <line x1="48" y1="204" x2="532" y2="204" /><text x="40" y="208">40%</text>
+                  <line x1="44" y1="32" x2="554" y2="32" /><text x="38" y="36">100%</text>
+                  <line x1="44" y1="85" x2="554" y2="85" /><text x="38" y="89">80%</text>
+                  <line x1="44" y1="138" x2="554" y2="138" /><text x="38" y="142">60%</text>
+                  <line x1="44" y1="191" x2="554" y2="191" /><text x="38" y="195">40%</text>
+                  <line x1="44" y1="244" x2="554" y2="244" /><text x="38" y="248">20%</text>
                 </g>
-                <!-- X labels: x = 76, 184, 292, 400, 508 -->
+
+                <!-- Shaded v2 -> v3 expansion transition band (68 -> 101 seats, intermediate drafts before v4) -->
+                <rect x="84" y="32" width="84" height="212" rx="4" class="bridge-band" />
+                <text x="126" y="50" class="bridge-note">v2→v3 扩覆过渡</text>
+                <text x="126" y="64" class="bridge-sub">68座 → 101座</text>
+
+                <!-- X labels: v1(64), v2-v3(126), v4(188), v5(258), v6(328), v7(398), v8(468), v9(538) -->
                 <g class="x-labels">
-                  <text x="76" y="232">v4 粗标</text>
-                  <text x="184" y="232">v6 重力底点</text>
-                  <text x="292" y="232">v7 6×重标</text>
-                  <text x="400" y="232">v8 63座精标</text>
-                  <text x="508" y="232">v9 86座极致</text>
+                  <text x="64" y="272">v1</text>
+                  <text x="126" y="272" class="is-bridge-x">v2–v3</text>
+                  <text x="188" y="272">v4</text>
+                  <text x="258" y="272">v5</text>
+                  <text x="328" y="272">v6</text>
+                  <text x="398" y="272">v7</text>
+                  <text x="468" y="272">v8</text>
+                  <text x="538" y="272">v9</text>
                 </g>
-                <!-- y = 24 + (100 - val) * 3 -->
-                <!-- Core 43: 86.5(64.5), 88.3(59.1), 88.7(57.9), 92.7(45.9), 97.6(31.2) -->
-                <polyline class="climb-line c-red-stroke" points="76,64.5 184,59.1 292,57.9 400,45.9 508,31.2" />
-                <!-- All 103: 71.8(108.6), 73.2(104.4), 82.0(78), 89.1(56.7), 92.8(45.6) -->
-                <polyline class="climb-line c-blue-stroke" points="76,108.6 184,104.4 292,78 400,56.7 508,45.6" />
-                <!-- Items Prec: 50.7(171.9), 63.9(132.3), 63.4(133.8), 73.6(103.2), 94.2(41.4) -->
-                <polyline class="climb-line c-green-stroke" points="76,171.9 184,132.3 292,133.8 400,103.2 508,41.4" />
+                <g class="x-sub-labels">
+                  <text x="64" y="290">44座初标</text>
+                  <text x="126" y="290">扩覆草稿</text>
+                  <text x="188" y="290">105座全覆</text>
+                  <text x="258" y="290">初版残差</text>
+                  <text x="328" y="290">重力底点</text>
+                  <text x="398" y="290">6×重标</text>
+                  <text x="468" y="290">63座精标</text>
+                  <text x="538" y="290">86座极致</text>
+                </g>
 
-                <!-- Endpoint callouts -->
-                <circle cx="76" cy="64.5" r="4" fill="#A6192E" /><text x="76" y="55" class="pt-lbl c-red-txt">86.5%</text>
-                <circle cx="508" cy="31.2" r="5.5" fill="#A6192E" /><text x="504" y="20" class="pt-lbl c-red-txt is-bold">97.6%</text>
+                <!-- Transition bridge segments (v1 -> v4, dashed to denote un-committed v2/v3 expansion drafts) -->
+                <!-- y(v) = 32 + (100 - v) * 2.65 -->
+                <line x1="64" y1="105.1" x2="188" y2="67.8" class="bridge-seg c-red-stroke" />
+                <line x1="64" y1="205.0" x2="188" y2="106.7" class="bridge-seg c-blue-stroke" />
+                <line x1="64" y1="151.5" x2="188" y2="162.6" class="bridge-seg c-green-stroke" />
 
-                <circle cx="76" cy="108.6" r="4" fill="#1A56DB" /><text x="76" y="124" class="pt-lbl c-blue-txt">71.8%</text>
-                <circle cx="508" cy="45.6" r="5" fill="#1A56DB" /><text x="504" y="61" class="pt-lbl c-blue-txt is-bold">92.8%</text>
+                <!-- Real measured polylines v4 -> v9: y(v) = 32 + (100 - v) * 2.65 -->
+                <!-- Core 43: v4 86.5(67.8), v5 87.9(64.1), v6 88.4(62.7), v7 88.7(61.9), v8 92.7(51.3), v9 97.6(38.4) -->
+                <polyline class="climb-line c-red-stroke" points="188,67.8 258,64.1 328,62.7 398,61.9 468,51.3 538,38.4" />
+                <!-- All 103: v4 71.8(106.7), v5 72.8(104.1), v6 73.2(103.0), v7 82.0(79.7), v8 89.1(60.9), v9 92.8(51.1) -->
+                <polyline class="climb-line c-blue-stroke" points="188,106.7 258,104.1 328,103.0 398,79.7 468,60.9 538,51.1" />
+                <!-- Items Prec: v4 50.7(162.6), v5 53.1(156.3), v6 63.9(127.7), v7 63.4(129.0), v8 73.6(102.0), v9 94.2(47.4) -->
+                <polyline class="climb-line c-green-stroke" points="188,162.6 258,156.3 328,127.7 398,129.0 468,102.0 538,47.4" />
 
-                <circle cx="76" cy="171.9" r="4" fill="#0E9F6E" /><text x="76" y="188" class="pt-lbl c-green-txt">50.7%</text>
-                <circle cx="508" cy="41.4" r="4.5" fill="#0E9F6E" /><text x="536" y="45" class="pt-lbl c-green-txt is-bold">94.2%</text>
+                <!-- Measured checkpoint dots (all 7 real git commits: v1, v4, v5, v6, v7, v8, v9) -->
+                <!-- Core 43 dots -->
+                <circle cx="64" cy="105.1" r="4.2" fill="#A6192E" />
+                <circle cx="188" cy="67.8" r="3.6" fill="#A6192E" />
+                <circle cx="258" cy="64.1" r="3.4" fill="#A6192E" />
+                <circle cx="328" cy="62.7" r="3.4" fill="#A6192E" />
+                <circle cx="398" cy="61.9" r="3.4" fill="#A6192E" />
+                <circle cx="468" cy="51.3" r="3.8" fill="#A6192E" />
+                <circle cx="538" cy="38.4" r="5.2" fill="#A6192E" />
+
+                <!-- All 103 dots -->
+                <circle cx="64" cy="205.0" r="4.2" fill="#1A56DB" />
+                <circle cx="188" cy="106.7" r="3.6" fill="#1A56DB" />
+                <circle cx="258" cy="104.1" r="3.4" fill="#1A56DB" />
+                <circle cx="328" cy="103.0" r="3.4" fill="#1A56DB" />
+                <circle cx="398" cy="79.7" r="3.8" fill="#1A56DB" />
+                <circle cx="468" cy="60.9" r="3.8" fill="#1A56DB" />
+                <circle cx="538" cy="51.1" r="5" fill="#1A56DB" />
+
+                <!-- Items Prec dots -->
+                <circle cx="64" cy="151.5" r="4" fill="#0E9F6E" />
+                <circle cx="188" cy="162.6" r="3.6" fill="#0E9F6E" />
+                <circle cx="258" cy="156.3" r="3.4" fill="#0E9F6E" />
+                <circle cx="328" cy="127.7" r="3.6" fill="#0E9F6E" />
+                <circle cx="398" cy="129.0" r="3.4" fill="#0E9F6E" />
+                <circle cx="468" cy="102.0" r="3.6" fill="#0E9F6E" />
+                <circle cx="538" cy="47.4" r="4.6" fill="#0E9F6E" />
+
+                <!-- Clean non-overlapping value labels -->
+                <!-- v1 -->
+                <text x="64" y="94" class="pt-lbl c-red-txt">72.4%</text>
+                <text x="64" y="140" class="pt-lbl c-green-txt">54.9%</text>
+                <text x="64" y="223" class="pt-lbl c-blue-txt">34.7%</text>
+
+                <!-- v4 -->
+                <text x="188" y="56" class="pt-lbl is-mid c-red-txt">86.5%</text>
+                <text x="200" y="122" class="pt-lbl is-mid c-blue-txt">71.8%</text>
+                <text x="188" y="179" class="pt-lbl is-mid c-green-txt">50.7%</text>
+
+                <!-- Key middle inflection points (v5 / v6 / v7 / v8) -->
+                <text x="258" y="53" class="pt-lbl is-mid c-red-txt">87.9%</text>
+                <text x="328" y="144" class="pt-lbl is-mid c-green-txt">63.9%</text>
+                <text x="398" y="96" class="pt-lbl is-mid c-blue-txt">82.0%</text>
+                <text x="468" y="40" class="pt-lbl is-mid c-red-txt">92.7%</text>
+                <text x="468" y="118" class="pt-lbl is-mid c-green-txt">73.6%</text>
+
+                <!-- v9 endpoints (staggered cleanly so 97.6 / 94.2 / 92.8 never collide) -->
+                <text x="538" y="24" class="pt-lbl c-red-txt is-bold">97.6%</text>
+                <text x="574" y="49" class="pt-lbl c-green-txt is-bold">94.2%</text>
+                <text x="538" y="69" class="pt-lbl c-blue-txt is-bold">92.8%</text>
               </svg>
             </div>
           </div>
@@ -977,6 +1045,6 @@
     </aside>
   </div>
 
-  <script src="/presentation.js?v=10"></script>
+  <script src="/presentation.js?v=11"></script>
 </body>
 </html>

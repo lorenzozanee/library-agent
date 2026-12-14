@@ -1110,6 +1110,11 @@ button, a { font-family: inherit; }
   animation: tabTimer5s 5s linear forwards;
 }
 
+.evo-stage-tabs.is-manual-locked .stage-tab.is-active::after {
+  animation: none;
+  transform: scaleX(1);
+}
+
 @keyframes tabTimer5s {
   from { transform: scaleX(0); }
   to { transform: scaleX(1); }
@@ -1213,7 +1218,34 @@ button, a { font-family: inherit; }
 .climb-svg { width: 100%; flex: 1; min-height: 0; }
 .grid-lines line { stroke: rgba(17, 18, 20, 0.08); stroke-width: 1; }
 .grid-lines text { font-size: 10px; fill: var(--ink-3); text-anchor: end; font-weight: 600; }
-.x-labels text { font-size: 11px; fill: var(--ink-2); text-anchor: middle; font-weight: 700; }
+.x-labels text { font-size: 11px; fill: var(--ink-1); text-anchor: middle; font-weight: 800; }
+.x-labels text.is-bridge-x { fill: var(--ink-3); font-weight: 700; }
+.x-sub-labels text { font-size: 9.2px; fill: var(--ink-3); text-anchor: middle; font-weight: 600; }
+
+.bridge-band {
+  fill: rgba(15, 23, 42, 0.035);
+  stroke: rgba(15, 23, 42, 0.09);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+.bridge-note {
+  font-size: 9.2px;
+  font-weight: 700;
+  fill: var(--ink-3);
+  text-anchor: middle;
+}
+.bridge-sub {
+  font-size: 8.6px;
+  font-weight: 600;
+  fill: #94A3B8;
+  text-anchor: middle;
+}
+.bridge-seg {
+  fill: none;
+  stroke-width: 2;
+  stroke-dasharray: 4 4;
+  opacity: 0.55;
+}
 
 .climb-line {
   fill: none;
@@ -1237,8 +1269,9 @@ button, a { font-family: inherit; }
 .c-blue-stroke { stroke: var(--blue); }
 .c-green-stroke { stroke: var(--green); stroke-dasharray: 6 4; animation: none !important; }
 
-.pt-lbl { font-size: 11px; font-weight: 700; text-anchor: middle; }
-.pt-lbl.is-bold { font-size: 12.5px; font-weight: 800; }
+.pt-lbl { font-size: 10.5px; font-weight: 700; text-anchor: middle; }
+.pt-lbl.is-mid { font-size: 9.5px; font-weight: 700; opacity: 0.9; }
+.pt-lbl.is-bold { font-size: 12px; font-weight: 800; }
 .c-red-txt { fill: var(--crimson); }
 .c-blue-txt { fill: var(--blue); }
 .c-green-txt { fill: var(--green); }
@@ -1667,6 +1700,7 @@ button, a { font-family: inherit; }
 .role-card.is-active[data-role="reader"]::after { background: var(--blue); }
 .role-card.is-active[data-role="librarian"]::after { background: var(--green); }
 .role-card.is-active[data-role="system"]::after { background: var(--crimson); }
+.role-col.is-manual-locked .role-card.is-active::after { display: none; }
 
 .role-card:hover { background: #fff; border-color: var(--line-strong); }
 

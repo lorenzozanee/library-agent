@@ -751,6 +751,7 @@
   const roiTabList = roiPhotoTabs ? Array.from(roiPhotoTabs.querySelectorAll(".stage-tab")) : [];
   let roiCurrentIdx = 0;
   let roiCycleTimer = null;
+  let roiManualLocked = false;
 
   function activateRoiTab(idx) {
     if (!roiTabList.length || !roiPhotoImg || !roiPhotoCap) return;
@@ -758,7 +759,7 @@
     roiTabList.forEach((el, i) => {
       el.classList.remove("is-active");
       if (i === roiCurrentIdx) {
-        // Force reflow so the 5s progress hairline restarts cleanly on re-click
+        // Force reflow so the 5s progress hairline restarts cleanly while auto-cycling
         void el.offsetWidth;
         el.classList.add("is-active");
         roiPhotoImg.src = el.getAttribute("data-img") || "";
@@ -769,7 +770,9 @@
 
   function scheduleNextRoiStep() {
     clearTimeout(roiCycleTimer);
+    if (roiManualLocked) return;
     roiCycleTimer = setTimeout(() => {
+      if (roiManualLocked) return;
       activateRoiTab(roiCurrentIdx + 1);
       scheduleNextRoiStep();
     }, 5000);
@@ -777,6 +780,7 @@
 
   function startRoiAutoCycle() {
     if (!roiTabList.length) return;
+    if (roiManualLocked) return;
     activateRoiTab(0);
     scheduleNextRoiStep();
   }
@@ -792,8 +796,10 @@
       if (!tab) return;
       const idx = roiTabList.indexOf(tab);
       if (idx === -1) return;
+      roiManualLocked = true;
+      stopRoiAutoCycle();
+      roiPhotoTabs.classList.add("is-manual-locked");
       activateRoiTab(idx);
-      scheduleNextRoiStep();
     });
   }
 
@@ -990,6 +996,7 @@
   const ALL_ROLES = ["reader", "librarian", "system"];
   let currentRole = "reader";
   let roleCycleTimer = null;
+  let roleManualLocked = false;
 
   function drawRoleToolConnectors(activeRole) {
     if (!agentMatrixLayout || !roleToolSvg || !roleSelector || !toolsGrid) return;
@@ -1083,7 +1090,9 @@
 
   function scheduleNextRole() {
     clearTimeout(roleCycleTimer);
+    if (roleManualLocked) return;
     roleCycleTimer = setTimeout(() => {
+      if (roleManualLocked) return;
       const idx = ALL_ROLES.indexOf(currentRole);
       const next = ALL_ROLES[(idx + 1) % ALL_ROLES.length] || "reader";
       selectRole(next);
@@ -1092,6 +1101,7 @@
   }
 
   function startRoleAutoCycle() {
+    if (roleManualLocked) return;
     selectRole("reader");
     scheduleNextRole();
   }
@@ -1105,8 +1115,10 @@
     roleSelector.addEventListener("click", (e) => {
       const card = e.target.closest(".role-card");
       if (!card) return;
+      roleManualLocked = true;
+      stopRoleAutoCycle();
+      roleSelector.classList.add("is-manual-locked");
       selectRole(card.getAttribute("data-role") || "reader");
-      scheduleNextRole();
     });
   }
 
