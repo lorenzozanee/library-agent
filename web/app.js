@@ -2491,6 +2491,12 @@
     if (strip) {
       strip.textContent = `自动附带上下文：路由 ${ctx.pageRoute} · 视图 ${ctx.activeView} · ${ctx.model} · 帧 ${ctx.frameTag} · 视口 ${ctx.viewport}`;
     }
+    const isTourPractice = Boolean(window.ZagentTour?.isOpen?.());
+    $("fbTourPracticeBanner")?.classList.toggle("hidden", !isTourPractice);
+    const submitBtnEl = $("btnSubmitFeedbackModal");
+    if (submitBtnEl) {
+      submitBtnEl.textContent = isTourPractice ? "完成引导演练提交" : "提交至自进化队列";
+    }
     syncFeedbackDraftUi();
     $("userFeedbackModal")?.classList.remove("hidden");
     syncModalScrollLock();
@@ -2606,6 +2612,22 @@
         return;
       }
       if (errEl) errEl.classList.add("hidden");
+      const isTourPractice = Boolean(window.ZagentTour?.isOpen?.());
+      if (isTourPractice) {
+        const attCnt = (state.fbAttachments || []).length;
+        closeUserFeedbackModal(true, { clearDraft: true });
+        notifyTour("feedback_submitted", {
+          feedbackId: "TOUR-PRACTICE",
+          category: state.fbCategory || "BUG",
+          attachmentsCount: attCnt,
+          practice: true,
+        });
+        showToast(
+          "✓ 已完成建议 / Bug 提交流程演练！（引导期间提交不会写入服务器自进化队列，正式反馈请在引导结束后使用）",
+          4200
+        );
+        return;
+      }
       const submitBtn = $("btnSubmitFeedbackModal");
       const cancelBtn = $("btnCancelFeedbackModal");
       const origLabel = submitBtn?.textContent || "提交至自进化队列";

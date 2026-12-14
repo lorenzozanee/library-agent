@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>交大主馆 C200 东区 · 自习座位智能感知与协同调度智能体</title>
   <script src="/theme-init.js?v=1"></script>
-  <link rel="stylesheet" href="/styles.css?v=34" />
+  <link rel="stylesheet" href="/styles.css?v=35" />
 </head>
 <body>
   <!-- Top Global Causal Replay Header -->
@@ -490,6 +490,9 @@
         <button class="icon-btn" id="btnCloseFeedbackModal" aria-label="关闭反馈弹窗">✕</button>
       </div>
       <form class="modal-body" id="userFeedbackForm" novalidate>
+        <div class="fb-tour-practice-banner hidden" id="fbTourPracticeBanner" role="status">
+          🧪 <strong>新手引导演练模式：</strong>本次提交仅用于完整体验反馈流程，<strong>不会写入服务器自进化队列</strong>；如需提交真实建议或 Bug，请在完成引导后再打开本窗口。
+        </div>
         <div>
           <span class="fp-field-label">反馈类型</span>
           <div class="fb-cat-group" id="fbCategoryGroup" role="radiogroup" aria-label="反馈类型">
@@ -586,7 +589,7 @@
   <!-- Transient Toast Feedback -->
   <div class="toast-banner hidden" id="toastBanner" role="status" aria-live="polite"></div>
 
-  <script src="/tour.js?v=9"></script>
-  <script src="/app.js?v=43"></script>
+  <script src="/tour.js?v=10"></script>
+  <script src="/app.js?v=44"></script>
 </body>
 </html>

@@ -1700,7 +1700,7 @@
           : "👆 点击切换日夜间主题",
         actionPrompt: showFeedback
           ? complex
-            ? "请先点击 🌙/☀️ 切换一次日夜间模式，再点击「提建议 / 报 Bug」填写并真实提交一条建议或 Bug"
+            ? "请先点击 🌙/☀️ 切换一次日夜间模式，再点击「提建议 / 报 Bug」填写并提交一次演练反馈（不会写入真实自进化队列）"
             : "请点击高亮区里的日/夜间图标体验主题切换（也可以了解「提建议 / 报 Bug」入口）"
           : "请点击高亮区里的 🌙/☀️ 图标体验主题切换，然后点击「完成引导 ✓」",
         doneText: "🎉 全站所有功能已完整体验完毕！点击「完成引导 ✓」自由探索系统吧",
@@ -1714,9 +1714,9 @@
           ...(showFeedback
             ? [
                 {
-                  label: complex ? "真实提交一条建议 / Bug（必做）" : "「提建议 / 报 Bug」自进化通道",
+                  label: complex ? "体验提交一条建议 / Bug（引导演练不入库）" : "「提建议 / 报 Bug」自进化通道",
                   desc: complex
-                    ? "点击 `提建议 / 报 Bug`，填写体验感受、建议或发现的 Bug 并点击`提交至自进化队列`真实入库。"
+                    ? "点击 `提建议 / 报 Bug`，填写任意内容并点击提交体验完整流程（引导期间提交`不会写入服务器自进化队列`）。"
                     : "点击 `提建议 / 报 Bug` 支持粘贴或上传截图反馈建议，纳入系统版本自进化闭环。",
                   focusSelector: "#btnOpenFeedback",
                 },
@@ -1741,7 +1741,7 @@
           if (showFeedback && isElementVisible(document.getElementById("btnOpenFeedback"))) {
             tasks.push({
               id: "submit_feedback",
-              label: "打开「提建议 / 报 Bug」并真实提交一条建议或 Bug",
+              label: "打开「提建议 / 报 Bug」填写并完成一次提交演练（不写入自进化队列）",
               done: Boolean(bag.feedbackSubmitted),
               focusSelector: "#btnOpenFeedback",
             });
@@ -3233,7 +3233,9 @@
       if (step.id === "utilities" && complex) {
         ensureTaskBag("utilities").feedbackSubmitted = true;
         syncStepCompletion(step, currentIdx, {
-          customMsg: "✓ 已真实提交反馈至系统自进化队列！",
+          customMsg: detail.practice
+            ? "✓ 已完成建议 / Bug 提交流程演练（引导期间不写入自进化队列）！"
+            : "✓ 已提交反馈至系统自进化队列！",
         });
       }
       return;
