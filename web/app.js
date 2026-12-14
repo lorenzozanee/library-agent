@@ -318,6 +318,16 @@
     }
   }
 
+  let lastTourSettingsSig = null;
+
+  function computeSettingsSig(ss) {
+    if (!ss || typeof ss !== "object") return "";
+    return Object.keys(ss)
+      .sort()
+      .map((k) => `${k}=${JSON.stringify(ss[k])}`)
+      .join("|");
+  }
+
   function applySiteSettings() {
     const toggle = (el, visible) => {
       if (!el) return;
@@ -354,10 +364,17 @@
         });
       }
     }
-    try {
-      window.ZagentTour?.onSiteSettingsChanged?.();
-    } catch {
-      // Ignore tour refresh errors
+    const curSig = computeSettingsSig(state.snap?.site_settings || state.meta?.site_settings);
+    if (curSig !== lastTourSettingsSig) {
+      const hadPrev = lastTourSettingsSig !== null;
+      lastTourSettingsSig = curSig;
+      if (hadPrev) {
+        try {
+          window.ZagentTour?.onSiteSettingsChanged?.();
+        } catch {
+          // Ignore tour refresh errors
+        }
+      }
     }
   }
 
@@ -4424,6 +4441,7 @@
       getLibrarianTab: () => ($("ltabOps")?.classList.contains("active") ? "ops" : "tickets"),
       getKpiSnapshot: () => extractKpiSnapshot(state.snap),
       isPlaying: () => Boolean(state.playing),
+      startPlay: () => startPlay(),
       stopPlay: () => stopPlay(),
       jumpToPos: (pos) => jumpTo(pos, "tour"),
       getSiteSetting: (key, fallback = true) => {

@@ -4474,12 +4474,12 @@ html[data-theme="dark"] .student-report-thumb {
   line-height: 1.42;
 }
 
-/* Compact corner bar when user opens a live sub-modal (seat detail, booking map, video, feedback) */
+/* Compact top corner bar when user opens a live sub-modal (seat detail, booking map, video, feedback) — never overlaps bottom modal Submit buttons */
 .tour-popover.is-modal-compact {
-  width: 340px;
+  width: 360px;
   max-width: calc(100vw - 24px);
-  padding: 11px 13px;
-  gap: 8px;
+  padding: 9px 12px;
+  gap: 6px;
 }
 
 .tour-popover.is-modal-compact .tour-pop-body,
@@ -4490,6 +4490,23 @@ html[data-theme="dark"] .student-report-thumb {
 .tour-popover.is-modal-compact .tour-pop-foot {
   padding-top: 2px;
   border-top: none;
+}
+
+@media (max-width: 767px) {
+  .tour-popover.is-modal-compact {
+    width: auto;
+    max-width: none;
+    padding: 7px 10px;
+    gap: 5px;
+    border-radius: 12px;
+  }
+  .tour-popover.is-modal-compact .tour-action-banner {
+    padding: 5px 8px;
+    font-size: 11px;
+  }
+  .tour-popover.is-modal-compact .tour-pop-foot {
+    padding-top: 0;
+  }
 }
 
 @keyframes tourPopIn {
@@ -5042,6 +5059,10 @@ html[data-theme="dark"] .tour-dot.active {
 }
 
 /* ==================== Complex Mode Onboarding Tour Additions ==================== */
+body.tour-has-elevated-kpi .topbar {
+  z-index: 69;
+}
+
 .tour-kpi-elevate {
   position: relative !important;
   z-index: 68 !important;

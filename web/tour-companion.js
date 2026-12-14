@@ -72,10 +72,11 @@
 
   function shouldRunCompanion(prog) {
     if (!prog) return false;
+    if (prog.mode !== "complex" || !prog.committed) return false;
+    if (prog.activeStepId !== "our-workbench") return false;
     const status = readTourDoneStatus();
     if (status === "completed" || status === "skipped") return false;
-    if (prog.mode !== "complex" || !prog.committed) return false;
-    return prog.activeStepId === "our-workbench";
+    return true;
   }
 
   function detectPageKind() {
@@ -115,12 +116,27 @@
   let reportScrollPct = 0;
   let destroyed = false;
 
-  // Verify live server setting in background: if admin switched to Easy Mode, hide companion
+  let evoReportsEntryEnabled = true;
+  let serverReportsMeta = null; // null = not yet fetched; array = real unfiltered list from /api/evolution/reports
+
+  // Verify live server setting in background: if admin switched to Easy Mode, hide companion;
+  // if show_evolution_reports_entry is disabled, exempt /evolution sub-tasks to avoid deadlocks.
   fetch("/api/settings/public", { credentials: "same-origin", cache: "no-store" })
     .then((r) => (r.ok ? r.json() : null))
     .then((data) => {
-      if (data?.settings?.tour_mode === "easy") {
+      const s = data?.settings || {};
+      if (s.tour_mode === "easy") {
         teardown();
+        return;
+      }
+      if (s.show_evolution_reports_entry === false) {
+        evoReportsEntryEnabled = false;
+        commitProgress((st) => {
+          st.visitedEvolution = true;
+          st.readRequiredReport = true;
+          st.readOtherReport = true;
+        });
+        renderHud();
       }
     })
     .catch(() => {});
@@ -177,14 +193,32 @@
     });
   }
 
+  function applyUnfilteredArchiveFallbacks(reports) {
+    if (!Array.isArray(reports)) return;
+    serverReportsMeta = reports;
+    const filenames = reports.map((r) => String(r?.filename || "")).filter(Boolean);
+    const hasRequired = filenames.includes(REQUIRED_REPORT_FILE);
+    const otherCount = filenames.filter((f) => f !== REQUIRED_REPORT_FILE).length;
+    let mutated = false;
+    commitProgress((st) => {
+      if (!hasRequired && !st.readRequiredReport) {
+        st.readRequiredReport = true;
+        mutated = true;
+      }
+      if (otherCount === 0 && !st.readOtherReport) {
+        st.readOtherReport = true;
+        st.otherReportName = "(无其他报告自动免除)";
+        mutated = true;
+      }
+    });
+    if (mutated) renderHud();
+  }
+
   function decorateEvolutionList(st) {
     const listEl = document.getElementById("reportList");
     if (!listEl) return;
     const cards = listEl.querySelectorAll("article.report-card");
     if (!cards.length) return;
-
-    let otherAvailable = 0;
-    let requiredFound = false;
 
     cards.forEach((card) => {
       const link = card.querySelector('a[href*="/evolution/"]');
@@ -192,8 +226,6 @@
       const m = href.match(/\/evolution\/([^?#]+)/);
       const fname = m ? decodeURIComponent(m[1]) : "";
       const isReq = fname === REQUIRED_REPORT_FILE;
-      if (isReq) requiredFound = true;
-      else if (fname) otherAvailable += 1;
 
       card.classList.remove("ztc-target-glow", "ztc-target-glow-ok");
       const titleEl = card.querySelector(".report-title");
@@ -227,20 +259,6 @@
         pill.remove();
       }
     });
-
-    // Zero-deadlock fallback only if server genuinely has no matching report files at all
-    if (cards.length > 0 && !requiredFound && !st.readRequiredReport) {
-      commitProgress((s) => {
-        s.readRequiredReport = true;
-      });
-      renderHud();
-    } else if (cards.length > 0 && otherAvailable === 0 && !st.readOtherReport) {
-      commitProgress((s) => {
-        s.readOtherReport = true;
-        s.otherReportName = "(无其他报告自动免除)";
-      });
-      renderHud();
-    }
   }
 
   function applyPageHighlights(st) {
@@ -320,7 +338,7 @@
     let progressDone = false;
 
     if (allDone) {
-      statusText = "🎉 第 8 步自进化闭环已全部体验完成！请返回馆员工作台 (/staff) 自动进入第 9 步。";
+      statusText = "🎉 自进化闭环已全部体验完成！请返回馆员工作台 (/staff) 自动进入下一步引导。";
     } else if (page.kind === "our") {
       if (!st.ourDone) {
         statusText = "请先在 /our 页面浏览并点击操作（切换频道/筛选/搜索/查看图片）满 5 秒。";
@@ -369,9 +387,9 @@
     const reqHref = `/evolution/${encodeURIComponent(REQUIRED_REPORT_FILE)}`;
     let actionsHtml = "";
     if (allDone) {
-      actionsHtml = `<a href="/staff" class="ztc-cta is-success">🎉 返回馆员工作台 (/staff) 继续第 9 步 →</a>`;
+      actionsHtml = `<a href="/staff" class="ztc-cta is-success">🎉 返回馆员工作台 (/staff) 继续下一步引导 →</a>`;
     } else if (page.kind === "our") {
-      if (st.ourDone) {
+      if (st.ourDone && evoReportsEntryEnabled) {
         actionsHtml = `<a href="/evolution" class="ztc-cta">前往自进化报告 (/evolution) →</a>`;
       }
     } else if (page.kind === "evolution_index") {
@@ -402,36 +420,43 @@
         title: "1. 在 /our 页面浏览并操作 5 秒以上",
         sub: ourSub,
       },
-      {
-        done: st.visitedEvolution,
-        active: page.kind === "our" && st.ourDone && !st.visitedEvolution,
-        title: "2. 进入自进化报告索引页面 (/evolution)",
-        sub: st.visitedEvolution ? "已进入自进化报告索引" : "点击顶栏「自进化报告 (/evolution)」进入",
-      },
-      {
-        done: st.readRequiredReport,
-        active: (page.kind === "evolution_index" || isCurrentReq) && !st.readRequiredReport,
-        title: "3. 划底观看《ROI v4→v9 全链路演进专题报告》",
-        sub: st.readRequiredReport
-          ? "已阅读至页面底部"
-          : `必看文件：${REQUIRED_REPORT_FILE}`,
-      },
-      {
-        done: st.readOtherReport,
-        active:
-          (page.kind === "evolution_index" && st.readRequiredReport && !st.readOtherReport) ||
-          (isCurrentOther && !st.readOtherReport),
-        title: "4. 划底观看任意另一份自进化报告",
-        sub: st.readOtherReport
-          ? `已划底阅读：${st.otherReportName || "另一份报告"}`
-          : "在 /evolution 中任意点击其他报告并划到底部",
-      },
+      ...(evoReportsEntryEnabled
+        ? [
+            {
+              done: st.visitedEvolution,
+              active: page.kind === "our" && st.ourDone && !st.visitedEvolution,
+              title: "2. 进入自进化报告索引页面 (/evolution)",
+              sub: st.visitedEvolution ? "已进入自进化报告索引" : "点击顶栏「自进化报告 (/evolution)」进入",
+            },
+            {
+              done: st.readRequiredReport,
+              active: (page.kind === "evolution_index" || isCurrentReq) && !st.readRequiredReport,
+              title: "3. 划底观看《ROI v4→v9 全链路演进专题报告》",
+              sub: st.readRequiredReport
+                ? "已阅读至页面底部"
+                : `必看文件：${REQUIRED_REPORT_FILE}`,
+            },
+            {
+              done: st.readOtherReport,
+              active:
+                (page.kind === "evolution_index" && st.readRequiredReport && !st.readOtherReport) ||
+                (isCurrentOther && !st.readOtherReport),
+              title: "4. 划底观看任意另一份自进化报告",
+              sub: st.readOtherReport
+                ? `已划底阅读：${st.otherReportName || "另一份报告"}`
+                : "在 /evolution 中任意点击其他报告并划到底部",
+            },
+          ]
+        : []),
     ];
+
+    const totalItems = items.length;
+    const completedItems = items.filter((it) => it.done).length;
 
     el.innerHTML = `
       <div class="ztc-head">
         <div class="ztc-head-left">
-          <span class="ztc-badge">引导第 8 步 · ${doneCount}/4</span>
+          <span class="ztc-badge">跨页实操 · ${completedItems}/${totalItems}</span>
           <span class="ztc-head-title">${allDone ? "可返回 /staff 继续" : "自进化闭环实操"}</span>
         </div>
         <button type="button" class="ztc-toggle-btn" id="ztcToggleBtn">${collapsed ? "展开进度" : "收起"}</button>
@@ -545,6 +570,16 @@
       st.visitedEvolution = true;
     });
     renderHud();
+
+    // Fetch unfiltered archive list from server for zero-deadlock check (immune to search box filtering)
+    fetch("/api/evolution/reports", { credentials: "same-origin", cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!destroyed && Array.isArray(data?.reports)) {
+          applyUnfilteredArchiveFallbacks(data.reports);
+        }
+      })
+      .catch(() => {});
 
     const listEl = document.getElementById("reportList");
     if (listEl) {

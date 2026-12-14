@@ -104,6 +104,14 @@
     }
   }
 
+  function clearTourStorage() {
+    try {
+      window.localStorage?.removeItem(TOUR_STORAGE_KEY);
+    } catch {
+      // Ignore private mode / quota errors
+    }
+  }
+
   function hasForceQueryParam() {
     try {
       const sp = new URLSearchParams(window.location.search || "");
@@ -125,6 +133,9 @@
     const ourDone = Boolean(
       bag.ourDone || (Number(bag.ourActiveMs || 0) >= 5000 && Number(bag.ourInteractions || 0) >= 1)
     );
+    if (!settingOn("show_evolution_reports_entry", true)) {
+      return ourDone;
+    }
     return Boolean(ourDone && bag.visitedEvolution && bag.readRequiredReport && bag.readOtherReport);
   }
 
@@ -142,6 +153,7 @@
           maxUnlockedIdx: Math.max(currentIdx, maxUnlockedIdx),
           done: Array.from(completedStepIds),
           stepTasks: stepTaskState,
+          savedView: savedView || null,
           total: steps.length,
           saved_at: Date.now(),
         })
@@ -173,6 +185,8 @@
         done: Array.isArray(parsed.done) ? parsed.done.map(String) : [],
         stepTasks:
           parsed.stepTasks && typeof parsed.stepTasks === "object" ? parsed.stepTasks : {},
+        savedView:
+          parsed.savedView && typeof parsed.savedView === "object" ? parsed.savedView : null,
         ourStepReadyForStep9: Boolean(parsed.ourStepReadyForStep9),
       };
     } catch {
@@ -222,6 +236,7 @@
   function clearElevatedElements() {
     activeElevatedEls.forEach((el) => el.classList.remove("tour-kpi-elevate"));
     activeElevatedEls = [];
+    document.body.classList.remove("tour-has-elevated-kpi");
   }
 
   function applyElevatedElements(step) {
@@ -239,6 +254,9 @@
         // Ignore invalid selector
       }
     });
+    if (activeElevatedEls.length > 0) {
+      document.body.classList.add("tour-has-elevated-kpi");
+    }
   }
 
   function applySubHighlights(step) {
@@ -395,6 +413,7 @@
   }
 
   function buildSteps() {
+    const complex = isComplexMode();
     const mobile = isMobileViewport();
     const showFeedback = settingOn("show_feedback_entry", true);
     const showHighlights = settingOn("show_timeline_highlights", true);
@@ -404,11 +423,14 @@
     const showThresholds = settingOn("show_threshold_controls", true);
     const showLocate = settingOn("show_locate_seat_btn", true);
     const showRealEnv = settingOn("show_real_env_assumption", true);
+    const showEvoReports = settingOn("show_evolution_reports_entry", true);
 
     const step4Items = [
       {
-        label: "自适应局部放大（3 处）",
-        desc: "点击`实景画面`中任意 `3 个不同位置`，按景深自动放大细节，再次点击或按 `Esc` 复原。",
+        label: complex ? "自适应局部放大（3 处）" : "自适应局部放大",
+        desc: complex
+          ? "在`实景画面`中任意选择 `3 个不同位置`（PC 单击 / 触屏双击）放大细节，再次点击或按 `Esc` 复原。"
+          : "点击`实景画面`任意座位（PC 单击 / 触屏双击），系统按景深自动放大细节，再次点击或按 `Esc` 复原。",
         focusSelector: "#cameraStage",
       },
       {
@@ -435,8 +457,10 @@
         focusSelector: "#floorplanGrid",
       },
       {
-        label: "点开 2 个不同座位查轨迹",
-        desc: "依次点击高亮区中 `2 个不同座位格子`，弹出当日可见预约排期（`booked_slots`）与近期逐帧变化。",
+        label: complex ? "点开 2 个不同座位查轨迹" : "点击任意座位查轨迹",
+        desc: complex
+          ? "依次点击高亮区中 `2 个不同座位格子`，弹出当日可见预约排期（`booked_slots`）与近期逐帧变化。"
+          : "点击高亮区中任意一个`座位格子`，弹出当日可见预约排期（`booked_slots`）与近期逐帧变化。",
         focusSelector: "#floorplanGrid .seat-cell",
       },
     ];
@@ -514,17 +538,21 @@
         items: [
           {
             label: "馆员全景监控台（/staff）",
-            desc: "切换`视觉档位`观察四维 KPI、播放`因果时间轴` ≥20 帧、放大`实景 3 处`、点开 `2 个平面图座位`、调阈值核验`工单`、体验`运维问答`与`/our`自进化报告。",
+            desc: complex
+              ? "切换`视觉档位`观察四维 KPI、播放`因果时间轴` ≥20 帧、放大`实景 3 处`、点开 `2 个平面图座位`、调阈值核验`工单`、体验`运维问答`与`/our`自进化报告。"
+              : "切换`视觉档位`、操控`因果时间轴`、体验`实景放大`、点击 `108 座平面图`、核验`工单`与`运维问答`。",
           },
           {
             label: "读者找座与信息中心（/reader）",
-            desc: "完整体验`智能找座`、`仿交我办选座图`、`设施报修`、`真实环境假设`、`单向温和提醒`与真实提交`建议/Bug`。",
+            desc: complex
+              ? "完整体验`智能找座`、`仿交我办选座图`、`设施报修`、`真实环境假设`、`单向温和提醒`与真实提交`建议/Bug`。"
+              : "自然语言`智能找座`、展开`仿交我办选座图`、`设施报修`派单与`单向温和提醒`。",
           },
           {
-            label: "引导模式说明",
-            desc: isComplexMode()
+            label: complex ? "引导模式说明" : "随时退出与重看",
+            desc: complex
               ? "当前为`完整实操模式`：点击开始后将逐项体验系统全部展示功能，除本步外后续禁止跳过，中途关闭网页再打开会自动续接进度。"
-              : "当前为`轻松引导模式`：每一步均支持直接实操或点 `下一步 →` 跳过；按 `Esc` 退出，随时点顶栏 `?` 重新打开。",
+              : "每一步均支持直接实操或点 `下一步 →` 跳过；按 `Esc` 退出，随时点顶栏 `?` 重新打开。",
           },
         ],
       },
@@ -618,9 +646,12 @@
         id: "timeline",
         stepLabel: "因果回放",
         badge: "实操 2 · 因果回放",
-        title: "操控时间轴、播放全天 ≥20 帧并观察全景与 KPI 变化",
-        summary:
-          "基于 2026-10-29 主馆 C200 东区 175 帧全天实景（每 5 分钟一帧）。请完整体验播放全天（至少观看 20 帧实景画面与平面图动态演化）、逐帧/倍速、拖动进度条与高光节点，观察不同时间切片四维 KPI 变化。",
+        title: complex
+          ? "操控时间轴、播放全天 ≥20 帧并观察全景与 KPI 变化"
+          : "操控全天实景时间轴与高光剧本",
+        summary: complex
+          ? "基于 2026-10-29 主馆 C200 东区 175 帧全天实景（每 5 分钟一帧）。请完整体验播放全天（至少观看 20 帧实景画面与平面图动态演化）、逐帧/倍速、拖动进度条与高光节点，观察不同时间切片四维 KPI 变化。"
+          : "基于 2026-10-29 主馆 C200 东区 175 帧全天实景（每 5 分钟一帧），严格因果推演、零未来数据泄露。",
         target: ".timeline-bar",
         subTargets: showHighlights
           ? ["#btnPlay", "#speedSelect", "#frameSlider", "#highlightsStrip"]
@@ -628,23 +659,39 @@
         elevateSelectors: ["#kpiRibbon"],
         view: { mode: "staff", mobileTab: "camera" },
         prefer: "bottom",
-        targetTag: "👆 播放全天 ≥20 帧并体验倍速 / 滑块 / 高光节点",
-        actionPrompt: showHighlights
-          ? "请点击「▶ 播放全天」观看至少 20 帧实景与平面图变化（可调 4x 加速），并体验逐帧/倍速、拖动进度条与高光剧本"
-          : "请点击「▶ 播放全天」观看至少 20 帧实景与平面图变化（可调 4x 加速），并体验逐帧/倍速与拖动进度条",
-        doneText: "已完整体验全天因果回放并观察不同时间切片四维 KPI 变化！点击「下一步 →」继续",
+        targetTag: complex
+          ? "👆 播放全天 ≥20 帧并体验倍速 / 滑块 / 高光节点"
+          : showHighlights
+          ? "👆 点高光节点或播放/拖动进度条"
+          : "👆 点播放或拖动时间轴",
+        actionPrompt: complex
+          ? showHighlights
+            ? "请点击「▶ 播放全天」观看至少 20 帧实景与平面图变化（可调 4x 加速），并体验逐帧/倍速、拖动进度条与高光剧本"
+            : "请点击「▶ 播放全天」观看至少 20 帧实景与平面图变化（可调 4x 加速），并体验逐帧/倍速与拖动进度条"
+          : showHighlights
+          ? "请点击右侧任意高光剧本（如「14:45 下午高峰」），或点击「▶ 播放全天」/ 拖动进度条"
+          : "请点击「▶ 播放全天」、切帧按钮或拖动时间轴进度条",
+        doneText: complex
+          ? "已完整体验全天因果回放并观察不同时间切片四维 KPI 变化！点击「下一步 →」继续"
+          : "已触发全天因果时间轴！画面与四维 KPI 已同步更新",
         autoAdvanceMs: 1200,
         items: [
           {
-            label: "播放全天 ≥20 帧（实时观摩画面与平面图）",
-            desc: "点击 `▶ 播放全天` 后遮罩会自动收起，让你清晰观察`实景感知画面`、`108 座平面图`与`四维 KPI`连续演化（可切 `4x` 加速）。",
+            label: complex ? "播放全天 ≥20 帧（实时观摩画面与平面图）" : "播放与倍速控制",
+            desc: complex
+              ? "点击 `▶ 播放全天` 后遮罩会自动收起，让你清晰观察`实景感知画面`、`108 座平面图`与`四维 KPI`连续演化（可切 `4x` 加速）。"
+              : "点击 `▶ 播放全天`、`◀ / ▶` 逐帧切换或调节 `1x / 2x / 4x` 倍速与拖动进度条。",
             focusSelector: "#btnPlay",
           },
-          {
-            label: "逐帧微调、倍速与进度条切片",
-            desc: "体验 `◀ / ▶` 或 `1x / 2x / 4x` 倍速，并拖动时间轴滑块对比不同时间切片的`预约率 / 精度 / 工单 / 提醒`变化。",
-            focusSelector: "#frameSlider",
-          },
+          ...(complex
+            ? [
+                {
+                  label: "逐帧微调、倍速与进度条切片",
+                  desc: "体验 `◀ / ▶` 或 `1x / 2x / 4x` 倍速，并拖动时间轴滑块对比不同时间切片的`预约率 / 精度 / 工单 / 提醒`变化。",
+                  focusSelector: "#frameSlider",
+                },
+              ]
+            : []),
           ...(showHighlights
             ? [
                 {
@@ -761,9 +808,10 @@
         id: "camera",
         stepLabel: "实景感知",
         badge: "实操 3 · 实景感知",
-        title: "实景画面自适应放大（3 处）与叠加层全体验",
-        summary:
-          "实时叠加全区座位 ROI、检测框与异常告警。请在画面中点击放大至少 3 个不同位置，并体验 ROI、检测框、画面源与评测对比条。",
+        title: complex ? "实景画面自适应放大（3 处）与叠加层全体验" : "实景画面自适应放大与叠加层",
+        summary: complex
+          ? "实时叠加全区座位 ROI、检测框与异常告警。请在画面中点击放大至少 3 个不同位置（PC 单击 / 触屏双击），并体验 ROI、检测框、画面源与评测对比条。"
+          : "实时叠加全区座位 ROI、检测框与异常告警，并支持按景深对远近排座位自适应局部放大核验。",
         target: ".panel-camera",
         subTargets: [
           ...(showImgSrc ? ["#imageSourceSwitch"] : []),
@@ -773,9 +821,13 @@
         ],
         view: { mode: "staff", mobileTab: "camera" },
         prefer: "right",
-        targetTag: "👆 在实景图点击放大 3 个不同位置并体验叠加开关",
-        actionPrompt: "请在实景画面中依次点击放大 3 个不同位置，并体验右上角开关及底部评测对比条",
-        doneText: "已完整体验实景画面 3 处自适应放大与全部叠加控制！点击「下一步 →」继续",
+        targetTag: complex ? "👆 在实景图放大 3 个不同位置并体验叠加开关" : "👆 点击画面放大，或点右上角开关",
+        actionPrompt: complex
+          ? "请在实景画面中依次放大 3 个不同位置（PC 单击 / 触屏双击），并体验右上角开关及底部评测对比条"
+          : "请直接点击高亮实景画面中的任意座位放大细节，或切换右上角 ROI / 检测框开关",
+        doneText: complex
+          ? "已完整体验实景画面 3 处自适应放大与全部叠加控制！点击「下一步 →」继续"
+          : "很棒！你可以继续缩放观察，看完点击「下一步 →」",
         autoAdvanceMs: 0,
         items: step4Items,
         getComplexTasks: () => {
@@ -861,25 +913,29 @@
           document.getElementById("imageSourceSwitch")?.addEventListener(
             "click",
             (e) => {
-              if (!e.target?.closest?.(".seg-btn")) return;
+              const btn = e.target?.closest?.(".seg-btn");
+              if (!btn) return;
               if (!isComplexMode()) {
                 onDone("已切换画面源版本！");
                 return;
               }
+              if (btn.classList.contains("active")) return;
               ensureTaskBag("camera").switchImgSrc = true;
               syncStepCompletion(steps[currentIdx], currentIdx);
             },
-            { signal }
+            { signal, capture: true }
           );
           document.getElementById("modelBenchStrip")?.addEventListener(
             "click",
             (e) => {
-              if (!e.target?.closest?.(".bench-pill")) return;
+              const btn = e.target?.closest?.(".bench-pill");
+              if (!btn) return;
               if (!isComplexMode()) return;
+              if (btn.classList.contains("active")) return;
               ensureTaskBag("camera").benchStrip = true;
               syncStepCompletion(steps[currentIdx], currentIdx);
             },
-            { signal }
+            { signal, capture: true }
           );
         },
       },
@@ -887,16 +943,21 @@
         id: "floorplan",
         stepLabel: "108 座平面图",
         badge: "实操 4 · 108 座平面图",
-        title: "点击 108 座实时态势平面图点开 2 个不同座位",
-        summary:
-          "将实景视觉感知与交我办预约态融合渲染到 108 座平面图，请在平面图中点开 2 个不同座位查看当日预约排期与逐帧状态轨迹。",
+        title: complex ? "点击 108 座实时态势平面图点开 2 个不同座位" : "点击 108 座实时态势平面图查轨迹",
+        summary: complex
+          ? "将实景视觉感知与交我办预约态融合渲染到 108 座平面图，请在平面图中点开 2 个不同座位查看当日预约排期与逐帧状态轨迹。"
+          : "将实景视觉感知与交我办预约态融合渲染到 108 座平面图，点任意座位可下钻完整当日排期与逐帧轨迹。",
         target: ".panel-floorplan",
         subTargets: ["#floorplanGrid"],
         view: { mode: "staff", mobileTab: "camera" },
         prefer: "right",
-        targetTag: "👆 依次点开 2 个不同座位格子查看详情",
-        actionPrompt: "请在高亮平面图中依次点击打开 2 个不同座位，浏览当日排期与逐帧轨迹",
-        doneText: "已点开 2 个不同座位的详情与轨迹！点击「下一步 →」继续",
+        targetTag: complex ? "👆 依次点开 2 个不同座位格子查看详情" : "👆 点击任意一个座位格子",
+        actionPrompt: complex
+          ? "请在高亮平面图中依次点击打开 2 个不同座位，浏览当日排期与逐帧轨迹"
+          : "请在高亮平面图中任意点击一个座位，查看它的当日排期与状态轨迹",
+        doneText: complex
+          ? "已点开 2 个不同座位的详情与轨迹！点击「下一步 →」继续"
+          : "已打开单座详情弹窗！浏览完可直接点「下一步 →」",
         autoAdvanceMs: 0,
         items: step5Items,
         getComplexTasks: () => {
@@ -930,9 +991,12 @@
         id: "tickets",
         stepLabel: "馆员工单终审",
         badge: "实操 5 · 馆员工单终审",
-        title: "调整预警阈值观察真实变化 & 体验馆员工单全功能",
-        summary:
-          "智能体只负责感知预警与证据留存，绝不自动扣分或强行释座；请展开自定义预警阈值并修改重算，亲眼观察工单数与信息中心提醒数的实际变化，再体验筛选、定位与可撤回终审。",
+        title: complex
+          ? "调整预警阈值观察真实变化 & 体验馆员工单全功能"
+          : "馆员预警核验工单（人机协同）",
+        summary: complex
+          ? "智能体只负责感知预警与证据留存，绝不自动扣分或强行释座；请展开自定义预警阈值并修改重算，亲眼观察工单数与信息中心提醒数的实际变化，再体验筛选、定位与可撤回终审。"
+          : "智能体只负责感知预警与证据留存，绝不自动扣分或强行释座；最终核验处置权 100% 归管理员。",
         target: ".panel-librarian",
         subTargets: [
           ...(showThresholds ? ["#btnToggleThresholds", "#thresholdBox"] : []),
@@ -942,14 +1006,26 @@
         elevateSelectors: ["#kpiRibbon"],
         view: { mode: "staff", mobileTab: "librarian", librarianTab: "tickets" },
         prefer: "left",
-        targetTag: "👆 调整阈值并重算，体验筛选、定位与可撤回审单",
-        actionPrompt: showThresholds
-          ? "请展开「自定义 ▾」修改预警阈值并点击「应用并重算」观察工单与提醒数变化，同时体验工单筛选、定位/轨迹与人工终审"
-          : "请体验工单筛选标签、工单定位/看轨迹与可撤回人工终审操作",
-        doneText: "已完整体验预警阈值实时重算与馆员核验闭环！点击「下一步 →」继续",
+        targetTag: complex
+          ? "👆 调整阈值并重算，体验筛选、定位与可撤回审单"
+          : "👆 试试筛工单、调阈值或点「定位座位」",
+        actionPrompt: complex
+          ? showThresholds
+            ? "请展开「自定义 ▾」修改预警阈值并点击「应用并重算」观察工单与提醒数变化，同时体验工单筛选、定位/轨迹与人工终审"
+            : "请体验工单筛选标签、工单定位/看轨迹与可撤回人工终审操作"
+          : showThresholds
+          ? "请点击筛选标签（如「全部」）、展开「自定义」阈值，或点击工单「定位座位 / 看轨迹」"
+          : "请点击筛选标签（如「全部」/「宽限观察」），或点击工单上的「定位座位 / 看轨迹」",
+        doneText: complex
+          ? "已完整体验预警阈值实时重算与馆员核验闭环！点击「下一步 →」继续"
+          : "已体验馆员核验工作流！准备好后点击「下一步 →」",
         autoAdvanceMs: 0,
         items: step6Items,
         onEnter: () => {
+          const bag = ensureTaskBag("tickets");
+          if (bag.lastDiff && !step6ThresholdDiff) {
+            step6ThresholdDiff = bag.lastDiff;
+          }
           const snap = bridge?.getKpiSnapshot?.();
           if (isComplexMode() && snap && (snap.totalTickets === 0 || snap.remindersSent === 0)) {
             // Jump to 14:50 afternoon peak so pending tickets, grace tickets & reminders are all active
@@ -958,6 +1034,10 @@
         },
         getComplexTasks: () => {
           const bag = ensureTaskBag("tickets");
+          const snap = bridge?.getKpiSnapshot?.();
+          const hasAnyTickets =
+            (snap ? snap.totalTickets > 0 : false) ||
+            document.querySelectorAll("#ticketList .ticket-card").length > 0;
           const tasks = [];
           if (showThresholds && isElementVisible(document.getElementById("thresholdBox"))) {
             tasks.push({
@@ -969,21 +1049,23 @@
           }
           tasks.push({
             id: "ticket_filter",
-            label: "点击筛选标签（宽限观察 / 已处置 / 全部）切换查看工单队列",
+            label: "点击其他筛选标签（宽限观察 / 已处置 / 全部）切换查看工单队列",
             done: Boolean(bag.filterSwitched),
             focusSelector: "#ticketFilterBar",
           });
-          tasks.push({
-            id: "ticket_locate_inspect",
-            label: showLocate
-              ? "点击工单上的「定位座位」或「看轨迹」查看平面图高亮与实景放大"
-              : "点击工单上的「看轨迹」或证据原图核验座位状态",
-            done: Boolean(bag.locateOrInspect),
-            focusSelector: "#ticketList",
-          });
+          if (hasAnyTickets || bag.locateOrInspect) {
+            tasks.push({
+              id: "ticket_locate_inspect",
+              label: showLocate
+                ? "点击工单上的「定位座位」或「看轨迹」/ 证据原图查看平面图高亮与实景放大"
+                : "点击工单上的「看轨迹」或证据原图核验座位状态",
+              done: Boolean(bag.locateOrInspect),
+              focusSelector: "#ticketList",
+            });
+          }
           const hasReviewableButtons =
             document.querySelectorAll(
-              '#ticketList button[data-decision="CONFIRMED"], #ticketList button[data-decision="IGNORED"], #ticketList button[data-revoke-tid]'
+              '#ticketList button[data-dec="CONFIRMED"], #ticketList button[data-dec="IGNORED"], #ticketList button[data-revoke-tid]'
             ).length > 0;
           if (hasReviewableButtons || bag.reviewAction) {
             tasks.push({
@@ -997,13 +1079,24 @@
         },
         renderExtraHtml: () => {
           if (!isComplexMode()) return "";
-          if (!step6ThresholdDiff) {
+          const bag = ensureTaskBag("tickets");
+          const diff = step6ThresholdDiff || bag.lastDiff || null;
+          if (!diff) {
             return `<div class="tour-kpi-hint">💡 建议把「人占座」或「未用/离座」调小（例如改为 <b>5 / 10 / 20 分</b>）点「应用并重算」，并可点下方按钮一键跳至末帧查看全天累计提醒与工单变化。</div>`;
           }
-          const { before, after, thresholds } = step6ThresholdDiff;
+          const { before, after, thresholds } = diff;
           const thStr = `${thresholds.t1_min}/${thresholds.t2_min}/${thresholds.absence_min}m`;
+          const endSnap = bag.lastFrameSnap || null;
+          const endNote = endSnap
+            ? `<div class="tour-kpi-hint" style="margin-top:6px">📌 当前全天末帧 (#${endSnap.pos + 1} · ${escapeHtml(
+                endSnap.timeLabel
+              )})：累计工单 <b>${endSnap.totalTickets}</b> 张 · 信息中心累计只读提醒 <b>${
+                endSnap.remindersSent
+              }</b> 条</div>`
+            : "";
           return `
             ${renderKpiDiffCardHtml("阈值调整前后 · 实际变化对照", before, after, `新阈值 ${thStr}`)}
+            ${endNote}
             <div class="tour-inline-tools">
               <button type="button" class="tour-mini-action" id="tourBtnJumpLastFrame">查看全天最后时刻 (#175) 累计提醒与工单变化 →</button>
             </div>
@@ -1025,7 +1118,7 @@
                 }
                 return;
               }
-              if (e.target?.closest?.("button[data-inspect], .ticket-thumb")) {
+              if (e.target?.closest?.("button[data-inspect], .evidence-thumb, .ticket-thumb")) {
                 if (!isComplexMode()) {
                   onDone("已操作馆员核验工作台！");
                 } else {
@@ -1034,12 +1127,14 @@
                 }
                 return;
               }
-              if (e.target?.closest?.(".filter-chip")) {
+              const filterChip = e.target?.closest?.(".filter-chip");
+              if (filterChip) {
                 if (!isComplexMode()) {
                   onDone("已操作馆员核验工作台！");
-                } else {
+                } else if (!filterChip.classList.contains("active")) {
                   ensureTaskBag("tickets").filterSwitched = true;
-                  syncStepCompletion(steps[currentIdx], currentIdx);
+                  // Wait one tick so renderTickets() refreshes the DOM before recalculating available review buttons
+                  requestAnimationFrame(() => syncStepCompletion(steps[currentIdx], currentIdx));
                 }
                 return;
               }
@@ -1049,7 +1144,7 @@
                 }
               }
             },
-            { signal }
+            { signal, capture: true }
           );
         },
       },
@@ -1120,66 +1215,94 @@
         id: "our-workbench",
         stepLabel: "内部自进化工作台",
         badge: "实操 7 · 自进化闭环",
-        title: "真实进入 /our 工作台与阅读自进化专题报告",
-        summary:
-          "馆员「误报驳回」与全站「提建议 / 报 Bug」都会汇总到 /our 工作台并沉淀为图文自进化报告。请真实进入 /our 操作满 5 秒，进入自进化报告页面并划底看完专题报告与任意另一份报告后返回本页。",
+        title: complex
+          ? "真实进入 /our 工作台与阅读自进化专题报告"
+          : "内部自进化工作台（/our）与双通道反馈闭环",
+        summary: complex
+          ? showEvoReports
+            ? "馆员「误报驳回」与全站「提建议 / 报 Bug」都会汇总到 /our 工作台并沉淀为图文自进化报告。请真实进入 /our 操作满 5 秒，进入自进化报告页面并划底看完专题报告与任意另一份报告后返回本页。"
+            : "馆员「误报驳回」与全站「提建议 / 报 Bug」都会汇总到 /our 工作台。请真实进入 /our 浏览操作满 5 秒后返回本页。"
+          : "馆员对工单的「误报驳回」与全站「提建议 / 报 Bug」都会持久化留存，汇总到内部自进化工作台供团队复盘与版本演进。",
         target: ".librarian-internal-foot",
         subTargets: ["#btnOpenOurPortal"],
         view: { mode: "staff", mobileTab: "librarian", librarianTab: "tickets" },
         prefer: "top",
-        targetTag: "👆 点击真实进入 /our 自进化工作台",
-        actionPrompt: isComplexMode()
-          ? "请点击下方高亮链接「内部自进化工作台 (/our) ↗」真实进入，按右下角跨页引导完成 5 秒操作与两份报告划底阅读后返回本页，将自动进入第 9 步"
+        targetTag: complex ? "👆 点击真实进入 /our 自进化工作台" : "👆 这里是自进化闭环入口",
+        actionPrompt: complex
+          ? showEvoReports
+            ? "请点击下方高亮链接「内部自进化工作台 (/our) ↗」真实进入，按右下角跨页引导完成 5 秒操作与两份报告划底阅读后返回本页，将自动进入下一步"
+            : "请点击下方高亮链接「内部自进化工作台 (/our) ↗」真实进入，操作满 5 秒后返回本页将自动进入下一步"
           : "馆员工作台底栏提供「内部自进化工作台 (/our)」低调入口，普通读者端不展示；引导期间点击会在新标签页打开，不影响当前进度",
-        doneText: "已完成 /our 与自进化报告全链路体验！点击「下一步 →」继续",
+        doneText: "已完成自进化闭环体验！点击「下一步 →」继续",
         autoAdvanceMs: 0,
-        items: [
-          {
-            label: "真实进入 /our 并操作 5 秒以上",
-            desc: "进入 `/our` 后浏览误报工单、Bug、功能与体验四大频道并操作满 `5 秒`。",
-            focusSelector: "#btnOpenOurPortal",
-          },
-          {
-            label: "阅读必看专题报告（划到底部）",
-            desc: "进入 `/evolution`，打开并划底观看《`C200 东区视觉 ROI 从未调优（v4）到极致优化（v9）全链路演进专题报告`》。",
-          },
-          {
-            label: "再划底观看任意 1 份报告并返回 /staff",
-            desc: "再任意选择另 `1 份`自进化报告划到底部，随后点击引导按钮返回 `/staff` 自动进入第 9 步。",
-          },
-        ],
+        items: complex
+          ? [
+              {
+                label: "真实进入 /our 并操作 5 秒以上",
+                desc: "进入 `/our` 后浏览误报工单、Bug、功能与体验四大频道并操作满 `5 秒`。",
+                focusSelector: "#btnOpenOurPortal",
+              },
+              ...(showEvoReports
+                ? [
+                    {
+                      label: "阅读必看专题报告（划到底部）",
+                      desc: "进入 `/evolution`，打开并划底观看《`C200 东区视觉 ROI 从未调优（v4）到极致优化（v9）全链路演进专题报告`》。",
+                    },
+                    {
+                      label: "再划底观看任意 1 份报告并返回 /staff",
+                      desc: "再任意选择另 `1 份`自进化报告划到底部，随后点击引导按钮返回 `/staff` 自动进入下一步。",
+                    },
+                  ]
+                : []),
+            ]
+          : [
+              {
+                label: "双通道反馈持久化",
+                desc: "馆员 `误报驳回`（含证据原图快照与补充截图）与全站 `提建议 / 报 Bug` 分别写入 `false_positive_reports/` 与 `user_feedback/`。",
+                focusSelector: "#btnOpenOurPortal",
+              },
+              {
+                label: "只读直入 + 口令解锁写操作",
+                desc: "`/our` 免登录可浏览四大板块历史与证据灯箱；撰写处理建议与流转状态需验证内部操作口令。",
+              },
+            ],
         getComplexTasks: () => {
           const bag = ensureTaskBag("our-workbench");
           const ourSec = Math.min(5, (Number(bag.ourActiveMs) || 0) / 1000);
           const ourDone = Boolean(
             bag.ourDone || (Number(bag.ourActiveMs || 0) >= 5000 && Number(bag.ourInteractions || 0) >= 1)
           );
-          return [
+          const tasks = [
             {
               id: "our_ops_5s",
               label: `真实进入 /our 并操作满 5 秒以上（${ourDone ? "已完成" : `${ourSec.toFixed(1)}s / 5.0s`}）`,
               done: ourDone,
               focusSelector: "#btnOpenOurPortal",
             },
-            {
-              id: "visit_evolution",
-              label: "进入自进化报告索引页面 (/evolution)",
-              done: Boolean(bag.visitedEvolution),
-              focusSelector: "#btnOpenOurPortal",
-            },
-            {
-              id: "read_required_report",
-              label: `划底观看专题报告（${REQUIRED_REPORT_FILE}）`,
-              done: Boolean(bag.readRequiredReport),
-              focusSelector: "#btnOpenOurPortal",
-            },
-            {
-              id: "read_other_report",
-              label: "划底观看任意另一份自进化报告",
-              done: Boolean(bag.readOtherReport),
-              focusSelector: "#btnOpenOurPortal",
-            },
           ];
+          if (showEvoReports) {
+            tasks.push(
+              {
+                id: "visit_evolution",
+                label: "进入自进化报告索引页面 (/evolution)",
+                done: Boolean(bag.visitedEvolution),
+                focusSelector: "#btnOpenOurPortal",
+              },
+              {
+                id: "read_required_report",
+                label: `划底观看专题报告（${REQUIRED_REPORT_FILE}）`,
+                done: Boolean(bag.readRequiredReport),
+                focusSelector: "#btnOpenOurPortal",
+              },
+              {
+                id: "read_other_report",
+                label: "划底观看任意另一份自进化报告",
+                done: Boolean(bag.readOtherReport),
+                focusSelector: "#btnOpenOurPortal",
+              }
+            );
+          }
+          return tasks;
         },
         bindAction: (signal, onDone) => {
           const foot = document.querySelector(".librarian-internal-foot");
@@ -1209,9 +1332,12 @@
         id: "reader-chat",
         stepLabel: "读者智能找座",
         badge: "实操 8 · 读者智能找座",
-        title: "读者端全功能完整体验（找座 · 选座图 · 报修 · 演示）",
-        summary:
-          "已为你切至读者视角（/reader）。请完整体验智能找座、展开仿交我办选座平面图、提交一次设施报修，以及观看「真实环境假设」流程短片。",
+        title: complex
+          ? "读者端全功能完整体验（找座 · 选座图 · 报修 · 演示）"
+          : "读者自然语言找座、选座图与报修",
+        summary: complex
+          ? "已为你切至读者视角（/reader）。请完整体验智能找座、展开仿交我办选座平面图、提交一次设施报修，以及观看「真实环境假设」流程短片。"
+          : "已为你切至读者视角（/reader）。支持多条件找座推荐、展开仿交我办实时选座平面图及设施故障报修。",
         target: ".panel-reader-chat",
         subTargets: [
           ".panel-reader-chat .quick-prompts",
@@ -1220,13 +1346,26 @@
         ],
         view: { mode: "reader", mobileTab: "reader" },
         prefer: "right",
-        targetTag: "👆 依次体验找座、选座图、报修与真实环境假设",
-        actionPrompt: showRealEnv
-          ? "请完整体验：1) 找座提问等回复 -> 2) 点「前往预约·选座图」 -> 3) 点橙色报修等回复 -> 4) 点右上角「真实环境假设」"
-          : "请完整体验：1) 找座提问等回复 -> 2) 点「前往预约·选座图」 -> 3) 点橙色设施报修等回复",
-        doneText: "读者端全部核心功能均已完整体验！点击「下一步 →」继续",
+        targetTag: complex
+          ? "👆 依次体验找座、选座图、报修与真实环境假设"
+          : "👆 点任意找座/报修标签体验 AI 推荐",
+        actionPrompt: complex
+          ? showRealEnv
+            ? "请完整体验：1) 找座提问等回复 -> 2) 点「前往预约·选座图」 -> 3) 点橙色报修等回复 -> 4) 点右上角「真实环境假设」"
+            : "请完整体验：1) 找座提问等回复 -> 2) 点「前往预约·选座图」 -> 3) 点橙色设施报修等回复"
+          : "请点击高亮区上方任意快捷提问（找座或报修），推荐卡片出现后还可点「前往预约 · 选座图」查看实时平面图",
+        doneText: complex
+          ? "读者端全部核心功能均已完整体验！点击「下一步 →」继续"
+          : "已触发读者助手！可以点推荐卡片「前往预约 · 选座图」，体验完点「下一步 →」",
         autoAdvanceMs: 0,
         items: step9Items,
+        onEnter: () => {
+          // Guard against closing-time deadlock (e.g. user jumped to #175 22:46 in Step 6 where all seats are closed)
+          const snap = bridge?.getKpiSnapshot?.();
+          if (isComplexMode() && snap && snap.pos >= 150) {
+            bridge?.jumpToPos?.(80);
+          }
+        },
         getComplexTasks: () => {
           const bag = ensureTaskBag("reader-chat");
           const tasks = [
@@ -1358,12 +1497,24 @@
         id: "utilities",
         stepLabel: "个性化与反馈",
         badge: "实操 10 · 个性化与反馈",
-        title: showFeedback ? "日夜间模式切换 & 真实提交一条建议 / Bug" : "日夜间模式 & 随时重看引导",
+        title: showFeedback
+          ? complex
+            ? "日夜间模式切换 & 真实提交一条建议 / Bug"
+            : "日夜间模式切换 & 自进化反馈入口"
+          : "日夜间模式 & 随时重看引导",
         summary: mobile
-          ? "顶栏工具区可切换日夜间视觉主题" +
-            (showFeedback ? "，并请真实提交一条系统建议或 Bug 反馈体验完整自进化闭环。" : "。")
+          ? "顶栏工具区可随时切换日夜间视觉主题" +
+            (showFeedback
+              ? complex
+                ? "，并请真实提交一条系统建议或 Bug 反馈体验完整自进化闭环。"
+                : "，或附带截图提交建议与 Bug 推动系统自进化。"
+              : "。")
           : "顶栏右侧汇总了日夜间模式、引导重看入口「?」" +
-            (showFeedback ? "以及「提建议 / 报 Bug」通道，请切换主题并真实提交一条建议或 Bug 完成全部引导。" : "。"),
+            (showFeedback
+              ? complex
+                ? "以及「提建议 / 报 Bug」通道，请切换主题并真实提交一条建议或 Bug 完成全部引导。"
+                : "以及「提建议 / 报 Bug」全站自进化反馈通道。"
+              : "。"),
         target: "#topUtilityGroup",
         subTargets: [
           "#btnThemeToggle",
@@ -1371,9 +1522,15 @@
         ],
         view: { mode: "staff", mobileTab: "camera" },
         prefer: "bottom",
-        targetTag: showFeedback ? "👆 切换日夜间主题，并真实提交一条建议/Bug" : "👆 点击切换日夜间主题",
+        targetTag: showFeedback
+          ? complex
+            ? "👆 切换日夜间主题，并真实提交一条建议/Bug"
+            : "👆 点击月亮/太阳试试切换日夜间主题"
+          : "👆 点击切换日夜间主题",
         actionPrompt: showFeedback
-          ? "请先点击 🌙/☀️ 切换一次日夜间模式，再点击「提建议 / 报 Bug」填写并真实提交一条建议或 Bug"
+          ? complex
+            ? "请先点击 🌙/☀️ 切换一次日夜间模式，再点击「提建议 / 报 Bug」填写并真实提交一条建议或 Bug"
+            : "请点击高亮区里的日/夜间图标体验主题切换（也可以了解「提建议 / 报 Bug」入口）"
           : "请点击高亮区里的 🌙/☀️ 图标体验主题切换，然后点击「完成引导 ✓」",
         doneText: "🎉 全站所有功能已完整体验完毕！点击「完成引导 ✓」自由探索系统吧",
         autoAdvanceMs: 0,
@@ -1386,15 +1543,17 @@
           ...(showFeedback
             ? [
                 {
-                  label: "真实提交一条建议 / Bug（必做）",
-                  desc: "点击 `提建议 / 报 Bug`，填写体验感受、建议或发现的 Bug 并点击`提交至自进化队列`真实入库。",
+                  label: complex ? "真实提交一条建议 / Bug（必做）" : "「提建议 / 报 Bug」自进化通道",
+                  desc: complex
+                    ? "点击 `提建议 / 报 Bug`，填写体验感受、建议或发现的 Bug 并点击`提交至自进化队列`真实入库。"
+                    : "点击 `提建议 / 报 Bug` 支持粘贴或上传截图反馈建议，纳入系统版本自进化闭环。",
                   focusSelector: "#btnOpenFeedback",
                 },
               ]
             : []),
           {
             label: "「?」随时重看本教程",
-            desc: "完成本次完整引导后，随时点击顶栏 `?` 按钮即可再次打开。",
+            desc: "完成引导后，随时点击顶栏 `?` 按钮即可再次打开。",
             focusSelector: "#btnStartTour",
           },
         ],
@@ -1602,6 +1761,7 @@
       }
       if (currentIdx === 0) {
         committed = true;
+        if (isComplexMode()) clearTourStorage();
       }
       if (currentIdx >= steps.length - 1) {
         close("completed");
@@ -1620,7 +1780,10 @@
           nudge();
           return;
         }
-        if (idx > 0) committed = true;
+        if (idx > 0) {
+          committed = true;
+          clearTourStorage();
+        }
       }
       goTo(idx);
     });
@@ -1780,14 +1943,18 @@
     if (!subOverlayOpen) {
       scheduleReposition();
     } else {
+      // Dock cleanly at the TOP so bottom modal Submit/Action buttons are NEVER obstructed on PC or 390x844 mobile
       popoverEl.classList.remove("is-centered", "is-sheet");
-      popoverEl.style.left = "";
-      popoverEl.style.top = "";
-      popoverEl.style.right = "14px";
-      const nav = document.getElementById("mobileBottomNav");
-      const navVisible = nav && window.getComputedStyle(nav).display !== "none";
-      popoverEl.style.bottom = `${navVisible ? nav.offsetHeight + 10 : 14}px`;
+      popoverEl.style.bottom = "auto";
+      popoverEl.style.top = "8px";
       popoverEl.style.maxHeight = "";
+      if (isNarrowSheetViewport()) {
+        popoverEl.style.left = "10px";
+        popoverEl.style.right = "10px";
+      } else {
+        popoverEl.style.left = "";
+        popoverEl.style.right = "14px";
+      }
     }
   }
 
@@ -2171,14 +2338,18 @@
     rootEl.querySelector("#tourStepTitle").textContent = step.title || "";
     rootEl.querySelector("#tourStepSummary").textContent = step.summary || "";
 
-    const isFirst = idx === 0;
+    const isWelcomeStep = step.id === "welcome";
     const isLast = idx === steps.length - 1;
 
     const warnEl = rootEl.querySelector("#tourWelcomeWarning");
     if (warnEl) {
-      if (isFirst && complex) {
+      if (isWelcomeStep && complex && !committed) {
         warnEl.innerHTML =
-          "<strong>⚠️ 完整功能实操提示：</strong>点击下方「开始动手体验」后，你将<strong>完整体验系统的所有展示功能</strong>（每步体验完全部功能后才会出现「下一步」，且除本步外后续禁止跳过；中途关闭网页再次打开也会自动续接当前进度）。如仅需跳过，请现在点击左下角「跳过引导」。";
+          "<strong>⚠️ 完整功能实操提示：</strong>点击下方「开始完整实操体验」后，你将<strong>完整体验系统的所有展示功能</strong>（每步体验完全部功能后才会出现「下一步」，且除本步外后续禁止跳过；中途关闭网页再次打开也会自动续接当前进度）。如仅需跳过，请现在点击左下角「跳过引导」。";
+        warnEl.classList.remove("hidden");
+      } else if (isWelcomeStep && complex && committed) {
+        warnEl.innerHTML =
+          "<strong>ℹ️ 已处于完整实操模式：</strong>你已开始全站完整体验，点击下方按钮继续未完成的实操步骤。";
         warnEl.classList.remove("hidden");
       } else {
         warnEl.classList.add("hidden");
@@ -2225,15 +2396,17 @@
     prevBtn.disabled = idx === 0;
     prevBtn.classList.toggle("is-disabled", idx === 0);
 
-    nextBtn.textContent = isFirst
+    nextBtn.textContent = isWelcomeStep
       ? complex
-        ? "开始完整实操体验 →"
+        ? committed
+          ? "继续完整实操体验 →"
+          : "开始完整实操体验 →"
         : "开始动手体验 →"
       : isLast
       ? "完成引导 ✓"
       : "下一步 →";
 
-    if (isFirst) {
+    if (isWelcomeStep) {
       const handsOnCount = steps.filter((s) => s.stepLabel).length;
       const summaryEl = rootEl.querySelector("#tourStepSummary");
       if (summaryEl) {
@@ -2283,6 +2456,7 @@
     }
     if (currentIdx > 0) {
       committed = true;
+      if (isComplexMode()) clearTourStorage();
     }
     const step = steps[currentIdx];
 
@@ -2366,11 +2540,13 @@
     if (curStep && curStep.id === "our-workbench") {
       const doneNow = syncStepCompletion(curStep, currentIdx);
       if (doneNow && currentIdx < steps.length - 1) {
+        const nextIdx = currentIdx + 1;
+        const nextTitle = steps[nextIdx]?.stepLabel || steps[nextIdx]?.title || "下一步";
         bridge?.showToast?.(
-          "🎉 欢迎回到馆员工作台！已完成自进化闭环与报告阅读，自动进入第 9 步：读者智能找座",
+          `🎉 欢迎回到馆员工作台！已完成自进化闭环与报告阅读，自动进入第 ${nextIdx + 1} 步：${nextTitle}`,
           3800
         );
-        goTo(currentIdx + 1);
+        goTo(nextIdx);
       }
     }
   }
@@ -2403,6 +2579,18 @@
         if (detail.playing) {
           setLiveWatch(true);
         } else {
+          const bag = ensureTaskBag("timeline");
+          const played = Number(bag.playedFrames) || 0;
+          const atEnd = Boolean(detail.kpi && detail.kpi.pos >= detail.kpi.totalFrames - 1);
+          // If playback started near closing time and hit the last frame before reaching 20 frames, auto-wrap to frame 0
+          if (atEnd && liveWatching && played > 0 && played < PLAY_MIN_FRAMES) {
+            setTimeout(() => {
+              if (active && steps[currentIdx]?.id === "timeline" && liveWatching) {
+                bridge?.startPlay?.();
+              }
+            }, 160);
+            return;
+          }
           setLiveWatch(false);
           syncStepCompletion(step, currentIdx);
         }
@@ -2417,18 +2605,31 @@
         updateStepLiveUi(step, currentIdx);
         return;
       }
+      if (step.id === "tickets" && complex) {
+        if (detail.after && detail.after.pos >= detail.after.totalFrames - 1) {
+          ensureTaskBag("tickets").lastFrameSnap = detail.after;
+        }
+        requestAnimationFrame(() => {
+          if (!active || steps[currentIdx]?.id !== "tickets") return;
+          applySubHighlights(steps[currentIdx]);
+          syncStepCompletion(steps[currentIdx], currentIdx);
+        });
+        return;
+      }
       if (step.id === "timeline") {
         if (!step3BaselineKpi && detail.before) step3BaselineKpi = detail.before;
         if (detail.after) step3LatestKpi = detail.after;
         if (complex) {
           const bag = ensureTaskBag("timeline");
           if (detail.source === "play") {
-            bag.playedFrames = (Number(bag.playedFrames) || 0) + 1;
-            if (bag.playedFrames === PLAY_MIN_FRAMES) {
-              bridge?.showToast?.(
-                `✓ 已观摩满 ${PLAY_MIN_FRAMES} 帧全天实景与平面图演化！可随时暂停返回引导完成其余项`,
-                3500
-              );
+            if (bridge?.getPageMode?.() === "staff") {
+              bag.playedFrames = (Number(bag.playedFrames) || 0) + 1;
+              if (bag.playedFrames === PLAY_MIN_FRAMES) {
+                bridge?.showToast?.(
+                  `✓ 已观摩满 ${PLAY_MIN_FRAMES} 帧全天实景与平面图演化！可随时暂停返回引导完成其余项`,
+                  3500
+                );
+              }
             }
           } else if (detail.source === "step") {
             bag.stepOrSpeed = true;
@@ -2499,7 +2700,7 @@
           Number(b.t1_min) !== Number(a.t1_min) ||
           Number(b.t2_min) !== Number(a.t2_min) ||
           Number(b.absence_min ?? b.t3_min) !== Number(a.absence_min);
-        if (!actuallyChanged && !detail.isReset) {
+        if (!actuallyChanged) {
           bridge?.showToast?.("请至少修改一项阈值分钟数后再点击「应用并重算」，以观察工单与提醒变化", 3200);
           return;
         }
@@ -2508,7 +2709,9 @@
           after: detail.after,
           thresholds: detail.thresholds,
         };
-        ensureTaskBag("tickets").thresholdAdjusted = true;
+        const bag = ensureTaskBag("tickets");
+        bag.thresholdAdjusted = true;
+        bag.lastDiff = step6ThresholdDiff;
         syncStepCompletion(step, currentIdx, {
           customMsg: "✓ 已重算预警阈值！请在引导窗与顶部 KPI 对比工单数和信息中心提醒数的真实变化",
         });
@@ -2567,8 +2770,8 @@
         const isRepair = Boolean(
           detail.hasReportTicket || /报修|故障|坏了|松动|不亮|维修|漏水|反馈给管理员/.test(txt)
         );
-        if (isRepair) readerRepairPending = false;
-        else readerFindPending = false;
+        readerRepairPending = false;
+        readerFindPending = false;
 
         if (detail.completed) {
           if (isRepair) {
@@ -2633,7 +2836,10 @@
         nudge();
         return;
       }
-      if (currentIdx === 0) committed = true;
+      if (currentIdx === 0) {
+        committed = true;
+        if (isComplexMode()) clearTourStorage();
+      }
       if (currentIdx >= steps.length - 1) close("completed");
       else goTo(currentIdx + 1);
     } else if (e.key === "ArrowLeft") {
@@ -2728,6 +2934,9 @@
     if (!steps.length) return false;
 
     const resume = resetExisting ? null : readProgress();
+    if (resume?.savedView) {
+      savedView = resume.savedView;
+    }
     let startIdx = 0;
     let advancedFromOur = false;
     if (resume) {
@@ -2744,7 +2953,7 @@
       }
       maxUnlockedIdx = Math.max(startIdx, Math.min(resume.maxUnlockedIdx || startIdx, steps.length - 1));
 
-      // Returning from /our + /evolution after completing Step 8: auto-advance directly to Step 9!
+      // Returning from /our + /evolution after completing Step 8: auto-advance directly to the next step!
       const curStep = steps[startIdx];
       if (
         isComplexMode() &&
@@ -2769,8 +2978,9 @@
     goTo(startIdx);
     saveProgress();
     if (advancedFromOur && typeof bridge?.showToast === "function") {
+      const nextTitle = steps[startIdx]?.stepLabel || steps[startIdx]?.title || "下一步";
       bridge.showToast(
-        "🎉 欢迎回到馆员工作台！已完成自进化闭环与报告阅读，已自动引导至第 9 步：读者智能找座",
+        `🎉 欢迎回到馆员工作台！已完成自进化闭环与报告阅读，已自动引导至第 ${startIdx + 1} 步：${nextTitle}`,
         4000
       );
     } else if (startIdx > 0 && typeof bridge?.showToast === "function") {
@@ -2840,12 +3050,20 @@
 
   function onSiteSettingsChanged() {
     if (!active || !steps.length) return;
+    if (!isComplexMode() && liveWatching) {
+      setLiveWatch(false);
+    }
     const prevId = steps[currentIdx]?.id;
     steps = buildSteps();
     const newIdx = prevId ? steps.findIndex((s) => s.id === prevId) : currentIdx;
-    currentIdx = newIdx >= 0 ? newIdx : Math.min(currentIdx, steps.length - 1);
+    if (newIdx < 0) {
+      goTo(Math.min(currentIdx, steps.length - 1));
+      return;
+    }
+    currentIdx = newIdx;
     const step = steps[currentIdx];
     renderStepContent(step, currentIdx);
+    applySubHighlights(step);
     applyElevatedElements(step);
     positionStepVisuals(step);
     saveProgress();
@@ -2864,13 +3082,28 @@
           // Manual restart from "?" starts fresh from Step 1 unless an unfinished Complex tour is already in progress
           const prog = readProgress();
           const hasUnfinishedComplex =
-            isComplexMode() && prog && prog.committed && !readTourStorage();
+            isComplexMode() && Boolean(prog?.committed) && !readTourStorage();
+          if (!hasUnfinishedComplex) {
+            clearTourStorage();
+            clearProgress();
+          }
           start({ force: true, resetExisting: !hasUnfinishedComplex });
         }
       });
     }
 
     const forceByUrl = hasForceQueryParam();
+    const pendingProg = readProgress();
+    const hasCommittedComplex =
+      isComplexMode() && Boolean(pendingProg?.committed) && readTourStorage() !== "completed";
+
+    if (hasCommittedComplex) {
+      // Resume immediately with force:true so a fast modal click during startup cannot bypass Complex Mode
+      clearTourStorage();
+      start({ force: true });
+      return;
+    }
+
     const shouldAutoStart = forceByUrl || !readTourStorage();
     if (shouldAutoStart) {
       setTimeout(() => {
