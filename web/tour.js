@@ -139,9 +139,32 @@
     return Boolean(ourDone && bag.visitedEvolution && bag.readRequiredReport && bag.readOtherReport);
   }
 
+  function mergeOurTaskMonotonic(localOur, remoteOur) {
+    if (!remoteOur || typeof remoteOur !== "object") return;
+    localOur.enteredOur = Boolean(localOur.enteredOur || remoteOur.enteredOur);
+    localOur.ourActiveMs = Math.max(Number(localOur.ourActiveMs) || 0, Number(remoteOur.ourActiveMs) || 0);
+    localOur.ourInteractions = Math.max(
+      Number(localOur.ourInteractions) || 0,
+      Number(remoteOur.ourInteractions) || 0
+    );
+    localOur.ourDone = Boolean(
+      localOur.ourDone ||
+        remoteOur.ourDone ||
+        (localOur.ourActiveMs >= 5000 && localOur.ourInteractions >= 1)
+    );
+    localOur.visitedEvolution = Boolean(localOur.visitedEvolution || remoteOur.visitedEvolution);
+    localOur.readRequiredReport = Boolean(localOur.readRequiredReport || remoteOur.readRequiredReport);
+    localOur.readOtherReport = Boolean(localOur.readOtherReport || remoteOur.readOtherReport);
+    if (remoteOur.otherReportName) localOur.otherReportName = remoteOur.otherReportName;
+  }
+
   function saveProgress() {
     if (!active || !steps.length) return;
     try {
+      const existing = readProgress();
+      if (existing?.stepTasks?.["our-workbench"]) {
+        mergeOurTaskMonotonic(ensureTaskBag("our-workbench"), existing.stepTasks["our-workbench"]);
+      }
       const curStep = steps[currentIdx];
       window.localStorage?.setItem(
         TOUR_PROGRESS_KEY,
@@ -2134,16 +2157,29 @@
     const pw = Math.min(popRect.width || 420, vw - POPOVER_MARGIN * 2);
     const ph = Math.min(popRect.height || 380, popMaxH);
 
-    // Avoid covering elevated #kpiRibbon on Step 2 / Step 3 when placing popover at bottom
+    // Avoid covering elevated #kpiRibbon on Step 2 / Step 3 so all 4 KPI cards remain 100% visible
     const kpiEl = isComplexMode() && step.elevateSelectors?.includes("#kpiRibbon")
       ? document.getElementById("kpiRibbon")
       : null;
     const kpiBottom =
       kpiEl && isElementVisible(kpiEl) && isTopbarTarget
         ? Math.ceil(kpiEl.getBoundingClientRect().bottom) + 10
-        : visBottom + gap;
+        : 0;
+    if (kpiBottom > 0) {
+      const belowKpiMaxH = Math.max(240, vh - kpiBottom - POPOVER_MARGIN);
+      popoverEl.style.maxHeight = `${belowKpiMaxH}px`;
+      const adjPop = popoverEl.getBoundingClientRect();
+      const adjPw = Math.min(adjPop.width || 420, vw - POPOVER_MARGIN * 2);
+      const adjLeft = Math.max(
+        POPOVER_MARGIN,
+        Math.min(visLeft + spotW / 2 - adjPw / 2, vw - adjPw - POPOVER_MARGIN)
+      );
+      popoverEl.style.left = `${Math.round(adjLeft)}px`;
+      popoverEl.style.top = `${Math.round(kpiBottom)}px`;
+      return;
+    }
 
-    const effectiveBottomStart = Math.max(visBottom + gap + (visTop < 36 ? 22 : 0), kpiBottom);
+    const effectiveBottomStart = visBottom + gap + (visTop < 36 ? 22 : 0);
     const spaceBottom = vh - POPOVER_MARGIN - effectiveBottomStart;
     const spaceTop = visTop - gap - POPOVER_MARGIN;
     const spaceRight = vw - POPOVER_MARGIN - (visRight + gap);

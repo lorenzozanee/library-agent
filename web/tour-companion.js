@@ -214,51 +214,66 @@
     if (mutated) renderHud();
   }
 
+  let isDecoratingEvo = false;
+
   function decorateEvolutionList(st) {
+    if (isDecoratingEvo) return;
     const listEl = document.getElementById("reportList");
     if (!listEl) return;
     const cards = listEl.querySelectorAll("article.report-card");
     if (!cards.length) return;
 
-    cards.forEach((card) => {
-      const link = card.querySelector('a[href*="/evolution/"]');
-      const href = link?.getAttribute("href") || "";
-      const m = href.match(/\/evolution\/([^?#]+)/);
-      const fname = m ? decodeURIComponent(m[1]) : "";
-      const isReq = fname === REQUIRED_REPORT_FILE;
+    isDecoratingEvo = true;
+    try {
+      cards.forEach((card) => {
+        const link = card.querySelector('a[href*="/evolution/"]');
+        const href = link?.getAttribute("href") || "";
+        const m = href.match(/\/evolution\/([^?#]+)/);
+        const fname = m ? decodeURIComponent(m[1]) : "";
+        const isReq = fname === REQUIRED_REPORT_FILE;
 
-      card.classList.remove("ztc-target-glow", "ztc-target-glow-ok");
-      const titleEl = card.querySelector(".report-title");
-      if (!titleEl) return;
-      let pill = titleEl.querySelector(".ztc-report-pill");
-      if (!pill) {
-        pill = document.createElement("span");
-        pill.className = "ztc-report-pill";
-        titleEl.appendChild(pill);
-      }
+        card.classList.remove("ztc-target-glow", "ztc-target-glow-ok");
+        const titleEl = card.querySelector(".report-title");
+        if (!titleEl) return;
+        let pill = titleEl.querySelector(".ztc-report-pill");
+        let nextCls = "";
+        let nextText = "";
 
-      if (isReq) {
-        if (st.readRequiredReport) {
-          pill.className = "ztc-report-pill is-done";
-          pill.textContent = "✓ 必看专题已划底阅读";
-        } else {
-          pill.className = "ztc-report-pill is-required";
-          pill.textContent = "★ 引导必看专题（需划到底部）";
-          card.classList.add("ztc-target-glow");
+        if (isReq) {
+          if (st.readRequiredReport) {
+            nextCls = "ztc-report-pill is-done";
+            nextText = "✓ 必看专题已划底阅读";
+          } else {
+            nextCls = "ztc-report-pill is-required";
+            nextText = "★ 引导必看专题（需划到底部）";
+            card.classList.add("ztc-target-glow");
+          }
+        } else if (st.readOtherReport && st.otherReportName === fname) {
+          nextCls = "ztc-report-pill is-done";
+          nextText = "✓ 已选看并划到底部";
+        } else if (!st.readOtherReport) {
+          nextCls = "ztc-report-pill is-any";
+          nextText = "📖 任意选看 1 份（需划到底部）";
+          if (st.readRequiredReport) {
+            card.classList.add("ztc-target-glow");
+          }
         }
-      } else if (st.readOtherReport && st.otherReportName === fname) {
-        pill.className = "ztc-report-pill is-done";
-        pill.textContent = "✓ 已选看并划到底部";
-      } else if (!st.readOtherReport) {
-        pill.className = "ztc-report-pill is-any";
-        pill.textContent = "📖 任意选看 1 份（需划到底部）";
-        if (st.readRequiredReport) {
-          card.classList.add("ztc-target-glow");
+
+        if (nextText) {
+          if (!pill) {
+            pill = document.createElement("span");
+            titleEl.appendChild(pill);
+          }
+          if (pill.className !== nextCls) pill.className = nextCls;
+          if (pill.textContent !== nextText) pill.textContent = nextText;
+        } else if (pill) {
+          pill.remove();
         }
-      } else {
-        pill.remove();
-      }
-    });
+      });
+    } finally {
+      if (evoObserver) evoObserver.takeRecords();
+      isDecoratingEvo = false;
+    }
   }
 
   function applyPageHighlights(st) {
@@ -584,10 +599,10 @@
     const listEl = document.getElementById("reportList");
     if (listEl) {
       evoObserver = new MutationObserver(() => {
-        if (destroyed || !progress) return;
+        if (destroyed || !progress || isDecoratingEvo) return;
         decorateEvolutionList(ensureStep8State(progress));
       });
-      evoObserver.observe(listEl, { childList: true, subtree: true });
+      evoObserver.observe(listEl, { childList: true });
     }
   }
 
