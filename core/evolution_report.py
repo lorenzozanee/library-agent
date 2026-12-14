@@ -214,7 +214,17 @@ def prepare_online_report_html(
     else:
         cleaned = nav_bar + cleaned
 
-    ext_script = '<script src="/evolution-report-lightbox.js?v=1"></script>'
+    companion_css = '<link rel="stylesheet" href="/tour-companion.css?v=1" />'
+    head_close = re.search(r"</head>", cleaned, flags=re.IGNORECASE)
+    if head_close:
+        cleaned = cleaned[: head_close.start()] + companion_css + "\n" + cleaned[head_close.start() :]
+    else:
+        cleaned = companion_css + "\n" + cleaned
+
+    ext_script = (
+        '<script src="/evolution-report-lightbox.js?v=1"></script>\n'
+        '<script src="/tour-companion.js?v=1"></script>'
+    )
     body_closes = list(re.finditer(r"</body>", cleaned, flags=re.IGNORECASE))
     if body_closes:
         pos = body_closes[-1].start()
