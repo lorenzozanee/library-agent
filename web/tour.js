@@ -1,10 +1,15 @@
 (() => {
   const TOUR_STORAGE_KEY = "zagent_onboarding_tour_v1";
   const TOUR_PROGRESS_KEY = "zagent_onboarding_tour_v1_progress";
+  const TOUR_EVER_COMPLETED_KEY = "zagent_onboarding_tour_v1_ever_completed";
+  const TOUR_INTERNAL_SESSION_KEY = "zagent_tour_internal_ok_v1";
+  const SAVED_INTERNAL_TOKEN_KEY = "zagent_evo_internal_token";
   const REQUIRED_REPORT_FILE = "evolution_report_20261211_180600.html";
   const POPOVER_MARGIN = 12;
   const SPOTLIGHT_PAD = 7;
   const PLAY_MIN_FRAMES = 20;
+  const PLAY_MIN_CAMERA_FRAMES = 10;
+  const PLAY_MIN_FLOORPLAN_FRAMES = 10;
   const ZOOM_MIN_SPOTS = 3;
   const FLOORPLAN_MIN_SEATS = 2;
 
@@ -45,12 +50,17 @@
   let duckListenAbort = null;
   let step3BaselineKpi = null;
   let step3LatestKpi = null;
+  let step3AutoScrolledFloorplan = false;
   let step2BaselineKpi = null;
   let step2LatestKpi = null;
   let step6ThresholdDiff = null;
+  let step6SliceDiff = null;
   let opsAgentPending = false;
   let readerFindPending = false;
   let readerRepairPending = false;
+  let internalStaffVerified = false;
+  let internalGateOpen = false;
+  let internalVerifyInFlight = false;
 
   function escapeHtml(s) {
     return String(s ?? "")
@@ -110,6 +120,110 @@
     } catch {
       // Ignore private mode / quota errors
     }
+  }
+
+  function hasEverCompletedTour() {
+    try {
+      if (window.localStorage?.getItem(TOUR_EVER_COMPLETED_KEY) === "1") return true;
+      if (window.localStorage?.getItem(TOUR_STORAGE_KEY) === "completed") {
+        window.localStorage?.setItem(TOUR_EVER_COMPLETED_KEY, "1");
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function markEverCompletedTour() {
+    try {
+      window.localStorage?.setItem(TOUR_EVER_COMPLETED_KEY, "1");
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  function isInternalStaff() {
+    if (internalStaffVerified) return true;
+    try {
+      if (window.sessionStorage?.getItem(TOUR_INTERNAL_SESSION_KEY) === "1") {
+        internalStaffVerified = true;
+        return true;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return false;
+  }
+
+  function setInternalStaffVerified() {
+    internalStaffVerified = true;
+    internalGateOpen = false;
+    try {
+      window.sessionStorage?.setItem(TOUR_INTERNAL_SESSION_KEY, "1");
+    } catch {
+      // Ignore storage errors
+    }
+    if (active && steps.length) {
+      renderStepContent(steps[currentIdx], currentIdx);
+      positionStepVisuals(steps[currentIdx]);
+    }
+  }
+
+  async function probeInternalStaffStatus() {
+    if (isInternalStaff()) return true;
+    try {
+      const resp = await fetch("/api/our/auth/status", {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data?.authenticated) {
+          setInternalStaffVerified();
+          return true;
+        }
+      }
+    } catch {
+      // Ignore network errors
+    }
+    // If this device already has a saved verified team token, silently confirm it once
+    let savedTok = "";
+    try {
+      savedTok = (window.localStorage?.getItem(SAVED_INTERNAL_TOKEN_KEY) || "").trim();
+    } catch {
+      savedTok = "";
+    }
+    if (!savedTok) return false;
+    try {
+      const resp = await fetch("/api/tour/internal-skip-verify", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: savedTok }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data?.internal) {
+          setInternalStaffVerified();
+          return true;
+        }
+      }
+    } catch {
+      // Ignore network errors
+    }
+    return false;
+  }
+
+  function isElementMeaningfullyInViewport(el) {
+    if (!el || !isElementVisible(el)) return false;
+    const rect = el.getBoundingClientRect();
+    const { safeTop, safeBottom } = getSafeBounds();
+    const overlapTop = Math.max(rect.top, safeTop - 12);
+    const overlapBottom = Math.min(rect.bottom, safeBottom + 12);
+    const visibleH = Math.max(0, overlapBottom - overlapTop);
+    const minNeeded = Math.min(120, Math.max(48, rect.height * 0.35));
+    return visibleH >= minNeeded;
   }
 
   function hasForceQueryParam() {
@@ -351,6 +465,10 @@
 
     const accBeforeStr = before.accuracyPct === null ? "--" : `${before.accuracyPct.toFixed(1)}%`;
     const accAfterStr = after.accuracyPct === null ? "--" : `${after.accuracyPct.toFixed(1)}%`;
+    const occChanged = occD.cls !== "is-flat";
+    const accChanged = accD.cls !== "is-flat";
+    const tkChanged = tkD.cls !== "is-flat" || pendD.cls !== "is-flat";
+    const remChanged = remD.cls !== "is-flat";
 
     return `
       <div class="tour-kpi-diff">
@@ -359,22 +477,22 @@
           ${extraNote ? `<span class="mono">${escapeHtml(extraNote)}</span>` : ""}
         </div>
         <div class="tour-kpi-diff-grid">
-          <div class="tour-kpi-cell">
+          <div class="tour-kpi-cell${occChanged ? " is-changed" : ""}">
             <span class="tour-kpi-lbl">系统预约率</span>
             <span class="tour-kpi-vals mono">${before.occupancyPct.toFixed(1)}% → ${after.occupancyPct.toFixed(1)}%</span>
             <span class="tour-kpi-delta ${occD.cls}">${escapeHtml(occD.text)}</span>
           </div>
-          <div class="tour-kpi-cell">
+          <div class="tour-kpi-cell${accChanged ? " is-changed" : ""}">
             <span class="tour-kpi-lbl">视觉感知精度</span>
             <span class="tour-kpi-vals mono">${accBeforeStr} → ${accAfterStr}</span>
             <span class="tour-kpi-delta ${accD.cls}">${escapeHtml(accD.text)}</span>
           </div>
-          <div class="tour-kpi-cell">
+          <div class="tour-kpi-cell${tkChanged ? " is-changed" : ""}">
             <span class="tour-kpi-lbl">工单数（待核验 / 累计）</span>
             <span class="tour-kpi-vals mono">${before.pendingTickets}/${before.totalTickets} → ${after.pendingTickets}/${after.totalTickets}</span>
             <span class="tour-kpi-delta ${tkD.cls}">累计 ${escapeHtml(tkD.text)} · 待核 ${escapeHtml(pendD.text)}</span>
           </div>
-          <div class="tour-kpi-cell">
+          <div class="tour-kpi-cell${remChanged ? " is-changed" : ""}">
             <span class="tour-kpi-lbl">信息中心只读提醒</span>
             <span class="tour-kpi-vals mono">${before.remindersSent} → ${after.remindersSent}</span>
             <span class="tour-kpi-delta ${remD.cls}">${escapeHtml(remD.text)}</span>
@@ -403,6 +521,7 @@
   function canClose() {
     if (!active) return true;
     if (!isComplexMode()) return true;
+    if (hasEverCompletedTour() || isInternalStaff()) return true;
     return currentIdx === 0 && !committed;
   }
 
@@ -729,6 +848,7 @@
           const snap = bridge?.getKpiSnapshot?.();
           step3BaselineKpi = snap || null;
           step3LatestKpi = snap || null;
+          step3AutoScrolledFloorplan = false;
         },
         onExit: () => {
           setLiveWatch(false);
@@ -737,15 +857,26 @@
         getComplexTasks: () => {
           const bag = ensureTaskBag("timeline");
           const played = Math.max(0, Number(bag.playedFrames) || 0);
+          const camPlayed = Math.max(0, Number(bag.playedCameraFrames) || 0);
+          const fpPlayed = Math.max(0, Number(bag.playedFloorplanFrames) || 0);
           const tasks = [
             {
-              id: "play_20_frames",
-              label: `播放全天并观察实景画面、平面图与四维 KPI 变化 ≥ ${PLAY_MIN_FRAMES} 帧（${Math.min(
-                played,
-                PLAY_MIN_FRAMES
-              )} / ${PLAY_MIN_FRAMES} 帧）`,
-              done: played >= PLAY_MIN_FRAMES,
+              id: "play_camera_frames",
+              label: `播放全天观摩「实景感知画面」演化 ≥ ${PLAY_MIN_CAMERA_FRAMES} 帧（${Math.min(
+                camPlayed,
+                PLAY_MIN_CAMERA_FRAMES
+              )} / ${PLAY_MIN_CAMERA_FRAMES} 帧）`,
+              done: camPlayed >= PLAY_MIN_CAMERA_FRAMES,
               focusSelector: "#btnPlay",
+            },
+            {
+              id: "play_floorplan_frames",
+              label: `播放全天观摩「108 座实时态势平面图」演化 ≥ ${PLAY_MIN_FLOORPLAN_FRAMES} 帧（${Math.min(
+                fpPlayed,
+                PLAY_MIN_FLOORPLAN_FRAMES
+              )} / ${PLAY_MIN_FLOORPLAN_FRAMES} 帧 · 总播 ${Math.min(played, PLAY_MIN_FRAMES)}/${PLAY_MIN_FRAMES}）`,
+              done: fpPlayed >= PLAY_MIN_FLOORPLAN_FRAMES && played >= PLAY_MIN_FRAMES,
+              focusSelector: "#floorplanGrid",
             },
             {
               id: "step_or_speed",
@@ -1049,6 +1180,9 @@
           if (bag.lastDiff && !step6ThresholdDiff) {
             step6ThresholdDiff = bag.lastDiff;
           }
+          if (bag.lastSliceDiff && !step6SliceDiff) {
+            step6SliceDiff = bag.lastSliceDiff;
+          }
           const snap = bridge?.getKpiSnapshot?.();
           if (isComplexMode() && snap && (snap.totalTickets === 0 || snap.remindersSent === 0)) {
             // Jump to 14:50 afternoon peak so pending tickets, grace tickets & reminders are all active
@@ -1062,12 +1196,21 @@
             (snap ? snap.totalTickets > 0 : false) ||
             document.querySelectorAll("#ticketList .ticket-card").length > 0;
           const tasks = [];
-          if (showThresholds && isElementVisible(document.getElementById("thresholdBox"))) {
+          const hasThresholdsUi = showThresholds && isElementVisible(document.getElementById("thresholdBox"));
+          if (hasThresholdsUi) {
             tasks.push({
               id: "threshold_adjust",
-              label: "展开「自定义 ▾」修改至少一项预警阈值并「应用并重算」，观察工单与提醒数量变化",
+              label: "展开「自定义 ▾」修改至少一项预警阈值并「应用并重算」（建议改小如 5/5/20 分）",
               done: Boolean(bag.thresholdAdjusted),
               focusSelector: "#thresholdBox",
+            });
+            tasks.push({
+              id: "threshold_observe_slice",
+              label: bag.thresholdAdjusted
+                ? "重算后任意点击一个时间切片（顶部时间轴/高光节点或下方切片按钮），观察工单与信息中心提醒数变化"
+                : "完成阈值重算后，任意点击一个时间切片观察新阈值下的工单与提醒数变化",
+              done: Boolean(bag.thresholdSliceObserved),
+              focusSelector: bag.thresholdAdjusted ? ".timeline-bar" : "#thresholdBox",
             });
           }
           tasks.push({
@@ -1105,23 +1248,28 @@
           const bag = ensureTaskBag("tickets");
           const diff = step6ThresholdDiff || bag.lastDiff || null;
           if (!diff) {
-            return `<div class="tour-kpi-hint">💡 建议把「人占座」或「未用/离座」调小（例如改为 <b>5 / 10 / 20 分</b>）点「应用并重算」，并可点下方按钮一键跳至末帧查看全天累计提醒与工单变化。</div>`;
+            return `<div class="tour-kpi-hint">💡 建议把「人占座 / 物品占座 / 未用离座」改小（如 <b>5 / 5 / 20 分</b>）点「应用并重算」，再任意点击一个时间切片即可直观对比工单与信息中心提醒数的真实变化。</div>`;
           }
           const { before, after, thresholds } = diff;
           const thStr = `${thresholds.t1_min}/${thresholds.t2_min}/${thresholds.absence_min}m`;
-          const endSnap = bag.lastFrameSnap || null;
-          const endNote = endSnap
-            ? `<div class="tour-kpi-hint" style="margin-top:6px">📌 当前全天末帧 (#${endSnap.pos + 1} · ${escapeHtml(
-                endSnap.timeLabel
-              )})：累计工单 <b>${endSnap.totalTickets}</b> 张 · 信息中心累计只读提醒 <b>${
-                endSnap.remindersSent
-              }</b> 条</div>`
-            : "";
+          const sliceDiff = step6SliceDiff || bag.lastSliceDiff || null;
+          const sliceCardHtml = sliceDiff
+            ? renderKpiDiffCardHtml(
+                `新阈值 (${thStr}) · 时间切片变化实测`,
+                sliceDiff.before,
+                sliceDiff.after,
+                `${sliceDiff.before.timeLabel}(#${sliceDiff.before.pos + 1}) → ${sliceDiff.after.timeLabel}(#${sliceDiff.after.pos + 1})`
+              )
+            : `<div class="tour-kpi-hint" style="margin-top:6px">👆 <b>下一步观察</b>：请直接点击顶部时间轴 / 高光胶囊，或点下方任意时间切片，观察新阈值（<b>${escapeHtml(
+                thStr
+              )}</b>）下工单总数与信息中心只读提醒数的实际变化：</div>`;
           return `
-            ${renderKpiDiffCardHtml("阈值调整前后 · 实际变化对照", before, after, `新阈值 ${thStr}`)}
-            ${endNote}
-            <div class="tour-inline-tools">
-              <button type="button" class="tour-mini-action" id="tourBtnJumpLastFrame">查看全天最后时刻 (#175) 累计提醒与工单变化 →</button>
+            ${renderKpiDiffCardHtml("阈值调整前后 · 当前帧对照", before, after, `新阈值 ${thStr}`)}
+            <div style="margin-top:6px">${sliceCardHtml}</div>
+            <div class="tour-inline-tools tour-slice-btns${sliceDiff ? "" : " is-prompt"}">
+              <button type="button" class="tour-mini-action" data-tour-slice-pos="42">11:27 留物切片</button>
+              <button type="button" class="tour-mini-action" data-tour-slice-pos="140">20:00 晚间满座</button>
+              <button type="button" class="tour-mini-action" data-tour-slice-pos="174">#175 全天末帧</button>
             </div>
           `;
         },
@@ -1664,10 +1812,13 @@
         </div>
         <div class="tour-live-watch-bar" id="tourLiveWatchBar">
           <div class="tour-lw-head">
-            <span class="tour-lw-badge" id="tourLwBadge">▶ 正在播放全天 · 0 / 20 帧</span>
-            <button type="button" class="tour-duck-btn" id="tourBtnExitLiveWatch">暂停并返回引导</button>
+            <span class="tour-lw-badge" id="tourLwBadge">▶ 正在播放全天 · 实景 0/10 · 平面图 0/10</span>
+            <div class="tour-lw-actions">
+              <button type="button" class="tour-duck-btn is-alt" id="tourBtnLwJumpView">↓ 看平面图</button>
+              <button type="button" class="tour-duck-btn" id="tourBtnExitLiveWatch">暂停并返回引导</button>
+            </div>
           </div>
-          <div class="tour-lw-sub" id="tourLwSub">请直接观察实景感知画面、108 座平面图与顶部四维 KPI 的实时变化（可切 4x 加速）</div>
+          <div class="tour-lw-sub" id="tourLwSub">请先观摩实景感知画面演化 10 帧，再滚动观摩 108 座实时态势平面图演化 10 帧（共 ≥20 帧，可切 4x 加速）</div>
           <div class="tour-lw-track"><div class="tour-lw-fill" id="tourLwFill"></div></div>
         </div>
         <div class="tour-pop-head">
@@ -1697,8 +1848,27 @@
         </div>
         <div class="tour-pop-bottom">
           <div class="tour-dots" id="tourDots" role="tablist" aria-label="引导步骤快捷导航"></div>
+          <form class="tour-internal-gate hidden" id="tourInternalGate" novalidate>
+            <div class="tour-internal-gate-row">
+              <input
+                type="password"
+                id="tourInternalTokenInput"
+                class="tour-internal-input"
+                maxlength="256"
+                autocomplete="new-password"
+                spellcheck="false"
+                placeholder="输入内部口令验证跳过全程"
+                aria-label="内部跳过口令"
+              />
+              <button type="submit" class="tour-internal-submit" id="tourBtnInternalVerify">验证跳过</button>
+            </div>
+            <div class="tour-internal-err hidden" id="tourInternalErr" role="alert"></div>
+          </form>
           <div class="tour-pop-foot">
-            <button type="button" class="tour-skip-btn" id="tourBtnSkip">跳过引导</button>
+            <div class="tour-foot-left">
+              <button type="button" class="tour-skip-btn" id="tourBtnSkip">跳过引导</button>
+              <button type="button" class="tour-internal-trigger hidden" id="tourBtnInternalToggle" title="内部人员输入口令可随时跳过全程引导">🔑 内部跳过</button>
+            </div>
             <div class="tour-nav-group">
               <button type="button" class="tour-btn-secondary" id="tourBtnPrev">上一步</button>
               <span class="tour-lock-pill hidden" id="tourLockPill">还需体验全部功能</span>
@@ -1752,13 +1922,25 @@
     bindFocusContainer(rootEl.querySelector("#tourFeatureList"));
     bindFocusContainer(rootEl.querySelector("#tourTaskList"));
 
-    // Delegate clicks inside extra slot (e.g. jump to last frame #175 in Step 6)
+    // Delegate clicks inside extra slot (e.g. jump to time slices in Step 6)
     rootEl.querySelector("#tourExtraSlot")?.addEventListener("click", (e) => {
-      if (e.target?.closest?.("#tourBtnJumpLastFrame")) {
+      const sliceBtn = e.target?.closest?.("button[data-tour-slice-pos]");
+      if (sliceBtn) {
         const snap = bridge?.getKpiSnapshot?.();
-        const lastPos = Math.max(0, (snap?.totalFrames || 175) - 1);
-        bridge?.jumpToPos?.(lastPos);
-        bridge?.showToast?.("已跳转至全天最后时刻 (#175)，请观察顶部累计工单与提醒总数！", 3200);
+        const maxPos = Math.max(0, (snap?.totalFrames || 175) - 1);
+        const pos = Math.max(0, Math.min(maxPos, Number(sliceBtn.dataset.tourSlicePos) || 0));
+        bridge?.jumpToPos?.(pos, "step6_slice");
+        return;
+      }
+    });
+
+    rootEl.querySelector("#tourBtnLwJumpView")?.addEventListener("click", () => {
+      const fpEl = document.getElementById("floorplanGrid");
+      const camEl = document.getElementById("cameraStage");
+      const fpVis = isElementMeaningfullyInViewport(fpEl);
+      const target = fpVis ? camEl : fpEl;
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
       }
     });
 
@@ -1769,6 +1951,68 @@
     rootEl.querySelector("#tourBtnSkip").addEventListener("click", () => {
       if (canClose()) close("skipped");
       else nudge();
+    });
+    rootEl.querySelector("#tourBtnInternalToggle")?.addEventListener("click", () => {
+      internalGateOpen = !internalGateOpen;
+      const gate = rootEl.querySelector("#tourInternalGate");
+      const errEl = rootEl.querySelector("#tourInternalErr");
+      if (gate) gate.classList.toggle("hidden", !internalGateOpen);
+      if (errEl) errEl.classList.add("hidden");
+      if (internalGateOpen) {
+        rootEl.querySelector("#tourInternalTokenInput")?.focus?.();
+      }
+      scheduleReposition();
+    });
+    rootEl.querySelector("#tourInternalGate")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (internalVerifyInFlight) return;
+      const inp = rootEl.querySelector("#tourInternalTokenInput");
+      const errEl = rootEl.querySelector("#tourInternalErr");
+      const btn = rootEl.querySelector("#tourBtnInternalVerify");
+      const tok = (inp?.value || "").trim();
+      if (!tok) {
+        if (errEl) {
+          errEl.textContent = "请输入内部口令";
+          errEl.classList.remove("hidden");
+        }
+        inp?.focus?.();
+        return;
+      }
+      if (errEl) errEl.classList.add("hidden");
+      internalVerifyInFlight = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "验证中...";
+      }
+      try {
+        const resp = await fetch("/api/tour/internal-skip-verify", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: tok }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data?.internal) {
+          throw new Error(data?.detail || "内部口令不正确");
+        }
+        if (inp) inp.value = "";
+        setInternalStaffVerified();
+        close("skipped");
+        bridge?.showToast?.("已通过内部身份验证，已跳过引导（随时可点顶栏「?」重看）", 3000);
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err?.message || "内部口令不正确";
+          errEl.classList.remove("hidden");
+        }
+        inp?.focus?.();
+        inp?.select?.();
+      } finally {
+        internalVerifyInFlight = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "验证跳过";
+        }
+      }
     });
     rootEl.querySelector("#tourBtnUnduck")?.addEventListener("click", () => unduck());
     rootEl.querySelector("#tourBtnExitLiveWatch")?.addEventListener("click", () => {
@@ -1854,9 +2098,15 @@
     setLiveWatch(false, { silent: true });
   }
 
+  function clearLiveWatchPanelGlow() {
+    document.querySelector(".panel-camera")?.classList.remove("tour-watch-glow");
+    document.querySelector(".panel-floorplan")?.classList.remove("tour-watch-glow");
+  }
+
   function setLiveWatch(on, { silent = false } = {}) {
     if (!popoverEl) {
       liveWatching = false;
+      clearLiveWatchPanelGlow();
       return;
     }
     if (liveWatching === Boolean(on)) {
@@ -1877,10 +2127,13 @@
       targetTagEl?.classList.add("hidden");
       clearSubHighlights();
       updateLiveWatchBar();
-    } else if (!silent && active) {
-      applySubHighlights(steps[currentIdx]);
-      applyElevatedElements(steps[currentIdx]);
-      positionStepVisuals(steps[currentIdx]);
+    } else {
+      clearLiveWatchPanelGlow();
+      if (!silent && active) {
+        applySubHighlights(steps[currentIdx]);
+        applyElevatedElements(steps[currentIdx]);
+        positionStepVisuals(steps[currentIdx]);
+      }
     }
   }
 
@@ -1888,30 +2141,70 @@
     if (!rootEl || !liveWatching) return;
     const bag = ensureTaskBag("timeline");
     const played = Math.max(0, Number(bag.playedFrames) || 0);
-    const pct = Math.min(100, Math.round((played / PLAY_MIN_FRAMES) * 100));
+    const camPlayed = Math.max(0, Number(bag.playedCameraFrames) || 0);
+    const fpPlayed = Math.max(0, Number(bag.playedFloorplanFrames) || 0);
+    const bothDone =
+      played >= PLAY_MIN_FRAMES &&
+      camPlayed >= PLAY_MIN_CAMERA_FRAMES &&
+      fpPlayed >= PLAY_MIN_FLOORPLAN_FRAMES;
+    const totalTarget = PLAY_MIN_CAMERA_FRAMES + PLAY_MIN_FLOORPLAN_FRAMES;
+    const progressNum =
+      Math.min(camPlayed, PLAY_MIN_CAMERA_FRAMES) + Math.min(fpPlayed, PLAY_MIN_FLOORPLAN_FRAMES);
+    const pct = Math.min(100, Math.round((progressNum / totalTarget) * 100));
+
     const badge = rootEl.querySelector("#tourLwBadge");
     const sub = rootEl.querySelector("#tourLwSub");
     const fill = rootEl.querySelector("#tourLwFill");
     const btn = rootEl.querySelector("#tourBtnExitLiveWatch");
+    const jumpBtn = rootEl.querySelector("#tourBtnLwJumpView");
+    const fpVisible = isElementMeaningfullyInViewport(document.getElementById("floorplanGrid"));
+    const camPanel = document.querySelector(".panel-camera");
+    const fpPanel = document.querySelector(".panel-floorplan");
+    if (camPanel) {
+      camPanel.classList.toggle("tour-watch-glow", !bothDone && camPlayed < PLAY_MIN_CAMERA_FRAMES);
+    }
+    if (fpPanel) {
+      fpPanel.classList.toggle(
+        "tour-watch-glow",
+        !bothDone && camPlayed >= PLAY_MIN_CAMERA_FRAMES && fpPlayed < PLAY_MIN_FLOORPLAN_FRAMES
+      );
+    }
+
     if (badge) {
-      badge.textContent =
-        played >= PLAY_MIN_FRAMES
-          ? `✓ 已观看 ${played} 帧（满 ${PLAY_MIN_FRAMES} 帧达标）`
-          : `▶ 播放全天中 · 已观摩 ${played} / ${PLAY_MIN_FRAMES} 帧`;
-      badge.classList.toggle("is-done", played >= PLAY_MIN_FRAMES);
+      badge.textContent = bothDone
+        ? `✓ 实景(${camPlayed}帧) & 平面图(${fpPlayed}帧) 均已达标！`
+        : `▶ 播放中 · 实景 ${Math.min(camPlayed, PLAY_MIN_CAMERA_FRAMES)}/${PLAY_MIN_CAMERA_FRAMES} 帧 · 平面图 ${Math.min(
+            fpPlayed,
+            PLAY_MIN_FLOORPLAN_FRAMES
+          )}/${PLAY_MIN_FLOORPLAN_FRAMES} 帧`;
+      badge.classList.toggle("is-done", bothDone);
     }
     if (fill) {
       fill.style.width = `${pct}%`;
-      fill.classList.toggle("is-done", played >= PLAY_MIN_FRAMES);
+      fill.classList.toggle("is-done", bothDone);
+    }
+    if (jumpBtn) {
+      jumpBtn.textContent = fpVisible ? "↑ 看实景图" : "↓ 看平面图";
     }
     if (sub) {
       const k = step3LatestKpi;
-      sub.textContent = k
-        ? `当前 ${k.timeLabel} (#${k.pos + 1}) · 预约率 ${k.occupancyPct.toFixed(1)}% · 工单 ${k.pendingTickets}/${k.totalTickets} · 提醒 ${k.remindersSent} · 请观察实景画面与平面图`
-        : "请观察实景感知画面、108 座平面图与顶部四维 KPI 的实时变化";
+      const kpiText = k
+        ? `当前 ${k.timeLabel}(#${k.pos + 1}) · 预约 ${k.occupancyPct.toFixed(1)}% · 工单 ${k.pendingTickets}/${k.totalTickets} · 提醒 ${k.remindersSent}`
+        : "";
+      if (bothDone) {
+        sub.textContent = `${kpiText} · 实景画面与 108 座平面图均已观摩达标，可点击右侧按钮返回引导`;
+      } else if (camPlayed >= PLAY_MIN_CAMERA_FRAMES && fpPlayed < PLAY_MIN_FLOORPLAN_FRAMES && !fpVisible) {
+        sub.textContent = `👇 实景图已达标！请向下滚动查看「108 座实时态势平面图」演化（或点「↓ 看平面图」）`;
+      } else if (fpPlayed >= PLAY_MIN_FLOORPLAN_FRAMES && camPlayed < PLAY_MIN_CAMERA_FRAMES) {
+        sub.textContent = `👆 平面图已达标！请向上滚动查看「实景感知画面」演化（或点「↑ 看实景图」）`;
+      } else {
+        sub.textContent = kpiText
+          ? `${kpiText} · ${fpVisible ? "正在统计 108 座平面图观摩帧数" : "正在统计实景感知画面观摩帧数"}`
+          : "请观察实景感知画面、108 座平面图与顶部四维 KPI 的实时变化";
+      }
     }
     if (btn) {
-      btn.textContent = played >= PLAY_MIN_FRAMES ? "完成观摩 · 返回引导 →" : "暂停并返回引导";
+      btn.textContent = bothDone ? "完成观摩 · 返回引导 →" : "暂停并返回引导";
     }
   }
 
@@ -2328,12 +2621,26 @@
     }
 
     // Strict footer gating in Complex Mode:
-    // - Only Step 1 (before committing) has skip & close buttons
+    // - First-time external users: only Step 1 (before committing) has skip & close buttons; Steps 2..11 offer discreet internal token skip
+    // - Internal staff (verified cookie/token) OR returning users who already completed once: can skip/close at ANY step!
     // - Steps 2..11 hide Next button until ALL sub-tasks are completed
     const allowCloseNow = canClose();
     const isLast = idx === steps.length - 1;
+    const freeSkipAll = hasEverCompletedTour() || isInternalStaff();
     if (closeBtn) closeBtn.classList.toggle("hidden", !allowCloseNow);
-    if (skipBtn) skipBtn.classList.toggle("hidden", !allowCloseNow || isLast);
+    if (skipBtn) {
+      skipBtn.classList.toggle("hidden", !allowCloseNow || (isLast && !freeSkipAll));
+      skipBtn.textContent = "跳过引导";
+    }
+    const internalToggle = rootEl.querySelector("#tourBtnInternalToggle");
+    const internalGate = rootEl.querySelector("#tourInternalGate");
+    if (internalToggle) {
+      internalToggle.classList.toggle("hidden", allowCloseNow || !complex);
+    }
+    if (internalGate && (allowCloseNow || !complex)) {
+      internalGateOpen = false;
+      internalGate.classList.add("hidden");
+    }
 
     if (nextBtn && lockPill) {
       const mustLockNext = complex && !isWelcome && !isDone;
@@ -2379,7 +2686,15 @@
 
     const warnEl = rootEl.querySelector("#tourWelcomeWarning");
     if (warnEl) {
-      if (isWelcomeStep && complex && !committed) {
+      if (isWelcomeStep && complex && isInternalStaff()) {
+        warnEl.innerHTML =
+          "<strong>🔓 已识别内部人员身份：</strong>无论是否体验过一遍，你在整个引导的<strong>任意步骤</strong>均可随时点击「跳过引导」、右上角「✕」或按 `Esc` 退出。";
+        warnEl.classList.remove("hidden");
+      } else if (isWelcomeStep && complex && hasEverCompletedTour()) {
+        warnEl.innerHTML =
+          "<strong>✨ 已完成过完整体验：</strong>你之前已完整体验过一遍系统功能，本次重新体验可在<strong>任意步骤</strong>随时点击「跳过引导」、右上角「✕」或按 `Esc` 退出。";
+        warnEl.classList.remove("hidden");
+      } else if (isWelcomeStep && complex && !committed) {
         warnEl.innerHTML =
           "<strong>⚠️ 完整功能实操提示：</strong>点击下方「开始完整实操体验」后，你将<strong>完整体验系统的所有展示功能</strong>（每步体验完全部功能后才会出现「下一步」，且除本步外后续禁止跳过；中途关闭网页再次打开也会自动续接当前进度）。如仅需跳过，请现在点击左下角「跳过引导」。";
         warnEl.classList.remove("hidden");
@@ -2617,9 +2932,15 @@
         } else {
           const bag = ensureTaskBag("timeline");
           const played = Number(bag.playedFrames) || 0;
+          const camPlayed = Number(bag.playedCameraFrames) || 0;
+          const fpPlayed = Number(bag.playedFloorplanFrames) || 0;
+          const needMore =
+            played < PLAY_MIN_FRAMES ||
+            camPlayed < PLAY_MIN_CAMERA_FRAMES ||
+            fpPlayed < PLAY_MIN_FLOORPLAN_FRAMES;
           const atEnd = Boolean(detail.kpi && detail.kpi.pos >= detail.kpi.totalFrames - 1);
-          // If playback started near closing time and hit the last frame before reaching 20 frames, auto-wrap to frame 0
-          if (atEnd && liveWatching && played > 0 && played < PLAY_MIN_FRAMES) {
+          // If playback started near closing time and hit the last frame before reaching target frames, auto-wrap to frame 0
+          if (atEnd && liveWatching && played > 0 && needMore) {
             setTimeout(() => {
               if (active && steps[currentIdx]?.id === "timeline" && liveWatching) {
                 bridge?.startPlay?.();
@@ -2642,13 +2963,33 @@
         return;
       }
       if (step.id === "tickets" && complex) {
-        if (detail.after && detail.after.pos >= detail.after.totalFrames - 1) {
-          ensureTaskBag("tickets").lastFrameSnap = detail.after;
+        const bag = ensureTaskBag("tickets");
+        const isUserSliceJump =
+          detail.source === "highlight" ||
+          detail.source === "slider" ||
+          detail.source === "step" ||
+          detail.source === "step6_slice";
+        if (bag.thresholdAdjusted && isUserSliceJump && detail.before && detail.after) {
+          if (detail.before.pos !== detail.after.pos) {
+            bag.thresholdSliceObserved = true;
+            step6SliceDiff = { before: detail.before, after: detail.after };
+            bag.lastSliceDiff = step6SliceDiff;
+          } else if (!bag.thresholdSliceObserved) {
+            bridge?.showToast?.("当前已在该时间切片，请点击另一个不同的时间切片观察变化", 2600);
+          }
         }
         requestAnimationFrame(() => {
           if (!active || steps[currentIdx]?.id !== "tickets") return;
           applySubHighlights(steps[currentIdx]);
-          syncStepCompletion(steps[currentIdx], currentIdx);
+          syncStepCompletion(
+            steps[currentIdx],
+            currentIdx,
+            bag.thresholdSliceObserved && isUserSliceJump
+              ? {
+                  customMsg: `✓ 已切换至 ${detail.after?.timeLabel || ""} (#${(detail.after?.pos || 0) + 1})！请对比新阈值下工单总数与信息中心只读提醒数的真实变化`,
+                }
+              : {}
+          );
         });
         return;
       }
@@ -2659,11 +3000,43 @@
           const bag = ensureTaskBag("timeline");
           if (detail.source === "play") {
             if (bridge?.getPageMode?.() === "staff") {
-              bag.playedFrames = (Number(bag.playedFrames) || 0) + 1;
-              if (bag.playedFrames === PLAY_MIN_FRAMES) {
+              const camEl = document.getElementById("cameraStage");
+              const fpEl = document.getElementById("floorplanGrid");
+              const camVis = isElementMeaningfullyInViewport(camEl);
+              const fpVis = isElementMeaningfullyInViewport(fpEl);
+              if (camVis || fpVis) {
+                bag.playedFrames = (Number(bag.playedFrames) || 0) + 1;
+              }
+              if (camVis) {
+                bag.playedCameraFrames = (Number(bag.playedCameraFrames) || 0) + 1;
+              }
+              if (fpVis) {
+                bag.playedFloorplanFrames = (Number(bag.playedFloorplanFrames) || 0) + 1;
+              }
+              // Once camera has been watched for >= 10 frames and floorplan is still below the fold, smoothly scroll to floorplan!
+              if (
+                !step3AutoScrolledFloorplan &&
+                (bag.playedCameraFrames || 0) >= PLAY_MIN_CAMERA_FRAMES &&
+                (bag.playedFloorplanFrames || 0) < PLAY_MIN_FLOORPLAN_FRAMES &&
+                !fpVis &&
+                fpEl
+              ) {
+                step3AutoScrolledFloorplan = true;
+                fpEl.scrollIntoView({ behavior: "smooth", block: "center" });
                 bridge?.showToast?.(
-                  `✓ 已观摩满 ${PLAY_MIN_FRAMES} 帧全天实景与平面图演化！可随时暂停返回引导完成其余项`,
-                  3500
+                  `✓ 实景画面已观摩满 ${PLAY_MIN_CAMERA_FRAMES} 帧！已自动滚动至「108 座实时态势平面图」，请继续观摩平面图变化 ${PLAY_MIN_FLOORPLAN_FRAMES} 帧`,
+                  4000
+                );
+              }
+              const allPlayDone =
+                (bag.playedFrames || 0) >= PLAY_MIN_FRAMES &&
+                (bag.playedCameraFrames || 0) >= PLAY_MIN_CAMERA_FRAMES &&
+                (bag.playedFloorplanFrames || 0) >= PLAY_MIN_FLOORPLAN_FRAMES;
+              if (allPlayDone && !bag.playDoneNotified) {
+                bag.playDoneNotified = true;
+                bridge?.showToast?.(
+                  `🎉 实景画面与 108 座平面图均已观摩达标（共 ${bag.playedFrames} 帧）！可随时暂停返回引导`,
+                  3800
                 );
               }
             }
@@ -2748,8 +3121,15 @@
         const bag = ensureTaskBag("tickets");
         bag.thresholdAdjusted = true;
         bag.lastDiff = step6ThresholdDiff;
+        // Highlight timeline bar so user can also click any top timeline highlight/slider directly
+        const tlBar = document.querySelector(".timeline-bar");
+        if (tlBar && !activeSubHighlightEls.includes(tlBar)) {
+          tlBar.classList.add("tour-sub-highlight");
+          activeSubHighlightEls.push(tlBar);
+        }
         syncStepCompletion(step, currentIdx, {
-          customMsg: "✓ 已重算预警阈值！请在引导窗与顶部 KPI 对比工单数和信息中心提醒数的真实变化",
+          customMsg:
+            "✓ 阈值已重算！接下来请点击任意时间切片（顶部时间轴/高光节点或下方切片按钮），观察工单与信息中心提醒数变化",
         });
       }
       return;
@@ -2963,7 +3343,9 @@
     step2LatestKpi = null;
     step3BaselineKpi = null;
     step3LatestKpi = null;
+    step3AutoScrolledFloorplan = false;
     step6ThresholdDiff = null;
+    step6SliceDiff = null;
     opsAgentPending = false;
     readerFindPending = false;
     readerRepairPending = false;
@@ -3052,7 +3434,13 @@
     }
 
     bridge?.cleanupStepOverlays?.();
-    writeTourStorage(reason === "completed" ? "completed" : "skipped");
+    if (reason === "completed") {
+      markEverCompletedTour();
+      writeTourStorage("completed");
+    } else {
+      // Preserve "completed" marker if user already finished once and skipped during a replay
+      writeTourStorage(hasEverCompletedTour() ? "completed" : "skipped");
+    }
     clearProgress();
     rootEl?.classList.add("hidden");
     spotlightEl?.classList.add("hidden");
@@ -3129,6 +3517,7 @@
     }
 
     const forceByUrl = hasForceQueryParam();
+    void probeInternalStaffStatus();
     const pendingProg = readProgress();
     const hasCommittedComplex =
       isComplexMode() && Boolean(pendingProg?.committed) && readTourStorage() !== "completed";
@@ -3166,6 +3555,7 @@
     resetAndStart: () => {
       try {
         window.localStorage?.removeItem(TOUR_STORAGE_KEY);
+        window.localStorage?.removeItem(TOUR_EVER_COMPLETED_KEY);
       } catch {
         // Ignore
       }

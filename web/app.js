@@ -4443,7 +4443,7 @@
       isPlaying: () => Boolean(state.playing),
       startPlay: () => startPlay(),
       stopPlay: () => stopPlay(),
-      jumpToPos: (pos) => jumpTo(pos, "tour"),
+      jumpToPos: (pos, source = "tour") => jumpTo(pos, source),
       getSiteSetting: (key, fallback = true) => {
         const raw = getSiteSettingValue(key, undefined);
         if (raw !== undefined) return raw;

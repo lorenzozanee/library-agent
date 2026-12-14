@@ -1,6 +1,8 @@
 (() => {
   const TOUR_STORAGE_KEY = "zagent_onboarding_tour_v1";
   const TOUR_PROGRESS_KEY = "zagent_onboarding_tour_v1_progress";
+  const TOUR_EVER_COMPLETED_KEY = "zagent_onboarding_tour_v1_ever_completed";
+  const TOUR_INTERNAL_SESSION_KEY = "zagent_tour_internal_ok_v1";
   const REQUIRED_REPORT_FILE = "evolution_report_20261211_180600.html";
   const REQUIRED_REPORT_TITLE = "C200 东区视觉 ROI 从未调优（v4）到极致优化（v9）全链路演进专题报告";
   const OUR_MIN_ACTIVE_MS = 5000;
@@ -118,6 +120,29 @@
 
   let evoReportsEntryEnabled = true;
   let serverReportsMeta = null; // null = not yet fetched; array = real unfiltered list from /api/evolution/reports
+  let internalStaffVerified = false;
+
+  try {
+    if (window.sessionStorage?.getItem(TOUR_INTERNAL_SESSION_KEY) === "1") {
+      internalStaffVerified = true;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+
+  // Check if caller is authenticated internal staff (/our owner cookie) -> allow skipping at any time
+  fetch("/api/our/auth/status", { credentials: "same-origin", cache: "no-store" })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      if (!destroyed && data?.authenticated) {
+        internalStaffVerified = true;
+        try {
+          window.sessionStorage?.setItem(TOUR_INTERNAL_SESSION_KEY, "1");
+        } catch {}
+        renderHud();
+      }
+    })
+    .catch(() => {});
 
   // Verify live server setting in background: if admin switched to Easy Mode, hide companion;
   // if show_evolution_reports_entry is disabled, exempt /evolution sub-tasks to avoid deadlocks.
@@ -309,6 +334,28 @@
     }
   }
 
+  function hasEverCompletedTour() {
+    try {
+      return window.localStorage?.getItem(TOUR_EVER_COMPLETED_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function canSkipCompanion() {
+    return Boolean(hasEverCompletedTour() || internalStaffVerified);
+  }
+
+  function skipReplayTour() {
+    try {
+      window.localStorage?.setItem(TOUR_STORAGE_KEY, hasEverCompletedTour() ? "completed" : "skipped");
+      window.localStorage?.removeItem(TOUR_PROGRESS_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    teardown();
+  }
+
   function ensureHud() {
     if (hudEl) return hudEl;
     hudEl = document.createElement("aside");
@@ -318,6 +365,10 @@
     hudEl.setAttribute("aria-label", "新手引导第 8 步跨页进度");
     document.body.appendChild(hudEl);
     hudEl.addEventListener("click", (e) => {
+      if (e.target?.closest?.("#ztcSkipBtn")) {
+        skipReplayTour();
+        return;
+      }
       if (e.target?.closest?.("#ztcToggleBtn")) {
         collapsed = !collapsed;
         renderHud();
@@ -474,7 +525,10 @@
           <span class="ztc-badge">跨页实操 · ${completedItems}/${totalItems}</span>
           <span class="ztc-head-title">${allDone ? "可返回 /staff 继续" : "自进化闭环实操"}</span>
         </div>
-        <button type="button" class="ztc-toggle-btn" id="ztcToggleBtn">${collapsed ? "展开进度" : "收起"}</button>
+        <div style="display:flex;align-items:center;gap:5px;flex-shrink:0">
+          ${canSkipCompanion() ? '<button type="button" class="ztc-toggle-btn" id="ztcSkipBtn">跳过引导</button>' : ""}
+          <button type="button" class="ztc-toggle-btn" id="ztcToggleBtn">${collapsed ? "展开进度" : "收起"}</button>
+        </div>
       </div>
       <div class="ztc-body">
         <div class="ztc-status-bar">${escapeHtml(statusText)}</div>
