@@ -489,7 +489,7 @@ class TestApiAndAgentSecurityIntegration(unittest.TestCase):
                     self.assertEqual(r_det_anon.headers.get("cache-control"), "no-store")
                     self.assertIn("script-src 'self'", r_det_anon.headers.get("content-security-policy", ""))
                     self.assertIn('/evolution-report-lightbox.js?v=1', r_det_anon.text)
-                    self.assertIn('/tour-companion.js?v=2', r_det_anon.text)
+                    self.assertIn('/tour-companion.js?v=3', r_det_anon.text)
                     self.assertIn('/tour-companion.css?v=1', r_det_anon.text)
                     self.assertIn('href="/evolution"', r_det_anon.text)
                     self.assertNotIn("alert(1)", r_det_anon.text)
@@ -542,6 +542,62 @@ class TestApiAndAgentSecurityIntegration(unittest.TestCase):
                 api_app._site_settings = orig_site_settings
                 with api_app._report_html_cache_lock:
                     api_app._report_html_cache.clear()
+
+    def test_tour_internal_skip_verify_endpoint(self) -> None:
+        """Internal staff (owner cookie, EVOLUTION_OWNER_TOKEN, or EVOLUTION_INTERNAL_TOKEN)
+        can verify skip-all tour privilege without privilege escalation or plaintext leakage."""
+        import os
+        from unittest.mock import patch
+
+        from fastapi.testclient import TestClient
+
+        import api.app as api_app
+
+        api_app.reset_all_rate_limiters()
+        client = TestClient(api_app.app)
+
+        # Unconfigured -> fail closed 503
+        with patch.dict(
+            os.environ,
+            {"EVOLUTION_OWNER_TOKEN": "", "EVOLUTION_INTERNAL_TOKEN": ""},
+            clear=False,
+        ):
+            r_503 = client.post("/api/tour/internal-skip-verify", json={"token": "any"})
+            self.assertEqual(r_503.status_code, 503)
+
+        # Configured team & owner tokens
+        with patch.dict(
+            os.environ,
+            {
+                "EVOLUTION_OWNER_TOKEN": "owner-tok-999",
+                "EVOLUTION_INTERNAL_TOKEN": "team-tok-888",
+            },
+            clear=False,
+        ):
+            # Wrong token -> 401
+            r_bad = client.post("/api/tour/internal-skip-verify", json={"token": "wrong"})
+            self.assertEqual(r_bad.status_code, 401)
+            self.assertNotIn("wrong", r_bad.text)
+
+            # Team token -> 200 internal=True, MUST NOT set owner cookie or unlock /api/settings/admin
+            r_team = client.post("/api/tour/internal-skip-verify", json={"token": "team-tok-888"})
+            self.assertEqual(r_team.status_code, 200)
+            self.assertEqual(r_team.json().get("internal"), True)
+            self.assertNotIn("set-cookie", {k.lower() for k in r_team.headers.keys()})
+            self.assertEqual(client.get("/api/settings/admin").status_code, 401)
+
+            # Owner token -> 200 internal=True
+            r_owner = client.post("/api/tour/internal-skip-verify", json={"token": "owner-tok-999"})
+            self.assertEqual(r_owner.status_code, 200)
+            self.assertEqual(r_owner.json().get("internal"), True)
+
+            # Authenticated /our session cookie -> 200 internal=True even with empty token body
+            r_login = client.post("/api/our/auth/login", json={"token": "owner-tok-999"})
+            self.assertEqual(r_login.status_code, 200)
+            r_sess = client.post("/api/tour/internal-skip-verify", json={"token": ""})
+            self.assertEqual(r_sess.status_code, 200)
+            self.assertEqual(r_sess.json().get("method"), "session")
+            self.assertIn("no-store", r_sess.headers.get("cache-control", ""))
 
 
 if __name__ == "__main__":

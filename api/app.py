@@ -1332,6 +1332,35 @@ def our_auth_logout(request: Request) -> JSONResponse:
     return resp
 
 
+@app.post("/api/tour/internal-skip-verify")
+def verify_tour_internal_skip(req: OurLoginRequest, request: Request) -> JSONResponse:
+    """Verify whether the caller is internal staff allowed to skip onboarding tour at any step.
+
+    Accepts either an already-authenticated /our owner session cookie OR a valid
+    EVOLUTION_INTERNAL_TOKEN / EVOLUTION_OWNER_TOKEN (rate-limited per IP, never minting an owner cookie).
+    """
+    if _is_owner_request_authenticated(request, enforce_header_rate_limit=True):
+        return JSONResponse(
+            {"internal": True, "method": "session"},
+            headers={"Cache-Control": "no-store"},
+        )
+    configured = bool(_get_configured_internal_token() or _get_configured_owner_token())
+    if not configured:
+        raise HTTPException(
+            status_code=503,
+            detail="服务端尚未配置内部口令",
+        )
+    client_ip = _extract_client_ip(request)
+    hit_ts = _our_login_rate_limiter.check_and_record(client_ip)
+    if not _is_valid_internal_token(req.token):
+        raise HTTPException(status_code=401, detail="内部口令不正确，请核对后重试")
+    _our_login_rate_limiter.unrecord(client_ip, hit_ts)
+    return JSONResponse(
+        {"internal": True, "method": "token"},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/api/settings/public")
 def get_public_site_settings() -> JSONResponse:
     return JSONResponse(
