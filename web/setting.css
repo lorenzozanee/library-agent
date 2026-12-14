@@ -745,6 +745,117 @@ html[data-theme="dark"] .theme-toggle-btn:hover {
   border-top: 1px dashed var(--border);
 }
 
+/* Single-select Mode Cards (e.g. Tour Easy / Complex Mode) */
+.ss-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ss-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  padding: 11px 13px;
+  border-radius: 11px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--panel-alt);
+  color: var(--ink-muted);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.16s, background 0.16s, color 0.16s, box-shadow 0.16s, transform 0.12s;
+}
+
+.ss-card:hover:not(:disabled) {
+  border-color: var(--sjtu);
+  transform: translateY(-1px);
+}
+
+.ss-card:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.ss-radio {
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--panel);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  color: #ffffff;
+  flex-shrink: 0;
+}
+
+.ss-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ss-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ss-short {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--ink);
+}
+
+.ss-sub {
+  font-size: 12px;
+  color: var(--ink-subtle);
+  line-height: 1.45;
+}
+
+.ss-card.is-selected {
+  border-color: var(--sjtu);
+  background: var(--sjtu-soft);
+  color: var(--ink);
+  box-shadow: 0 0 0 1px var(--sjtu), 0 3px 10px rgba(158, 27, 50, 0.14);
+}
+
+.ss-card.is-selected .ss-radio {
+  border-color: var(--sjtu);
+  background: var(--sjtu);
+}
+
+.ss-card.is-selected .ss-short {
+  color: var(--sjtu);
+}
+
+.ss-card.is-complex.is-selected {
+  border-color: var(--emerald);
+  background: var(--emerald-soft);
+  box-shadow: 0 0 0 1px var(--emerald), 0 3px 10px rgba(5, 150, 105, 0.16);
+}
+
+.ss-card.is-complex.is-selected .ss-radio {
+  border-color: var(--emerald);
+  background: var(--emerald);
+}
+
+.ss-card.is-complex.is-selected .ss-short {
+  color: var(--emerald);
+}
+
+@media (max-width: 680px) {
+  .ss-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* Toast */
 .toast-banner {
   position: fixed;

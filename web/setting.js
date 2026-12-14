@@ -134,13 +134,32 @@
     for (const [gk, grp] of groupMap) {
       const hasNumbers = grp.items.some((i) => i.type === "number");
       const hasMultiSelect = grp.items.some((i) => i.type === "multi_select");
-      const boolItems = grp.items.filter((i) => i.type !== "number" && i.type !== "multi_select");
+      const hasSingleSelect = grp.items.some((i) => i.type === "single_select");
+      const boolItems = grp.items.filter(
+        (i) => i.type !== "number" && i.type !== "multi_select" && i.type !== "single_select"
+      );
       const enabledCount = boolItems.filter((i) => i.value).length;
       const headBadge = hasNumbers
         ? (() => {
             const zMin = Number(payload.settings?.camera_zoom_min ?? 3.0);
             const zMax = Number(payload.settings?.camera_zoom_max ?? 8.0);
             return `当前范围 ${zMin.toFixed(1)}× ~ ${zMax.toFixed(1)}×`;
+          })()
+        : hasSingleSelect && hasMultiSelect
+        ? (() => {
+            const ssItem = grp.items.find((i) => i.type === "single_select");
+            const ssOpt = (ssItem?.options || []).find((o) => o.value === ssItem?.value);
+            const ssLabel = ssOpt?.short_label || ssItem?.value || "";
+            const msItem = grp.items.find((i) => i.type === "multi_select");
+            const selLen = Array.isArray(msItem?.value) ? msItem.value.length : 0;
+            const totLen = Array.isArray(msItem?.options) ? msItem.options.length : 0;
+            return `${ssLabel} · 已选 ${selLen} / ${totLen} 步`;
+          })()
+        : hasSingleSelect
+        ? (() => {
+            const ssItem = grp.items.find((i) => i.type === "single_select");
+            const ssOpt = (ssItem?.options || []).find((o) => o.value === ssItem?.value);
+            return ssOpt?.short_label || String(ssItem?.value || "");
           })()
         : hasMultiSelect
         ? (() => {
@@ -155,6 +174,53 @@
         .map((item) => {
           const disabled = state.savingKeys.has(item.key) || state.savingKeys.has(`group:${gk}`);
           const safeKey = escapeHtml(item.key);
+          if (item.type === "single_select") {
+            const curVal = String(item.value ?? item.default ?? "");
+            const opts = Array.isArray(item.options) ? item.options : [];
+            const cardsHtml = opts
+              .map((opt) => {
+                const val = String(opt.value || "");
+                const isSel = val === curVal;
+                const isComplex = val === "complex";
+                const shortText = escapeHtml(opt.short_label || val);
+                const subText = escapeHtml(opt.label || "");
+                return `
+                  <button
+                    type="button"
+                    role="radio"
+                    class="ss-card${isSel ? " is-selected" : ""}${isComplex ? " is-complex" : ""}"
+                    data-ss-key="${safeKey}"
+                    data-ss-val="${escapeHtml(val)}"
+                    aria-checked="${isSel ? "true" : "false"}"
+                    ${disabled ? "disabled" : ""}
+                  >
+                    <span class="ss-radio" aria-hidden="true">${isSel ? "●" : ""}</span>
+                    <span class="ss-body">
+                      <span class="ss-top">
+                        <span class="ss-short mono">${shortText}</span>
+                        ${isComplex ? '<span class="ms-chip-tag is-ft-tag">推荐 · 全功能实操</span>' : '<span class="ms-chip-tag">原版轻松模式</span>'}
+                      </span>
+                      <span class="ss-sub">${subText}</span>
+                    </span>
+                  </button>
+                `;
+              })
+              .join("");
+            return `
+              <div class="setting-row setting-row-block" data-setting-row="${safeKey}">
+                <div class="setting-info">
+                  <div class="setting-title-line">
+                    <span class="setting-title">${escapeHtml(item.label)}</span>
+                    <span class="setting-key-pill mono">${safeKey}</span>
+                  </div>
+                  <p class="setting-desc">${escapeHtml(item.description)}</p>
+                </div>
+                <div class="ss-grid" role="radiogroup" aria-label="${escapeHtml(item.label)}">
+                  ${cardsHtml}
+                </div>
+              </div>
+            `;
+          }
           if (item.type === "multi_select") {
             const selected = new Set(Array.isArray(item.value) ? item.value : []);
             const opts = Array.isArray(item.options) ? item.options : [];
@@ -444,10 +510,46 @@
         handleApplyMultiSelectPreset(btn.dataset.msPreset, btn.dataset.preset);
       });
     });
+
+    groupsContainer.querySelectorAll("button[data-ss-key]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        handleSelectSingleOption(btn.dataset.ssKey, btn.dataset.ssVal);
+      });
+    });
   }
 
   function findSettingItem(key) {
     return (state.payload?.items || []).find((i) => i.key === key) || null;
+  }
+
+  async function handleSelectSingleOption(key, val) {
+    const item = findSettingItem(key);
+    if (!item || !val || state.savingKeys.has(key)) return;
+    if (String(item.value ?? "") === String(val)) return;
+    const opts = Array.isArray(item.options) ? item.options : [];
+    const optMeta = opts.find((o) => String(o.value) === String(val));
+    state.savingKeys.add(key);
+    renderSettings();
+    try {
+      const updated = await apiJson("/api/settings/admin", {
+        method: "PUT",
+        body: JSON.stringify({ settings: { [key]: val } }),
+      });
+      state.payload = updated;
+      showToast(`引导等级已切换为「${optMeta?.short_label || val}」，全站在线页面即将同步生效`);
+    } catch (err) {
+      if (err.status === 401 || err.status === 503) {
+        state.authenticated = false;
+        state.payload = null;
+        renderAuthView();
+        showToast("授权已失效，请重新验证口令");
+        return;
+      }
+      showToast(`保存失败：${err.message}`);
+    } finally {
+      state.savingKeys.delete(key);
+      if (state.authenticated) renderSettings();
+    }
   }
 
   async function saveMultiSelectSetting(key, nextValues, toastText) {

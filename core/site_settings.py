@@ -29,7 +29,21 @@ PREFERRED_VISION_MODEL_ORDER: tuple[str, ...] = (
     "yolo11n",
 )
 
-SettingValue = bool | float | list[str]
+SettingValue = bool | float | str | list[str]
+
+TOUR_MODE_OPTIONS: tuple[dict[str, Any], ...] = (
+    {
+        "value": "easy",
+        "short_label": "Easy Mode",
+        "label": "轻松引导模式（随时可跳过或点下一步）",
+    },
+    {
+        "value": "complex",
+        "short_label": "Complex Mode",
+        "label": "完整实操模式（禁中途跳过，全功能体验后解锁下一步）",
+    },
+)
+ALL_TOUR_MODE_VALUES: tuple[str, ...] = tuple(opt["value"] for opt in TOUR_MODE_OPTIONS)
 
 TOUR_STEP_OPTIONS: tuple[dict[str, Any], ...] = (
     {"value": "welcome", "short_label": "欢迎", "label": "欢迎总览与全站导览"},
@@ -57,6 +71,16 @@ SITE_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
         "options": [dict(opt) for opt in VISION_MODEL_OPTIONS],
         "min_selected": 1,
         "default": list(ALL_VISION_MODEL_VALUES),
+    },
+    {
+        "key": "tour_mode",
+        "type": "single_select",
+        "group": "onboarding_tour",
+        "group_label": "新手引导教程",
+        "label": "新手引导严格等级（Easy Mode / Complex Mode）",
+        "description": "控制首次访问高亮实操引导的严格程度：Easy Mode 为原版轻松模式，每步均展示下一步且可随时跳过或点圆点跳步；Complex Mode 为完整实操模式，仅第 1 步允许跳过，后续每步隐藏下一步直至完整体验本步全部核心功能（含模型/时间切片四维 KPI 变化观察、播放全天 ≥20 帧、放大 3 处实景、点开 2 个座位、调阈值观变化、等待智能体回复、跨页体验 /our 与划底阅读专题及任意自进化报告、读者全功能与真实提交反馈），中途关闭网页再回来自动续接进度。",
+        "options": [dict(opt) for opt in TOUR_MODE_OPTIONS],
+        "default": "complex",
     },
     {
         "key": "visible_tour_steps",
@@ -240,6 +264,8 @@ SITE_SETTINGS_DEFAULTS: dict[str, SettingValue] = {
         if item.get("type") == "number"
         else list(item["default"])
         if item.get("type") == "multi_select"
+        else str(item["default"])
+        if item.get("type") == "single_select"
         else bool(item["default"])
     )
     for item in SITE_SETTINGS_SCHEMA
@@ -273,6 +299,13 @@ def _validate_setting_value(key: str, val: Any) -> SettingValue:
         if num < lo or num > hi:
             raise ValueError(f"配置项 {key} 超出允许范围 [{lo}, {hi}]")
         return num
+    if kind == "single_select":
+        if not isinstance(val, str):
+            raise ValueError(f"配置项 {key} 必须为字符串选项")
+        allowed_set = {str(opt["value"]) for opt in meta.get("options", ())}
+        if val not in allowed_set:
+            raise ValueError(f"配置项 {key} 包含不支持的选项: {val!r}")
+        return val
     if kind == "multi_select":
         if not isinstance(val, list):
             raise ValueError(f"配置项 {key} 必须为字符串数组")

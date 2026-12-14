@@ -2081,9 +2081,35 @@ class TestToolsAndAgent(unittest.TestCase):
                         r_new_dev.json()["site_settings"]["visible_vision_models"],
                         ["yolo11s"],
                     )
-                    # Reset restores all 7 visible models
+                    # tour_mode single_select: defaults to "complex", rejects invalid/non-string values, persists & resets
+                    self.assertEqual(r_admin.json()["settings"]["tour_mode"], "complex")
+                    self.assertEqual(
+                        client.put(
+                            "/api/settings/admin",
+                            json={"settings": {"tour_mode": "invalid_mode"}},
+                        ).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        client.put(
+                            "/api/settings/admin",
+                            json={"settings": {"tour_mode": True}},
+                        ).status_code,
+                        400,
+                    )
+                    r_easy = client.put(
+                        "/api/settings/admin",
+                        json={"settings": {"tour_mode": "easy"}},
+                    )
+                    self.assertEqual(r_easy.status_code, 200)
+                    self.assertEqual(r_easy.json()["settings"]["tour_mode"], "easy")
+                    reloaded_tour = SiteSettingsStore(Path(tmpdir) / "site_settings.json")
+                    self.assertEqual(reloaded_tour.get_public_values()["tour_mode"], "easy")
+
+                    # Reset restores all 7 visible models and tour_mode="complex"
                     r_reset2 = client.post("/api/settings/admin/reset")
                     self.assertEqual(r_reset2.status_code, 200)
+                    self.assertEqual(r_reset2.json()["settings"]["tour_mode"], "complex")
                     self.assertEqual(
                         r_reset2.json()["settings"]["visible_vision_models"],
                         [
