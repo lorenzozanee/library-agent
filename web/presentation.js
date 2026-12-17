@@ -18,8 +18,94 @@
   const notesBody = document.getElementById("notesBody");
   const btnCloseNotes = document.getElementById("btnCloseNotes");
   const endgameVideo = document.getElementById("endgameVideo");
+  const liveDemoOverlay = document.getElementById("liveDemoOverlay");
+  const liveDemoStage = document.getElementById("liveDemoStage");
+  const liveDemoVideo = document.getElementById("liveDemoVideo");
+  const btnPlayLiveDemoHero = document.getElementById("btnPlayLiveDemoHero");
+  const btnPlayLiveDemoBar = document.getElementById("btnPlayLiveDemoBar");
+  const btnDemoTogglePlay = document.getElementById("btnDemoTogglePlay");
+  const btnDemoClose = document.getElementById("btnDemoClose");
 
   let currentIndex = 0;
+
+  function isLiveDemoOpen() {
+    return Boolean(liveDemoOverlay && liveDemoOverlay.classList.contains("is-open"));
+  }
+
+  function syncShellDarkChrome() {
+    const isDark = Boolean(
+      (slides[currentIndex] && slides[currentIndex].classList.contains("slide-dark")) ||
+      isLiveDemoOpen()
+    );
+    shell.classList.toggle("is-dark-slide", isDark);
+  }
+
+  function syncDemoPlayButtonLabel() {
+    if (!btnDemoTogglePlay || !liveDemoVideo) return;
+    btnDemoTogglePlay.textContent = liveDemoVideo.paused ? "▶ 继续播放" : "⏸ 暂停";
+  }
+
+  function openLiveDemoVideo() {
+    if (!liveDemoOverlay || !liveDemoVideo) return;
+    liveDemoOverlay.classList.add("is-open");
+    liveDemoOverlay.setAttribute("aria-hidden", "false");
+    syncShellDarkChrome();
+    if (liveDemoVideo.ended) {
+      try { liveDemoVideo.currentTime = 0; } catch (_) {}
+    }
+    const p = liveDemoVideo.play();
+    if (p && typeof p.catch === "function") {
+      p.catch(() => {});
+    }
+    syncDemoPlayButtonLabel();
+  }
+
+  function closeLiveDemoVideo() {
+    if (!liveDemoOverlay) return;
+    const wasOpen = isLiveDemoOpen();
+    if (liveDemoVideo && !liveDemoVideo.paused) {
+      try { liveDemoVideo.pause(); } catch (_) {}
+    }
+    if (!wasOpen) return;
+    liveDemoOverlay.classList.remove("is-open");
+    liveDemoOverlay.setAttribute("aria-hidden", "true");
+    syncDemoPlayButtonLabel();
+    syncShellDarkChrome();
+  }
+
+  function toggleLiveDemoPlay() {
+    if (!liveDemoVideo) return;
+    if (liveDemoVideo.paused || liveDemoVideo.ended) {
+      if (liveDemoVideo.ended) {
+        try { liveDemoVideo.currentTime = 0; } catch (_) {}
+      }
+      const p = liveDemoVideo.play();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    } else {
+      liveDemoVideo.pause();
+    }
+    syncDemoPlayButtonLabel();
+  }
+
+  btnPlayLiveDemoHero?.addEventListener("click", (e) => {
+    e.currentTarget.blur();
+    openLiveDemoVideo();
+  });
+  btnPlayLiveDemoBar?.addEventListener("click", (e) => {
+    e.currentTarget.blur();
+    openLiveDemoVideo();
+  });
+  btnDemoTogglePlay?.addEventListener("click", (e) => {
+    e.currentTarget.blur();
+    toggleLiveDemoPlay();
+  });
+  btnDemoClose?.addEventListener("click", () => closeLiveDemoVideo());
+  liveDemoStage?.addEventListener("click", (e) => {
+    if (e.target === liveDemoStage) closeLiveDemoVideo();
+  });
+  liveDemoVideo?.addEventListener("play", syncDemoPlayButtonLabel);
+  liveDemoVideo?.addEventListener("pause", syncDemoPlayButtonLabel);
+  liveDemoVideo?.addEventListener("ended", syncDemoPlayButtonLabel);
 
   // ---------------------------------------------------------------------------
   // 1. Slide Navigation & Hash Sync
@@ -44,6 +130,7 @@
   }
 
   function goTo(index, opts) {
+    closeLiveDemoVideo();
     const next = Math.max(0, Math.min(total - 1, index));
     const prev = currentIndex;
     currentIndex = next;
@@ -57,8 +144,7 @@
       }
     });
 
-    const isDark = slides[currentIndex].classList.contains("slide-dark");
-    shell.classList.toggle("is-dark-slide", isDark);
+    syncShellDarkChrome();
 
     const num = String(currentIndex + 1).padStart(2, "0");
     const tot = String(total).padStart(2, "0");
@@ -151,6 +237,12 @@
     const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
     if (tag === "input" || tag === "textarea") return;
 
+    if (e.key === " " && isLiveDemoOpen()) {
+      e.preventDefault();
+      toggleLiveDemoPlay();
+      return;
+    }
+
     if (e.key === "ArrowRight" || e.key === "PageDown" || (e.key === " " && tag !== "button")) {
       e.preventDefault();
       nextSlide();
@@ -168,6 +260,10 @@
     } else if (e.key === "f" || e.key === "F") {
       toggleFullscreen();
     } else if (e.key === "Escape") {
+      if (isLiveDemoOpen()) {
+        closeLiveDemoVideo();
+        return;
+      }
       toggleNotes(false);
       closeHttpGuideModal();
     }

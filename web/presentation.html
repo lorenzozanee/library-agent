@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ZAGENT · 图书馆自习座位智能感知与协同调度智能体</title>
-  <link rel="stylesheet" href="/presentation.css?v=9" />
+  <link rel="stylesheet" href="/presentation.css?v=10" />
 </head>
 <body>
   <div class="deck-shell" id="deckShell">
@@ -879,6 +879,13 @@
             <div class="mac-bar"><i></i><i></i><i></i><span>10.116.1.99/staff · 馆员全景与工单核验工作台</span></div>
             <div class="mac-screen">
               <img src="/presentation/assets/live_staff_desktop.jpg" alt="真实部署的馆员工作台界面" />
+              <button type="button" class="mac-play-cta" id="btnPlayLiveDemoHero" aria-label="播放线上实景系统演示视频">
+                <span class="mpc-icon" aria-hidden="true">▶</span>
+                <span class="mpc-text">
+                  <strong>播放实景演示视频</strong>
+                  <small>0:37 · 点击即播，点下一页退出</small>
+                </span>
+              </button>
             </div>
           </div>
 
@@ -897,7 +904,8 @@
             <span>④ /our 双通道自进化</span>
           </div>
           <div class="launch-btns">
-            <a href="/staff" target="_blank" rel="noopener" class="btn-launch is-primary">打开馆员端 /staff ↗</a>
+            <button type="button" class="btn-launch is-primary is-play-btn" id="btnPlayLiveDemoBar">▶ 播放演示视频</button>
+            <a href="/staff" target="_blank" rel="noopener" class="btn-launch">打开馆员端 /staff ↗</a>
             <a href="/reader" target="_blank" rel="noopener" class="btn-launch">打开读者端 /reader ↗</a>
             <a href="/evolution" target="_blank" rel="noopener" class="btn-launch">自进化报告 ↗</a>
           </div>
@@ -979,6 +987,31 @@
 
     </main>
 
+    <!-- Slide 09 · Live System Demo Video Theater Overlay (above slides, below dock & timer) -->
+    <div class="demo-video-overlay" id="liveDemoOverlay" aria-hidden="true">
+      <div class="dvo-topbar">
+        <div class="dvo-title-group">
+          <span class="dvo-live-dot" aria-hidden="true"></span>
+          <span class="dvo-title">线上实景系统全链路演示视频</span>
+          <span class="dvo-hint">Space / 按钮暂停 · 点击 → 或下一页退出播放</span>
+        </div>
+        <div class="dvo-actions">
+          <button type="button" class="dvo-btn is-toggle" id="btnDemoTogglePlay">⏸ 暂停</button>
+          <button type="button" class="dvo-btn" id="btnDemoClose">✕ 退出播放</button>
+        </div>
+      </div>
+      <div class="dvo-stage" id="liveDemoStage">
+        <video
+          id="liveDemoVideo"
+          class="dvo-video"
+          controls
+          playsinline
+          preload="metadata"
+          src="/media/live_demo_combined.mp4"
+        ></video>
+      </div>
+    </div>
+
     <!-- Whisper-quiet Keynote Navigation Dock -->
     <footer class="deck-dock" id="deckDock">
       <div class="dock-progress"><div class="dock-progress-fill" id="progressFill"></div></div>
@@ -1045,6 +1078,6 @@
     </aside>
   </div>
 
-  <script src="/presentation.js?v=11"></script>
+  <script src="/presentation.js?v=12"></script>
 </body>
 </html>
