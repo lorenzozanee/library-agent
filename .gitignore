@@ -39,8 +39,8 @@ build/
 # Versioned web demo media (real-environment assumption walkthrough)
 !web/media/**/*.mp4
 promo/
+presentation/
 reports/
-presentation/demo_videos/
 *.7z
 web/media/live_demo_combined.vtt
 
