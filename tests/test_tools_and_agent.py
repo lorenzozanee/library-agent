@@ -2411,5 +2411,145 @@ class TestToolsAndAgent(unittest.TestCase):
                 api_app.reset_all_rate_limiters()
 
 
+class TestDynamicModelDiscoveryAndFailover(unittest.TestCase):
+    """Offline unit tests for automatic /models discovery and model failover (no data/ required)."""
+
+    def _make_orchestrator(self) -> SeatAgentOrchestrator:
+        orch = SeatAgentOrchestrator.__new__(SeatAgentOrchestrator)
+        orch._base_url = "https://models.example.invalid/api/v1"
+        orch._api_key = "test-key"
+        orch._model = "deepseek-chat"
+        orch._model_lock = threading.Lock()
+        orch._models_cache = []
+        orch._models_cache_ts = 0.0
+        orch._active_model_id = None
+        return orch
+
+    @staticmethod
+    def _http_status_error(status: int, message: str) -> Exception:
+        return type("MockAPIStatusError", (Exception,), {"status_code": status})(message)
+
+    def test_discovery_filters_non_chat_and_prefers_configured_model(self) -> None:
+        from types import SimpleNamespace
+
+        orch = self._make_orchestrator()
+        list_calls = []
+
+        class _Models:
+            def list(self, timeout=None):
+                list_calls.append(timeout)
+                return SimpleNamespace(
+                    data=[
+                        SimpleNamespace(id="text-embedding-3"),
+                        SimpleNamespace(id="qwen-plus"),
+                        SimpleNamespace(id="deepseek-chat"),
+                        SimpleNamespace(id="whisper-1"),
+                    ]
+                )
+
+        orch._client = SimpleNamespace(models=_Models())
+        candidates = orch._candidate_models()
+        self.assertEqual(candidates[0], "deepseek-chat")
+        self.assertIn("qwen-plus", candidates)
+        self.assertNotIn("text-embedding-3", candidates)
+        self.assertNotIn("whisper-1", candidates)
+        # Cached within TTL: repeated call does not hit network again
+        orch._candidate_models()
+        self.assertEqual(len(list_calls), 1)
+
+    def test_stream_chat_fails_over_when_configured_model_404_and_hides_model_name(self) -> None:
+        from types import SimpleNamespace
+
+        orch = self._make_orchestrator()
+        called_models = []
+        failover_exc = self._http_status_error(404, "model deepseek-chat not found")
+
+        class _Models:
+            def list(self, timeout=None):
+                return SimpleNamespace(
+                    data=[SimpleNamespace(id="deepseek-chat"), SimpleNamespace(id="qwen-plus")]
+                )
+
+        def _make_chunk(text: str) -> Any:
+            return SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content=text, tool_calls=None))]
+            )
+
+        class _Completions:
+            def create(self, **kwargs):
+                model_id = kwargs["model"]
+                called_models.append(model_id)
+                if model_id == "deepseek-chat":
+                    raise failover_exc
+                chunks = [_make_chunk("推荐 "), _make_chunk("LC2-E-001")]
+
+                class _Stream:
+                    def __iter__(self):
+                        return iter(chunks)
+
+                    def close(self):
+                        pass
+
+                return _Stream()
+
+        
+
+        orch._client = SimpleNamespace(models=_Models(), chat=SimpleNamespace(completions=_Completions()))
+        registry = ToolRegistry.__new__(ToolRegistry)
+        registry.allowed_tools = lambda role: ["query_available_seats"]
+        registry.get_openai_tool_schemas = lambda role: []
+        events = list(
+            orch.stream_chat(
+                role="reader",
+                user_message="找座位",
+                current_time_iso="2026-10-29T14:45:00",
+                registry=registry,
+            )
+        )
+        self.assertEqual(called_models[:2], ["deepseek-chat", "qwen-plus"])
+        text = "".join(e["data"]["text"] for e in events if e["type"] == "delta")
+        self.assertEqual(text, "推荐 LC2-E-001")
+        for e in events:
+            raw = str(e)
+            self.assertNotIn("qwen-plus", raw)
+            self.assertNotIn("deepseek-chat", raw)
+
+    def test_moderator_falls_back_to_next_model_on_404(self) -> None:
+        from types import SimpleNamespace
+
+        orch = self._make_orchestrator()
+
+        class _Models:
+            def list(self, timeout=None):
+                return SimpleNamespace(
+                    data=[SimpleNamespace(id="qwen-plus"), SimpleNamespace(id="deepseek-chat")]
+                )
+
+        class _Completions:
+            def create(self, **kwargs):
+                if kwargs["model"] == "deepseek-chat":
+                    raise TestDynamicModelDiscoveryAndFailover._http_status_error(
+                        400, "Invalid model name: deepseek-chat has been offline"
+                    )
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(
+                                content='{"approved": true, "category": "FACILITY_FAULT", "priority": "NORMAL", '
+                                '"clean_summary": "插座损坏", "reason": "设施故障"}'
+                            )
+                        )
+                    ]
+                )
+
+        orch._client = SimpleNamespace(models=_Models(), chat=SimpleNamespace(completions=_Completions()))
+        verdict = orch.moderate_student_report(
+            {"seat_id": "LC2-E-019", "issue_description": "插座损坏无法充电"}
+        )
+        self.assertTrue(verdict["approved"])
+        self.assertEqual(verdict["auditor"], "LLM_MODERATOR")
+        self.assertEqual(orch._active_model_id, "qwen-plus")
+
+
 if __name__ == "__main__":
     unittest.main()
