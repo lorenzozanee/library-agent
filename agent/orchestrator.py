@@ -32,6 +32,10 @@ _NON_CHAT_MODEL_TOKENS = (
 )
 _PREFERRED_CHAT_MODEL_TOKENS = ("deepseek", "qwen", "glm", "instruct", "chat", "llama", "kimi")
 
+
+class _RetryableStreamModelError(Exception):
+    """Internal marker for model-level stream failure before any chunk reached the client."""
+
 READER_SYSTEM_PROMPT = """你是上海交通大学主馆 C200 东区（E区）自习座位智能找座与场馆异常反馈助手。
 工作准则：
 1. 只能基于工具返回的实时数据推荐座位，绝不编造座位号或空闲时段。
@@ -146,13 +150,15 @@ class SeatAgentOrchestrator:
 
     def _candidate_models(self, force_refresh: bool = False) -> list[str]:
         """Preferred model order: last-good -> configured LLM_MODEL -> preferred chat IDs -> others."""
+        with self._model_lock:
+            last_good = self._active_model_id
         available = self._discover_available_models(force_refresh=force_refresh)
         if not available:
-            fallback = self._active_model_id or self._model
+            fallback = last_good or self._model
             return [fallback] if fallback else []
         avail_set = set(available)
         candidates: list[str] = []
-        for preferred in (self._active_model_id, self._model):
+        for preferred in (last_good, self._model):
             if preferred and preferred in avail_set and preferred not in candidates:
                 candidates.append(preferred)
 
@@ -173,7 +179,9 @@ class SeatAgentOrchestrator:
         """True when failure is model-specific (missing/offline/unpermitted), so trying another model helps."""
         status = getattr(exc, "status_code", None)
         msg = str(exc or "").lower()
-        if status == 404:
+        if status == 404 and ("model" in msg or "模型" in msg or not msg):
+            return True
+        if status == 404 and any(tok in msg for tok in ("does not exist", "not found", "invalid", "no such")):
             return True
         has_model_word = "model" in msg or "模型" in msg
         model_missing_tokens = (
@@ -196,49 +204,90 @@ class SeatAgentOrchestrator:
         for model_id in candidates[:5]:
             try:
                 resp = self._client.chat.completions.create(model=model_id, **kwargs)
-                self._active_model_id = model_id
+                with self._model_lock:
+                    self._active_model_id = model_id
                 return resp
             except Exception as exc:
                 last_exc = exc
                 if not self._is_model_unavailable_error(exc):
                     raise
                 logger.warning("LLM model %s unavailable for chat: %s; trying next candidate", model_id, exc)
-                self._active_model_id = None
+                with self._model_lock:
+                    self._active_model_id = None
         if last_exc is not None:
             raise last_exc
         raise RuntimeError("No LLM model available for this API key")
 
-    def _open_stream_with_model_fallback(self, **kwargs: Any) -> tuple[Any, str]:
-        """Open a streaming request and return (stream, model_id), failing over on unavailable models."""
+    def _stream_chunks_with_failover(self, **kwargs: Any) -> Generator[Any, None, None]:
+        """Yield stream chunks, failing over to another model on model-level errors before first output.
+
+        Once any chunk with content/tool_calls has been yielded to the caller, errors are
+        propagated (never switch mid-sentence, avoiding mixed/duplicated partial answers).
+        """
         candidates = self._candidate_models()
         last_exc: Exception | None = None
-        for model_id in candidates[:5]:
+        tried: set[str] = set()
+
+        def _attempt(model_id: str) -> Generator[Any, None, None]:
             try:
                 stream = self._client.chat.completions.create(
                     model=model_id, stream=True, **kwargs
                 )
-                self._active_model_id = model_id
-                return stream, model_id
             except Exception as exc:
-                last_exc = exc
-                if not self._is_model_unavailable_error(exc):
-                    raise
-                logger.warning("LLM stream model %s unavailable: %s; trying next candidate", model_id, exc)
-                self._active_model_id = None
-        # Re-refresh model list once when all cached candidates were rejected
-        if candidates:
-            refreshed = self._discover_available_models(force_refresh=True)
-            for model_id in refreshed[:3]:
-                try:
-                    stream = self._client.chat.completions.create(
-                        model=model_id, stream=True, **kwargs
-                    )
+                if self._is_model_unavailable_error(exc):
+                    raise _RetryableStreamModelError(str(exc)) from exc
+                raise
+            emitted = False
+            try:
+                for chunk in stream:
+                    yield chunk
+                    choices = getattr(chunk, "choices", None) or []
+                    if choices:
+                        delta = getattr(choices[0], "delta", None)
+                        if delta is not None and (
+                            getattr(delta, "content", None) or getattr(delta, "tool_calls", None)
+                        ):
+                            emitted = True
+            except Exception as exc:
+                if not emitted and self._is_model_unavailable_error(exc):
+                    raise _RetryableStreamModelError(str(exc)) from exc
+                raise
+            finally:
+                if hasattr(stream, "close"):
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
+        for model_id in candidates[:5]:
+            if model_id in tried:
+                continue
+            tried.add(model_id)
+            try:
+                yield from _attempt(model_id)
+                with self._model_lock:
                     self._active_model_id = model_id
-                    return stream, model_id
-                except Exception as exc:
-                    last_exc = exc
-                    if not self._is_model_unavailable_error(exc):
-                        raise
+                return
+            except _RetryableStreamModelError as exc:
+                last_exc = exc
+                logger.warning("LLM stream model %s failed before first token: %s; trying next", model_id, exc)
+                with self._model_lock:
+                    if self._active_model_id == model_id:
+                        self._active_model_id = None
+
+        # All known candidates failed before first token: refresh /models once for newly added IDs
+        refreshed = self._discover_available_models(force_refresh=True)
+        for model_id in refreshed[:3]:
+            if model_id in tried:
+                continue
+            tried.add(model_id)
+            try:
+                yield from _attempt(model_id)
+                with self._model_lock:
+                    self._active_model_id = model_id
+                return
+            except _RetryableStreamModelError as exc:
+                last_exc = exc
         if last_exc is not None:
             raise last_exc
         raise RuntimeError("No LLM model available for streaming chat")
@@ -545,7 +594,7 @@ class SeatAgentOrchestrator:
                 if cancel_event is not None and cancel_event.is_set():
                     return
                 # True streaming on every round so final answer streams immediately (low TTFT)
-                stream, _used_model = self._open_stream_with_model_fallback(
+                chunks = self._stream_chunks_with_failover(
                     messages=messages,
                     tools=tool_schemas,
                     tool_choice="auto",
@@ -557,36 +606,29 @@ class SeatAgentOrchestrator:
                 content_parts: list[str] = []
                 cards_emitted = False
 
-                try:
-                    for chunk in stream:
-                        if cancel_event is not None and cancel_event.is_set():
-                            return
-                        if not chunk.choices:
-                            continue
-                        delta = chunk.choices[0].delta
-                        if delta.tool_calls:
-                            for tc_delta in delta.tool_calls:
-                                idx = tc_delta.index
-                                slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                                if tc_delta.id:
-                                    slot["id"] = tc_delta.id
-                                if tc_delta.function:
-                                    if tc_delta.function.name:
-                                        slot["name"] += tc_delta.function.name
-                                    if tc_delta.function.arguments:
-                                        slot["arguments"] += tc_delta.function.arguments
-                        elif delta.content:
-                            if not cards_emitted and latest_cards:
-                                yield {"type": "cards", "data": {"seats": latest_cards}}
-                                cards_emitted = True
-                            content_parts.append(delta.content)
-                            yield {"type": "delta", "data": {"text": delta.content}}
-                finally:
-                    if hasattr(stream, "close"):
-                        try:
-                            stream.close()
-                        except Exception:
-                            pass
+                for chunk in chunks:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    if not chunk.choices:
+                        continue
+                    delta = chunk.choices[0].delta
+                    if delta.tool_calls:
+                        for tc_delta in delta.tool_calls:
+                            idx = tc_delta.index
+                            slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                            if tc_delta.id:
+                                slot["id"] = tc_delta.id
+                            if tc_delta.function:
+                                if tc_delta.function.name:
+                                    slot["name"] += tc_delta.function.name
+                                if tc_delta.function.arguments:
+                                    slot["arguments"] += tc_delta.function.arguments
+                    elif delta.content:
+                        if not cards_emitted and latest_cards:
+                            yield {"type": "cards", "data": {"seats": latest_cards}}
+                            cards_emitted = True
+                        content_parts.append(delta.content)
+                        yield {"type": "delta", "data": {"text": delta.content}}
 
                 if not tc_acc:
                     if not cards_emitted and latest_cards:
@@ -681,26 +723,19 @@ class SeatAgentOrchestrator:
             # Final synthesis round after exhausting max tool calls
             if cancel_event is not None and cancel_event.is_set():
                 return
-            stream, _used_model = self._open_stream_with_model_fallback(
+            chunks = self._stream_chunks_with_failover(
                 messages=messages,
                 temperature=0.2,
                 max_tokens=512,
             )
             if latest_cards:
                 yield {"type": "cards", "data": {"seats": latest_cards}}
-            try:
-                for chunk in stream:
-                    if cancel_event is not None and cancel_event.is_set():
-                        return
-                    delta = chunk.choices[0].delta.content if chunk.choices else None
-                    if delta:
-                        yield {"type": "delta", "data": {"text": delta}}
-            finally:
-                if hasattr(stream, "close"):
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
+            for chunk in chunks:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                delta = chunk.choices[0].delta.content if chunk.choices else None
+                if delta:
+                    yield {"type": "delta", "data": {"text": delta}}
             yield {
                 "type": "done",
                 "data": {

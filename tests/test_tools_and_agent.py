@@ -2550,6 +2550,43 @@ class TestDynamicModelDiscoveryAndFailover(unittest.TestCase):
         self.assertEqual(verdict["auditor"], "LLM_MODERATOR")
         self.assertEqual(orch._active_model_id, "qwen-plus")
 
+    def test_stream_lazy_404_during_iteration_switches_before_first_token(self) -> None:
+        from types import SimpleNamespace
+
+        orch = self._make_orchestrator()
+        late_exc = self._http_status_error(404, "model deepseek-chat does not exist")
+        attempted = []
+
+        class _Models:
+            def list(self, timeout=None):
+                return SimpleNamespace(
+                    data=[SimpleNamespace(id="qwen-plus"), SimpleNamespace(id="deepseek-chat")]
+                )
+
+        class _LazyStream:
+            def __init__(self, should_fail: bool) -> None:
+                self._should_fail = should_fail
+
+            def __iter__(self):
+                if self._should_fail:
+                    raise late_exc
+                yield SimpleNamespace(
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content="ok", tool_calls=None))]
+                )
+
+            def close(self):
+                pass
+
+        class _Completions:
+            def create(self, **kwargs):
+                attempted.append(kwargs["model"])
+                return _LazyStream(should_fail=kwargs["model"] == "deepseek-chat")
+
+        orch._client = SimpleNamespace(models=_Models(), chat=SimpleNamespace(completions=_Completions()))
+        chunks = list(orch._stream_chunks_with_failover(messages=[{"role": "user", "content": "hi"}]))
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(attempted, ["deepseek-chat", "qwen-plus"])
+
 
 if __name__ == "__main__":
     unittest.main()
