@@ -39,6 +39,10 @@ build/
 # Versioned web demo media (real-environment assumption walkthrough)
 !web/media/**/*.mp4
 promo/
+reports/
+presentation/demo_videos/
+*.7z
+web/media/live_demo_combined.vtt
 
 # Local offline finals presentation bundle (relative paths, pure timer only, never commit)
 presentation_offline/
