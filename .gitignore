@@ -2,7 +2,7 @@
 test_cloud_server/
 test_yolo/
 data/
-reports/evolution/
+reports/
 
 # OS & editor
 .DS_Store
@@ -40,7 +40,6 @@ build/
 !web/media/**/*.mp4
 promo/
 presentation/
-reports/
 *.7z
 web/media/live_demo_combined.vtt
 
