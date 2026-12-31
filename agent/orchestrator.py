@@ -7,7 +7,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Generator
+from typing import Any, Callable, Generator
 
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -24,6 +24,13 @@ from tools.registry import (
 logger = logging.getLogger(__name__)
 
 PUBLIC_MODEL_DISPLAY_NAME = "ZAGENT 语义规划"
+
+MODELS_CACHE_TTL_SEC = 600.0
+_NON_CHAT_MODEL_TOKENS = (
+    "embed", "rerank", "whisper", "tts", "speech", "transcribe", "image", "dall-e",
+    "moderation", "bge", "clip", "vision-only", "reranker",
+)
+_PREFERRED_CHAT_MODEL_TOKENS = ("deepseek", "qwen", "glm", "instruct", "chat", "llama", "kimi")
 
 READER_SYSTEM_PROMPT = """你是上海交通大学主馆 C200 东区（E区）自习座位智能找座与场馆异常反馈助手。
 工作准则：
@@ -97,6 +104,144 @@ class SeatAgentOrchestrator:
             if self._api_key
             else None
         )
+        self._model_lock = threading.Lock()
+        self._models_cache: list[str] = []
+        self._models_cache_ts: float = 0.0
+        self._active_model_id: str | None = None
+
+    def _discover_available_models(self, force_refresh: bool = False) -> list[str]:
+        """Query GET /models (cached briefly) to find chat-capable model IDs for this API key."""
+        if self._client is None:
+            return []
+        now = time.monotonic()
+        with self._model_lock:
+            if (
+                not force_refresh
+                and self._models_cache
+                and now - self._models_cache_ts < MODELS_CACHE_TTL_SEC
+            ):
+                return list(self._models_cache)
+        try:
+            models_api = getattr(self._client, "models", None)
+            if models_api is None:
+                return []
+            resp = models_api.list(timeout=5.0)
+            raw_ids = [
+                str(item.id).strip()
+                for item in getattr(resp, "data", [])
+                if getattr(item, "id", None)
+            ]
+            chat_ids = [
+                mid for mid in raw_ids
+                if not any(tok in mid.lower() for tok in _NON_CHAT_MODEL_TOKENS)
+            ]
+            ordered = chat_ids or raw_ids
+            with self._model_lock:
+                self._models_cache = ordered
+                self._models_cache_ts = time.monotonic()
+            return list(ordered)
+        except Exception as exc:
+            logger.warning("Failed to query LLM /models: %s", exc)
+            return []
+
+    def _candidate_models(self, force_refresh: bool = False) -> list[str]:
+        """Preferred model order: last-good -> configured LLM_MODEL -> preferred chat IDs -> others."""
+        available = self._discover_available_models(force_refresh=force_refresh)
+        if not available:
+            fallback = self._active_model_id or self._model
+            return [fallback] if fallback else []
+        avail_set = set(available)
+        candidates: list[str] = []
+        for preferred in (self._active_model_id, self._model):
+            if preferred and preferred in avail_set and preferred not in candidates:
+                candidates.append(preferred)
+
+        def _rank(mid: str) -> int:
+            low = mid.lower()
+            for idx, token in enumerate(_PREFERRED_CHAT_MODEL_TOKENS):
+                if token in low:
+                    return idx
+            return len(_PREFERRED_CHAT_MODEL_TOKENS)
+
+        for mid in sorted(available, key=lambda m: (_rank(m), m)):
+            if mid not in candidates:
+                candidates.append(mid)
+        return candidates
+
+    @staticmethod
+    def _is_model_unavailable_error(exc: Exception) -> bool:
+        """True when failure is model-specific (missing/offline/unpermitted), so trying another model helps."""
+        status = getattr(exc, "status_code", None)
+        msg = str(exc or "").lower()
+        if status == 404:
+            return True
+        has_model_word = "model" in msg or "模型" in msg
+        model_missing_tokens = (
+            "not found", "not exist", "does not exist", "invalid model", "model_not_found",
+            "unsupported model", "no available", "offline", "unavailable", "downline",
+            "不存在", "未找到", "已下线", "未开通", "不可用", "不支持该模型",
+        )
+        if has_model_word and any(tok in msg for tok in model_missing_tokens):
+            return True
+        if status in (400, 403, 422) and has_model_word and any(
+            tok in msg for tok in ("permission", "forbidden", "access", "权限")
+        ):
+            return True
+        return False
+
+    def _create_chat_completion(self, **kwargs: Any) -> Any:
+        """Non-streaming create with automatic model discovery & failover."""
+        candidates = self._candidate_models()
+        last_exc: Exception | None = None
+        for model_id in candidates[:5]:
+            try:
+                resp = self._client.chat.completions.create(model=model_id, **kwargs)
+                self._active_model_id = model_id
+                return resp
+            except Exception as exc:
+                last_exc = exc
+                if not self._is_model_unavailable_error(exc):
+                    raise
+                logger.warning("LLM model %s unavailable for chat: %s; trying next candidate", model_id, exc)
+                self._active_model_id = None
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("No LLM model available for this API key")
+
+    def _open_stream_with_model_fallback(self, **kwargs: Any) -> tuple[Any, str]:
+        """Open a streaming request and return (stream, model_id), failing over on unavailable models."""
+        candidates = self._candidate_models()
+        last_exc: Exception | None = None
+        for model_id in candidates[:5]:
+            try:
+                stream = self._client.chat.completions.create(
+                    model=model_id, stream=True, **kwargs
+                )
+                self._active_model_id = model_id
+                return stream, model_id
+            except Exception as exc:
+                last_exc = exc
+                if not self._is_model_unavailable_error(exc):
+                    raise
+                logger.warning("LLM stream model %s unavailable: %s; trying next candidate", model_id, exc)
+                self._active_model_id = None
+        # Re-refresh model list once when all cached candidates were rejected
+        if candidates:
+            refreshed = self._discover_available_models(force_refresh=True)
+            for model_id in refreshed[:3]:
+                try:
+                    stream = self._client.chat.completions.create(
+                        model=model_id, stream=True, **kwargs
+                    )
+                    self._active_model_id = model_id
+                    return stream, model_id
+                except Exception as exc:
+                    last_exc = exc
+                    if not self._is_model_unavailable_error(exc):
+                        raise
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("No LLM model available for streaming chat")
 
     def _system_prompt(self, role: AgentRole, current_time_iso: str) -> str:
         base = READER_SYSTEM_PROMPT if role == "reader" else LIBRARIAN_SYSTEM_PROMPT
@@ -158,8 +303,7 @@ class SeatAgentOrchestrator:
             "</untrusted_student_report>"
         )
         try:
-            resp = self._client.chat.completions.create(
-                model=self._model,
+            resp = self._create_chat_completion(
                 messages=[
                     {"role": "system", "content": STUDENT_REPORT_MODERATOR_PROMPT},
                     {"role": "user", "content": user_prompt},
@@ -401,14 +545,12 @@ class SeatAgentOrchestrator:
                 if cancel_event is not None and cancel_event.is_set():
                     return
                 # True streaming on every round so final answer streams immediately (low TTFT)
-                stream = self._client.chat.completions.create(
-                    model=self._model,
+                stream, _used_model = self._open_stream_with_model_fallback(
                     messages=messages,
                     tools=tool_schemas,
                     tool_choice="auto",
                     temperature=0.2,
                     max_tokens=512,
-                    stream=True,
                 )
 
                 tc_acc: dict[int, dict[str, str]] = {}
@@ -539,12 +681,10 @@ class SeatAgentOrchestrator:
             # Final synthesis round after exhausting max tool calls
             if cancel_event is not None and cancel_event.is_set():
                 return
-            stream = self._client.chat.completions.create(
-                model=self._model,
+            stream, _used_model = self._open_stream_with_model_fallback(
                 messages=messages,
                 temperature=0.2,
                 max_tokens=512,
-                stream=True,
             )
             if latest_cards:
                 yield {"type": "cards", "data": {"seats": latest_cards}}
